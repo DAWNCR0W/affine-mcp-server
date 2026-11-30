@@ -17,6 +17,7 @@
 - Batch mode defaults to client version `0.27.5` and sync protocol 1, matching the beta.3 web client. Existing client-version overrides remain supported. Protocol 2 can be selected for reads on lifecycle-activated workspaces; selecting protocol 2 rejects every mutating tool, push, and document deletion before mutation because lifecycle registration is not implemented. No migration is activated automatically.
 - See [realtime configuration](docs/configuration-and-deployment.md#websocket-compatibility) for overrides and diagnostics.
 - Callout styling fields are optional. Existing tool names and required inputs are unchanged.
+- Editing the body of an older callout saves it in a native child paragraph and removes the superseded text stored on the callout itself. Appearance-only edits preserve the stored body.
 - Upgrade the npm package or use `ghcr.io/dawncr0w/affine-mcp-server:3.16.0`, then restart the MCP server.
 
 ### Thanks
