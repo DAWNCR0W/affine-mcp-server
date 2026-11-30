@@ -10,7 +10,7 @@ import { registerCommentTools } from "./tools/comments.js";
 import { registerHistoryTools } from "./tools/history.js";
 import { registerUserTools } from "./tools/user.js";
 import { registerUserCRUDTools } from "./tools/userCRUD.js";
-import { registerBlobTools } from "./tools/blobStorage.js";
+import { loadBlobDownloadConfig, registerBlobTools } from "./tools/blobStorage.js";
 import { registerNotificationTools } from "./tools/notifications.js";
 import { AuthSession, parseLoginMode } from "./authSession.js";
 import { registerAuthTools } from "./tools/auth.js";
@@ -204,7 +204,13 @@ async function buildServer() {
   if (config.authMode !== "oauth") {
     registerAuthTools(server, gql, config.baseUrl);
   }
-  registerBlobTools(server, gql, undefined, { workspaceId: config.defaultWorkspaceId });
+  registerBlobTools(
+    server,
+    gql,
+    undefined,
+    { workspaceId: config.defaultWorkspaceId },
+    loadBlobDownloadConfig(process.env, toolFilter.profile),
+  );
   registerNotificationTools(server, gql);
   stripSchemaDialect(server);
   return server;

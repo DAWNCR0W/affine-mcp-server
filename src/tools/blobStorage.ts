@@ -26,6 +26,8 @@ export type BlobUploadConfig = {
 export type BlobDownloadConfig = {
   /** Directories get_blob may write outputPath files into; empty disables outputPath. */
   fileRoots: string[];
+  /** Why outputPath is disabled although download roots are configured. */
+  disabledReason?: string;
 };
 
 const DEFAULT_MAX_DECODED_BYTES = 25 * 1024 * 1024;
@@ -187,7 +189,19 @@ export function loadBlobUploadConfig(env: NodeJS.ProcessEnv = process.env): Blob
   };
 }
 
-export function loadBlobDownloadConfig(env: NodeJS.ProcessEnv = process.env): BlobDownloadConfig {
+/**
+ * The read_only tool profile promises no writes at all, so it disables
+ * outputPath even when download roots are configured.
+ */
+export function loadBlobDownloadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  toolProfile?: string,
+): BlobDownloadConfig {
+  if (toolProfile === "read_only") {
+    return env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS?.trim()
+      ? { fileRoots: [], disabledReason: "AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the read_only tool profile." }
+      : { fileRoots: [] };
+  }
   return {
     fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS),
   };
@@ -394,9 +408,11 @@ export async function resolveBlobOutputTarget(
   outputPath: string,
   key: string,
   fileRoots: string[],
+  disabledReason?: string,
 ): Promise<BlobOutputTarget> {
   if (fileRoots.length === 0) {
-    throw new Error("outputPath downloads are disabled. Set AFFINE_BLOB_DOWNLOAD_FILE_ROOTS to the directories the server may write to.");
+    throw new Error(`outputPath downloads are disabled. ${disabledReason
+      ?? "Set AFFINE_BLOB_DOWNLOAD_FILE_ROOTS to the directories the server may write to."}`);
   }
   if (!path.isAbsolute(outputPath)) {
     throw new Error("outputPath must be an absolute path.");
@@ -480,17 +496,37 @@ async function createBlobOutputDirectories(target: BlobOutputTarget, fileRoots: 
   return directory;
 }
 
+// Tail of the pending writes for each destination file in this process.
+const outputWrites = new Map<string, Promise<unknown>>();
+
+/** Runs writes to the same destination one after another, so publication and cleanup never overlap. */
+async function serializeOutputWrite<T>(destination: string, write: () => Promise<T>): Promise<T> {
+  const previous = outputWrites.get(destination) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(write);
+  const tail = current.catch(() => undefined);
+  outputWrites.set(destination, tail);
+  try {
+    return await current;
+  } finally {
+    if (outputWrites.get(destination) === tail) outputWrites.delete(destination);
+  }
+}
+
+type BlobOutputOptions = { maxBytes: number; overwrite: boolean; fileRoots: string[]; signal?: AbortSignal };
+
 /**
  * Streams a blob response into outputPath, enforcing maxBytes while reading
  * and hashing the bytes that were written. Without overwrite the target is
  * created exclusively; with overwrite the body goes to a sibling temporary file
  * that replaces the target only once the download is complete. Any failure
  * removes the file this call created and leaves an existing target untouched.
+ * Writes to one destination are serialized within the process, and cleanup
+ * removes a path only while it still names the file this call created.
  */
 export async function writeBlobOutput(
   response: { body: unknown; headers: { get(name: string): string | null } },
   target: BlobOutputTarget,
-  options: { maxBytes: number; overwrite: boolean; fileRoots: string[] },
+  options: BlobOutputOptions,
 ): Promise<{ path: string; size: number; sha256: string }> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null) {
@@ -502,6 +538,16 @@ export async function writeBlobOutput(
 
   const directory = await createBlobOutputDirectories(target, options.fileRoots);
   const finalPath = path.join(directory, target.filename);
+  return serializeOutputWrite(finalPath, () => streamBlobOutput(response, directory, finalPath, options));
+}
+
+async function streamBlobOutput(
+  response: { body: unknown },
+  directory: string,
+  finalPath: string,
+  options: BlobOutputOptions,
+): Promise<{ path: string; size: number; sha256: string }> {
+  options.signal?.throwIfAborted();
   const writePath = options.overwrite
     ? path.join(directory, `.affine-blob-${randomBytes(8).toString("hex")}.partial`)
     : finalPath;
@@ -524,7 +570,9 @@ export async function writeBlobOutput(
   }
 
   let created = true;
+  let owned: { dev: number; ino: number } | null = null;
   try {
+    owned = await handle.stat();
     await assertOpenedWithinRoots(handle, writePath, options.fileRoots, OUTPUT_OUTSIDE_ROOTS_ERROR);
     const hash = createHash("sha256");
     let size = 0;
@@ -544,6 +592,10 @@ export async function writeBlobOutput(
       }
     }
     await handle.close();
+    // The deadline may expire while the last write or close is pending; never publish after it.
+    if (options.signal?.aborted) {
+      throw new Error("Blob download timed out.");
+    }
     if (writePath !== finalPath) {
       await rename(writePath, finalPath);
     }
@@ -551,7 +603,13 @@ export async function writeBlobOutput(
     return { path: finalPath, size, sha256: hash.digest("hex") };
   } finally {
     await handle.close().catch(() => undefined);
-    if (created) await unlink(writePath).catch(() => undefined);
+    if (created) {
+      // Remove the path only while it is still the file this call created.
+      const current = await lstat(writePath).catch(() => null);
+      if (current && owned && current.dev === owned.dev && current.ino === owned.ino) {
+        await unlink(writePath).catch(() => undefined);
+      }
+    }
   }
 }
 
@@ -639,7 +697,7 @@ export function registerBlobTools(
       // Check the destination before downloading; it is created only after a successful response.
       const target = outputPath === undefined
         ? undefined
-        : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots);
+        : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
       if (target?.exists && !overwrite) {
         throw new ToolFailure(
           `outputPath already exists: ${target.path}`,
@@ -698,6 +756,7 @@ export function registerBlobTools(
             maxBytes,
             overwrite,
             fileRoots: downloadConfig.fileRoots,
+            signal: controller.signal,
           });
           return text({ workspaceId, key, contentType, ...written });
         }
@@ -749,6 +808,11 @@ export function registerBlobTools(
     {
       title: "Get Blob",
       description: "Download a blob from AFFiNE workspace storage, such as the file behind an image or attachment block. Images are returned as MCP image content; other files as an embedded base64 resource. With outputPath, the server saves the blob to a local file instead and returns only its metadata. Never changes AFFiNE.",
+      // Saving files changes the server host, and overwrite can replace a file, so
+      // the tool is advertised as read-only only while outputPath is disabled.
+      ...(downloadConfig.fileRoots.length > 0
+        ? { annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } }
+        : {}),
       inputSchema: {
         workspaceId: z.string().optional().describe("AFFiNE workspace id that owns the blob. Omit only when AFFINE_WORKSPACE_ID is configured."),
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),

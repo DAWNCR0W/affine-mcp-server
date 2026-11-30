@@ -16,6 +16,8 @@ import {
   createUploadFileStream,
   loadBlobUploadConfig,
   loadBlobDownloadConfig,
+  resolveBlobOutputTarget,
+  writeBlobOutput,
   normalizeBlobKey,
   validateBlobRedirect,
   registerBlobTools,
@@ -44,9 +46,11 @@ function expectToolFailure(result, expected, label) {
 
 class ToolRegistry {
   tools = new Map();
+  definitions = new Map();
 
-  registerTool(name, _definition, handler) {
+  registerTool(name, definition, handler) {
     this.tools.set(name, handler);
+    this.definitions.set(name, definition);
   }
 }
 
@@ -655,12 +659,23 @@ async function testGetBlobOutputPathContract() {
     assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: "relative/dir" }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entries must be absolute/);
     assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: path.join(sandbox, "missing") }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entry does not exist/);
 
+    const readOnlyProfile = loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: root }, "read_only");
+    assert.deepEqual(readOnlyProfile.fileRoots, [], "the read_only profile never writes files");
+    assert.match(readOnlyProfile.disabledReason, /ignored by the read_only tool profile/);
+    assert.deepEqual(loadBlobDownloadConfig({}, "read_only"), { fileRoots: [] });
+
     const gql = { baseUrl: affine.baseUrl, async getConnectionAuth() { return { headers: {} }; } };
-    const register = (fileRoots) => {
+    const register = (fileRoots, extra = {}) => {
       const registry = new ToolRegistry();
-      registerBlobTools(registry, gql, undefined, {}, { fileRoots });
+      registerBlobTools(registry, gql, undefined, {}, { fileRoots, ...extra });
+      register.definition = registry.definitions.get("get_blob");
       return registry.tools.get("get_blob");
     };
+    // File output changes the host, so get_blob is advertised as read-only only while it is disabled.
+    register([]);
+    assert.equal(register.definition.annotations, undefined, "disabled outputPath keeps the static read-only annotations");
+    register([root]);
+    assert.deepEqual(register.definition.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false });
     const getBlob = register([root]);
     const failed = (result, error, label, code = "blob_read_failed") =>
       expectToolFailure(result, { code, retryable: false, status: "failed", error }, label);
@@ -674,6 +689,11 @@ async function testGetBlobOutputPathContract() {
       "disabled",
     );
     assert.equal(disabled.outputPath, path.join(root, "card.png"));
+    failed(
+      await register([], { disabledReason: readOnlyProfile.disabledReason })({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "card.png") }),
+      /ignored by the read_only tool profile/,
+      "read_only profile",
+    );
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: "relative/card.png" }), /absolute path/, "relative");
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", overwrite: true }), /overwrite requires outputPath/, "overwrite alone");
 
@@ -750,6 +770,41 @@ async function testGetBlobOutputPathContract() {
     // A missing blob creates neither the file nor its parent directories.
     failed(await getBlob({ workspaceId: "workspace-1", key: "missing.png", outputPath: path.join(root, "never", "missing.png") }), /was not found/, "missing blob", "blob_not_found");
     await assert.rejects(() => lstat(path.join(root, "never")), { code: "ENOENT" });
+
+    // A deadline that expires while the last bytes are written must not publish the file.
+    const deadlineDirectory = path.join(root, "deadline");
+    await mkdir(deadlineDirectory);
+    await writeFile(path.join(deadlineDirectory, "kept.bin"), "kept");
+    for (const [name, overwrite] of [["new.bin", false], ["kept.bin", true]]) {
+      const controller = new AbortController();
+      const body = (async function* () { yield Buffer.from("late"); controller.abort(); })();
+      const target = await resolveBlobOutputTarget(path.join(deadlineDirectory, name), "late.bin", [root]);
+      await assert.rejects(
+        () => writeBlobOutput({ body, headers: new Headers() }, target, { maxBytes: 16, overwrite, fileRoots: [root], signal: controller.signal }),
+        /timed out/,
+      );
+    }
+    assert.deepEqual(await entries(deadlineDirectory), ["kept.bin"]);
+    assert.equal(await readFile(path.join(deadlineDirectory, "kept.bin"), "utf8"), "kept");
+
+    // A failing exclusive write must not remove the file a concurrent overwrite publishes.
+    const raceDirectory = path.join(root, "race");
+    await mkdir(raceDirectory);
+    const racePath = path.join(raceDirectory, "result.bin");
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const slowBody = (async function* () { yield Buffer.from("aaaa"); await gate; yield Buffer.alloc(32); })();
+    const first = writeBlobOutput({ body: slowBody, headers: new Headers() },
+      await resolveBlobOutputTarget(racePath, "a.bin", [root]), { maxBytes: 16, overwrite: false, fileRoots: [root] });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = writeBlobOutput({ body: (async function* () { yield Buffer.from("winner"); })(), headers: new Headers() },
+      await resolveBlobOutputTarget(racePath, "b.bin", [root]), { maxBytes: 16, overwrite: true, fileRoots: [root] });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    await assert.rejects(first, /configured limit of 16 bytes/);
+    assert.equal((await second).size, 6);
+    assert.equal(await readFile(racePath, "utf8"), "winner");
+    assert.deepEqual(await entries(raceDirectory), ["result.bin"]);
 
     // Without outputPath the blob is still returned inline.
     const inline = await getBlob({ workspaceId: "workspace-1", key: "card.png" });
