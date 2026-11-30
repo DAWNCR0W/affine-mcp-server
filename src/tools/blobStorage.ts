@@ -1,12 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../graphqlClient.js";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import FormData from "form-data";
 import fetch, { type Response } from "node-fetch";
 import { constants as fsConstants, realpathSync, statSync } from "node:fs";
-import { open, realpath, stat, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
@@ -20,6 +20,11 @@ export type BlobUploadConfig = {
   maxDecodedBytes: number;
   timeoutMs: number;
   maxResponseBytes: number;
+  fileRoots: string[];
+};
+
+export type BlobDownloadConfig = {
+  /** Directories get_blob may write outputPath files into; empty disables outputPath. */
   fileRoots: string[];
 };
 
@@ -135,7 +140,7 @@ function parsePositiveInteger(
   return parsed;
 }
 
-function parseFileRoots(raw: string | undefined): string[] {
+function parseFileRoots(name: string, raw: string | undefined): string[] {
   if (raw === undefined || raw.trim() === "") {
     return [];
   }
@@ -145,16 +150,16 @@ function parseFileRoots(raw: string | undefined): string[] {
     .filter(Boolean)
     .map((entry) => {
       if (!path.isAbsolute(entry)) {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entries must be absolute paths. Received: ${entry}`);
+        throw new Error(`${name} entries must be absolute paths. Received: ${entry}`);
       }
       let resolved: string;
       try {
         resolved = realpathSync(entry);
       } catch {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entry does not exist: ${entry}`);
+        throw new Error(`${name} entry does not exist: ${entry}`);
       }
       if (!statSync(resolved).isDirectory()) {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entry must be a directory: ${entry}`);
+        throw new Error(`${name} entry must be a directory: ${entry}`);
       }
       return resolved;
     });
@@ -178,7 +183,13 @@ export function loadBlobUploadConfig(env: NodeJS.ProcessEnv = process.env): Blob
       env.AFFINE_BLOB_UPLOAD_RESPONSE_MAX_BYTES,
       DEFAULT_MAX_RESPONSE_BYTES,
     ),
-    fileRoots: parseFileRoots(env.AFFINE_BLOB_UPLOAD_FILE_ROOTS),
+    fileRoots: parseFileRoots("AFFINE_BLOB_UPLOAD_FILE_ROOTS", env.AFFINE_BLOB_UPLOAD_FILE_ROOTS),
+  };
+}
+
+export function loadBlobDownloadConfig(env: NodeJS.ProcessEnv = process.env): BlobDownloadConfig {
+  return {
+    fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS),
   };
 }
 
@@ -242,16 +253,17 @@ async function assertOpenedWithinRoots(
   handle: FileHandle,
   resolvedPath: string,
   fileRoots: string[],
+  outsideError: string = FILE_OUTSIDE_ROOTS_ERROR,
 ): Promise<void> {
   if (process.platform === "linux") {
     try {
       const openedPath = await realpath(`/proc/self/fd/${handle.fd}`);
       if (!fileRoots.some((root) => isWithinRoot(openedPath, root))) {
-        throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+        throw new Error(outsideError);
       }
       return;
     } catch (error) {
-      if (error instanceof Error && error.message === FILE_OUTSIDE_ROOTS_ERROR) {
+      if (error instanceof Error && error.message === outsideError) {
         throw error;
       }
       // procfs unavailable: fall through to the inode comparison.
@@ -262,11 +274,11 @@ async function assertOpenedWithinRoots(
   // repeated local directory swaps cannot be excluded by pathname checks.
   const currentPath = await realpath(resolvedPath).catch(() => null);
   if (!currentPath || !fileRoots.some((root) => isWithinRoot(currentPath, root))) {
-    throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+    throw new Error(outsideError);
   }
   const [opened, current] = await Promise.all([handle.stat(), stat(currentPath).catch(() => null)]);
   if (!current || opened.dev !== current.dev || opened.ino !== current.ino) {
-    throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+    throw new Error(outsideError);
   }
 }
 
@@ -340,6 +352,209 @@ export function createUploadFileStream(file: { handle: FileHandle; size: number 
   })(), { objectMode: false });
 }
 
+const OUTPUT_OUTSIDE_ROOTS_ERROR = "outputPath is not a writable location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS.";
+
+function isAtOrWithinRoot(candidate: string, root: string): boolean {
+  return candidate === root || isWithinRoot(candidate, root);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+}
+
+export type BlobOutputTarget = {
+  /** Real path of the deepest existing directory, the root itself or inside it. */
+  baseDirectory: string;
+  /** Directory names to create below baseDirectory, outermost first. */
+  missingDirectories: string[];
+  filename: string;
+  /** Final file path: baseDirectory, missingDirectories and filename joined. */
+  path: string;
+  /** Whether something already exists at path (a regular file or a symlink). */
+  exists: boolean;
+};
+
+function validateOutputFilename(filename: string, fromKey: boolean): string {
+  if (!filename || filename === "." || filename === ".." || /[\/\\\0]/.test(filename)) {
+    throw new Error(fromKey
+      ? "The blob key cannot be used as a filename. Pass a file path, not a directory, as outputPath."
+      : "outputPath must end in a valid file name.");
+  }
+  return filename;
+}
+
+/**
+ * Resolves where get_blob may write outputPath without touching the disk.
+ * Only existing ancestors are resolved with realpath, so a symlinked
+ * directory cannot lead outside the roots; missing levels are created later,
+ * one at a time, by createBlobOutputDirectories. Errors for locations outside
+ * the roots are identical, so callers cannot probe the rest of the disk.
+ */
+export async function resolveBlobOutputTarget(
+  outputPath: string,
+  key: string,
+  fileRoots: string[],
+): Promise<BlobOutputTarget> {
+  if (fileRoots.length === 0) {
+    throw new Error("outputPath downloads are disabled. Set AFFINE_BLOB_DOWNLOAD_FILE_ROOTS to the directories the server may write to.");
+  }
+  if (!path.isAbsolute(outputPath)) {
+    throw new Error("outputPath must be an absolute path.");
+  }
+  if (outputPath.split(/[\\/]+/).includes("..") || outputPath.includes("\0")) {
+    throw new Error("outputPath must not contain '..' segments or null bytes.");
+  }
+  const normalized = path.resolve(outputPath);
+  const directoryHint = /[\\/]$/.test(outputPath);
+  const existing = await stat(normalized).catch(() => null);
+
+  let directory: string;
+  let filename: string;
+  const directoryTarget = existing?.isDirectory() || (directoryHint && !existing);
+  if (directoryTarget) {
+    directory = normalized;
+    filename = key;
+  } else if (directoryHint) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  } else {
+    directory = path.dirname(normalized);
+    filename = path.basename(normalized);
+  }
+
+  const missingDirectories: string[] = [];
+  let baseDirectory = directory;
+  let resolvedBase: string | null = null;
+  for (;;) {
+    try {
+      resolvedBase = await realpath(baseDirectory);
+      break;
+    } catch (error) {
+      const parent = path.dirname(baseDirectory);
+      if (errorCode(error) !== "ENOENT" || parent === baseDirectory) break;
+      missingDirectories.unshift(path.basename(baseDirectory));
+      baseDirectory = parent;
+    }
+  }
+  if (
+    !resolvedBase
+    || !fileRoots.some((root) => isAtOrWithinRoot(resolvedBase!, root))
+    || !(await stat(resolvedBase).catch(() => null))?.isDirectory()
+  ) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+  // Validate the name only after containment, so the error cannot reveal directories outside the roots.
+  validateOutputFilename(filename, Boolean(directoryTarget));
+
+  const finalPath = path.join(resolvedBase, ...missingDirectories, filename);
+  let exists = false;
+  if (missingDirectories.length === 0) {
+    const current = await lstat(finalPath).catch(() => null);
+    if (current) {
+      if (!current.isFile() && !current.isSymbolicLink()) {
+        throw new Error("outputPath exists and is not a regular file.");
+      }
+      exists = true;
+    }
+  }
+  return { baseDirectory: resolvedBase, missingDirectories, filename, path: finalPath, exists };
+}
+
+/** Creates the missing directories inside the root and returns the real target directory. */
+async function createBlobOutputDirectories(target: BlobOutputTarget, fileRoots: string[]): Promise<string> {
+  let directory = target.baseDirectory;
+  for (const name of target.missingDirectories) {
+    const next = path.join(directory, name);
+    try {
+      await mkdir(next);
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+    // Re-resolve each level: a directory swapped for a symlink must not lead outside.
+    const resolved = await realpath(next).catch(() => null);
+    if (!resolved || !fileRoots.some((root) => isAtOrWithinRoot(resolved, root))
+      || !(await stat(resolved).catch(() => null))?.isDirectory()) {
+      throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+    }
+    directory = resolved;
+  }
+  return directory;
+}
+
+/**
+ * Streams a blob response into outputPath, enforcing maxBytes while reading
+ * and hashing the bytes that were written. Without overwrite the target is
+ * created exclusively; with overwrite the body goes to a sibling temporary file
+ * that replaces the target only once the download is complete. Any failure
+ * removes the file this call created and leaves an existing target untouched.
+ */
+export async function writeBlobOutput(
+  response: { body: unknown; headers: { get(name: string): string | null } },
+  target: BlobOutputTarget,
+  options: { maxBytes: number; overwrite: boolean; fileRoots: string[] },
+): Promise<{ path: string; size: number; sha256: string }> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (Number.isFinite(declaredLength) && declaredLength > options.maxBytes) {
+      throw new Error(`Blob declared ${declaredLength} bytes; the configured limit is ${options.maxBytes} bytes.`);
+    }
+  }
+
+  const directory = await createBlobOutputDirectories(target, options.fileRoots);
+  const finalPath = path.join(directory, target.filename);
+  const writePath = options.overwrite
+    ? path.join(directory, `.affine-blob-${randomBytes(8).toString("hex")}.partial`)
+    : finalPath;
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      writePath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      0o666,
+    );
+  } catch (error) {
+    if (errorCode(error) === "EEXIST" && !options.overwrite) {
+      throw new ToolFailure(
+        `outputPath already exists: ${finalPath}`,
+        "blob_output_exists",
+        "Pass overwrite: true to replace the file, or choose another outputPath.",
+      );
+    }
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+
+  let created = true;
+  try {
+    await assertOpenedWithinRoots(handle, writePath, options.fileRoots, OUTPUT_OUTSIDE_ROOTS_ERROR);
+    const hash = createHash("sha256");
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+        const buffer = Buffer.from(chunk);
+        size += buffer.length;
+        if (size > options.maxBytes) {
+          throw new Error(`Blob exceeded the configured limit of ${options.maxBytes} bytes.`);
+        }
+        hash.update(buffer);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset);
+          offset += bytesWritten;
+        }
+      }
+    }
+    await handle.close();
+    if (writePath !== finalPath) {
+      await rename(writePath, finalPath);
+    }
+    created = false;
+    return { path: finalPath, size, sha256: hash.digest("hex") };
+  } finally {
+    await handle.close().catch(() => undefined);
+    if (created) await unlink(writePath).catch(() => undefined);
+  }
+}
+
 function parseUploadResponse(body: string): BlobUploadGraphQLResponse {
   if (!body) {
     throw new Error("Blob upload returned an empty response.");
@@ -391,16 +606,21 @@ export function registerBlobTools(
   gql: GraphQLClient,
   uploadConfig: BlobUploadConfig = loadBlobUploadConfig(),
   defaults: { workspaceId?: string } = {},
+  downloadConfig: BlobDownloadConfig = loadBlobDownloadConfig(),
 ) {
   // GET BLOB
   const getBlobHandler = async ({
     workspaceId: requestedWorkspaceId,
     key: rawKey,
     maxBytes = DEFAULT_GET_BLOB_MAX_BYTES,
+    outputPath,
+    overwrite = false,
   }: {
     workspaceId?: string;
     key: string;
     maxBytes?: number;
+    outputPath?: string;
+    overwrite?: boolean;
   }) => {
     const workspaceId = requestedWorkspaceId || defaults.workspaceId;
     try {
@@ -412,6 +632,20 @@ export function registerBlobTools(
       const key = normalizeBlobKey(rawKey);
       if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_GET_BLOB_MAX_BYTES) {
         throw new Error(`maxBytes must be a positive integer no greater than ${MAX_GET_BLOB_MAX_BYTES}.`);
+      }
+      if (overwrite && outputPath === undefined) {
+        throw new Error("overwrite requires outputPath.");
+      }
+      // Check the destination before downloading; it is created only after a successful response.
+      const target = outputPath === undefined
+        ? undefined
+        : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots);
+      if (target?.exists && !overwrite) {
+        throw new ToolFailure(
+          `outputPath already exists: ${target.path}`,
+          "blob_output_exists",
+          "Pass overwrite: true to replace the file, or choose another outputPath.",
+        );
       }
       const url = new URL(
         `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`,
@@ -457,9 +691,17 @@ export function registerBlobTools(
           throw new Error(`Blob download failed with HTTP ${response.status}.`);
         }
 
-        const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
         const contentType = (response.headers.get("content-type") || "application/octet-stream")
           .split(";")[0].trim().toLowerCase();
+        if (target) {
+          const written = await writeBlobOutput(response, target, {
+            maxBytes,
+            overwrite,
+            fileRoots: downloadConfig.fileRoots,
+          });
+          return text({ workspaceId, key, contentType, ...written });
+        }
+        const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
         const result = text({
           workspaceId,
           key,
@@ -492,7 +734,13 @@ export function registerBlobTools(
     } catch (error: any) {
       return toolError(error, {
         code: error instanceof ToolFailure ? error.code : "blob_read_failed",
-        data: { kind: "blob.read", status: "failed", workspaceId, key: rawKey },
+        data: {
+          kind: "blob.read",
+          status: "failed",
+          workspaceId,
+          key: rawKey,
+          ...(outputPath === undefined ? {} : { outputPath }),
+        },
       });
     }
   };
@@ -500,12 +748,14 @@ export function registerBlobTools(
     "get_blob",
     {
       title: "Get Blob",
-      description: "Download a blob from AFFiNE workspace storage, such as the file behind an image or attachment block. Images are returned as MCP image content; other files as an embedded base64 resource. Read-only.",
+      description: "Download a blob from AFFiNE workspace storage, such as the file behind an image or attachment block. Images are returned as MCP image content; other files as an embedded base64 resource. With outputPath, the server saves the blob to a local file instead and returns only its metadata. Never changes AFFiNE.",
       inputSchema: {
         workspaceId: z.string().optional().describe("AFFiNE workspace id that owns the blob. Omit only when AFFINE_WORKSPACE_ID is configured."),
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
         maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
           .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
+        outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Only works inside directories listed in AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
+        overwrite: z.boolean().optional().describe("Replace an existing file at outputPath. Defaults to false, which refuses to overwrite."),
       },
     },
     getBlobHandler as any

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `get_blob` accepts `outputPath` to save a blob to a file on the server host and return only its metadata (`path`, `contentType`, `size`, `sha256`), for example to build a PDF from photos stored in AFFiNE. Disabled by default and limited to directories in the new `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS`; existing files are replaced only with `overwrite: true`. Calls without `outputPath` are unchanged.
+
 ## [3.16.0] - 2026-11-30
 
 ### Added
