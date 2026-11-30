@@ -36,6 +36,7 @@ export type ReadOptions = {
 export type ReadBlock = {
   id: string; flavour: string | null; type: string | null; parentId: string | null;
   text: string | null; deltas: TextDelta[]; checked: boolean | null;
+  calloutIcon?: string | null; calloutColor?: string | null;
 };
 
 export function headingLevel(block: Pick<ReadBlock, "flavour" | "type">): number | null {
@@ -98,6 +99,7 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
     text: view === "outline" && headingLevel(block) === null && block.text !== null
       ? Array.from(block.text).slice(0, 80).join("") : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
+    ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
     ...(view === "compact" && block.deltas.some(delta => Object.keys(delta.attributes ?? {}).length > 0)
       ? { deltas: block.deltas } : {}),
   };

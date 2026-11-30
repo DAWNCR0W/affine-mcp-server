@@ -19,6 +19,8 @@ the primary code. SDK-level input or schema validation can remain a native
 protocol error. Use the returned fields to decide whether to inspect, correct,
 or retry an operation; do not infer success from human-readable error text.
 
+Realtime tools select legacy joins for AFFiNE 0.27.4 and document batch joins for 0.27.5-beta.3 and stable 0.27.5+ (beta.2 is unsupported). Batch sync defaults to protocol 1; lifecycle-activated workspaces require an explicit protocol-2 override for reads, and selecting protocol 2 rejects every mutating tool, including deletion, with `sync_protocol_unsupported`. See [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility) for overrides, version rejection, and lifecycle diagnostics.
+
 ## Workspace
 
 | Tool | Purpose | Notes |
@@ -369,6 +371,29 @@ changing their id or omitted text. Language strings are trimmed and lowercased
 creation leaves AFFiNE's default behavior intact; omitting it during an update
 preserves the existing state. Preview rendering depends on the language and the
 AFFiNE client, so setting the state does not add renderers for unsupported languages.
+
+#### Callout appearance and body
+
+With `append_block` and `type: "callout"`, pass `calloutIcon` as a single
+emoji and `calloutColor` as one of `grey`, `blue`, `green`, `magenta`,
+`orange`, `purple`, `red`, `teal`, or `yellow`. Omitted values default to
+💡 and `grey`. Other block types reject these fields unless `strict: false`.
+
+`update_block` and `update_blocks` accept both fields for existing callouts.
+Omitted fields preserve their stored values. A `text` edit updates the first
+child paragraph in place and preserves other children. If the callout has no
+child paragraph, the edit adds one. Pass a plain string or rich-text deltas.
+Use a single target ID for the paragraph's text in a batch, either the
+callout or its child paragraph.
+
+All `read_doc` views and editing snapshots include `calloutIcon` and
+`calloutColor` for callouts. `calloutIcon` is `null` for an absent icon or
+a named AFFiNE icon. `calloutColor` is `null` when unset. In `read_doc`, the
+body remains a separate child row. An `update_block` or `update_blocks`
+snapshot shows the first child paragraph's text and deltas. Older callouts
+can store text directly on the callout. A body edit replaces that text with
+the child paragraph, and appearance edits preserve the existing body.
+Markdown exports use a plain admonition.
 
 For inline-rich-text blocks, `append_block.text`, `update_block.text`, and `update_table_cell.text` accept either a string or a delta array. Each delta requires a string `insert` and may contain arbitrary `attributes`; the server passes attributes through without restricting them to a fixed formatting vocabulary.
 

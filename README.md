@@ -2,7 +2,7 @@
 
 A Model Context Protocol (MCP) server for AFFiNE. It exposes AFFiNE workspaces and documents to AI assistants over stdio (default) or HTTP (`/mcp`) and supports both AFFiNE Cloud and self-hosted deployments.
 
-[![Version](https://img.shields.io/badge/version-3.15.0-blue)](https://github.com/dawncr0w/affine-mcp-server/releases)
+[![Version](https://img.shields.io/badge/version-3.16.0-blue)](https://github.com/dawncr0w/affine-mcp-server/releases)
 [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-1.32.2-green)](https://github.com/modelcontextprotocol/typescript-sdk)
 [![CI](https://github.com/dawncr0w/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/dawncr0w/affine-mcp-server/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
@@ -44,6 +44,7 @@ Highlights:
 - Updates database columns, select options, and view column order or visibility in place
 - Reads native database `created-by` (user ID) and `created-time` (timestamp) columns from row metadata; missing or invalid metadata returns `null` without backfilling it
 - Creates and updates code blocks with optional native preview state, with language and preview readback
+- Sets native callout emoji and background colors on creation or edit and returns both in document reads
 - Places, resizes, and connects images on edgeless canvases, with blob identifiers and geometry in readback
 - Appends canvas frames in creation-order presentation sequence while preserving their native background layering
 - Sets and clears native AFFiNE Journal dates with `set_doc_journal`
@@ -60,7 +61,7 @@ Scope boundaries:
 - AFFiNE Cloud requires browser-session authentication for this external GraphQL integration; programmatic email/password sign-in is blocked by Cloudflare
 - `delete_doc` removes workspace page metadata and requests content deletion. Some AFFiNE servers retain content despite acknowledging the request; the tool returns a partial result with a warning unless content absence is verified. Use `trash_doc` for recoverable cleanup.
 
-> v3.15.0 adds in-place table and database schema edits, compact reads and write responses, targeted rich-text edits, and repair for pages missing from workspace metadata.
+> v3.16.0 adds native callout icon and background controls and restores realtime sync with the AFFiNE 0.27.5-beta.3 batch gateway.
 
 ## Choose Your Path
 | Goal | Start here |
@@ -100,7 +101,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.15.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
 ```
 
 Then point your client at:
@@ -238,6 +239,8 @@ instead of starting another full server process.
 ## Compatibility Matrix
 
 Node.js 20.18.1 is the minimum supported runtime. CI validates the Node.js 20, 22, 24, and 26 release lines.
+
+Realtime sync supports AFFiNE 0.27.4 (legacy joins) and 0.27.5-beta.3 and stable 0.27.5+ (batch joins, verified with beta.3; beta.2 is unsupported). The server's `/info` compatibility version selects the join mode, with bounded authenticated discovery and an expiring cache. Date-form canaries use conservative date boundaries. Batch mode uses sync protocol 1 by default. Lifecycle-activated workspaces need an explicit protocol-2 override for reads; selecting protocol 2 rejects all mutating tools before they run, including document deletion. See [realtime configuration](docs/configuration-and-deployment.md#websocket-compatibility) for overrides and compatibility errors.
 
 | Target | Transport | Recommended auth | Recommended path |
 | --- | --- | --- | --- |

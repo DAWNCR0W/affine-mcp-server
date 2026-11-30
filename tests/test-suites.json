@@ -5,6 +5,7 @@
     "test-blob-live.mjs": "integration",
     "test-blob-upload-contract.mjs": "fast",
     "test-block-editing.mjs": "integration",
+    "test-callout-editing.mjs": "fast",
     "test-canvas-tool-map-demo.mjs": "integration",
     "test-capabilities-blob-upload.mjs": "fast",
     "test-capabilities-fidelity.mjs": "integration",
@@ -103,12 +104,14 @@
     "test-url-safety.mjs": "fast",
     "test-workspace-discovery.mjs": "fast",
     "test-write-coordinator.mjs": "fast",
+    "test-ws-join.mjs": "fast",
     "test-yjs-update-deltas.mjs": "fast"
   },
   "suites": {
     "fast": [
       "test-auth-session.mjs",
       "test-blob-upload-contract.mjs",
+      "test-callout-editing.mjs",
       "test-capabilities-blob-upload.mjs",
       "test-cli-commands.mjs",
       "test-cli-onboarding.mjs",
@@ -166,6 +169,7 @@
       "test-url-safety.mjs",
       "test-workspace-discovery.mjs",
       "test-write-coordinator.mjs",
+      "test-ws-join.mjs",
       "test-yjs-update-deltas.mjs"
     ],
     "e2e": [

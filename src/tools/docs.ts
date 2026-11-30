@@ -41,6 +41,7 @@ import { documentMutationRevision, documentRevision, isDocumentRegistered } from
 import { activeDocumentMutation } from "../util/documentMutation.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
+  assertSyncWritable,
   wsUrlFromGraphQLEndpoint,
   connectWorkspaceSocket,
   joinWorkspace,
@@ -476,18 +477,27 @@ type AppendBlockLegacyType = keyof typeof APPEND_BLOCK_LEGACY_ALIAS_MAP;
 const APPEND_BLOCK_LIST_STYLE_VALUES = ["bulleted", "numbered", "todo"] as const;
 type AppendBlockListStyle = typeof APPEND_BLOCK_LIST_STYLE_VALUES[number];
 const AppendBlockListStyle = z.enum(APPEND_BLOCK_LIST_STYLE_VALUES);
-const BLOCK_EDIT_TYPE_VALUES = ["paragraph", "heading", "quote", "list", "code"] as const;
+const CALLOUT_COLOR_VALUES = ["grey", "blue", "green", "magenta", "orange", "purple", "red", "teal", "yellow"] as const;
+type CalloutColor = typeof CALLOUT_COLOR_VALUES[number];
+const CALLOUT_EMOJI = new RegExp("^(?:\\p{RGI_Emoji}|\\p{Extended_Pictographic})$", "v");
+const CalloutAppearanceSchema = {
+  calloutIcon: z.string().trim().min(1).max(64).refine(icon => CALLOUT_EMOJI.test(icon), "Expected a single emoji.")
+    .optional().describe("Single emoji icon for a callout. Omit to keep the default on creation or preserve the current icon on update."),
+  calloutColor: z.enum(CALLOUT_COLOR_VALUES).optional().describe("Background color for a callout. Omit to keep the default grey on creation or preserve the current color on update."),
+};
+const BLOCK_EDIT_TYPE_VALUES = ["paragraph", "heading", "quote", "list", "code", "callout"] as const;
 type BlockEditType = typeof BLOCK_EDIT_TYPE_VALUES[number];
 const BlockEditType = z.enum(BLOCK_EDIT_TYPE_VALUES);
 const BlockEditSchema = {
   blockId: z.string().min(1).describe("Block id to update."),
-  text: RichTextInput.optional().describe('Replacement block text. Delta arrays preserve inline attributes. For LinkedPage references, set insert to one ASCII space and pass the pageId in reference attributes; visible labels are resolved by AFFiNE. Omit to preserve the current text.'),
+  text: RichTextInput.optional().describe('Replacement block text, or first child paragraph text for a callout. Delta arrays preserve inline attributes. For LinkedPage references, set insert to one ASCII space and pass the pageId in reference attributes; visible labels are resolved by AFFiNE. Omit to preserve the current text.'),
   checked: z.boolean().optional().describe("Todo checked state. Only valid for a list whose resulting style is todo."),
   type: BlockEditType.optional().describe("Resulting logical block type."),
   style: AppendBlockListStyle.optional().describe("Resulting list style. Only valid for list blocks."),
   level: z.number().int().min(1).max(6).optional().describe("Heading level. Only valid when the resulting type is heading."),
   language: z.string().optional().describe("Code language. Only valid for code blocks. Omit to preserve the current language."),
   preview: z.boolean().optional().describe("Code block preview state (for example, show an html code block in Preview). Only valid for code blocks. Omit to preserve the current state."),
+  ...CalloutAppearanceSchema,
 };
 type BlockEditInput = z.infer<z.ZodObject<typeof BlockEditSchema>>;
 const APPEND_BLOCK_BOOKMARK_STYLE_VALUES = [
@@ -613,6 +623,8 @@ type AppendBlockInput = {
   checked?: boolean;
   language?: string;
   preview?: boolean;
+  calloutIcon?: string;
+  calloutColor?: CalloutColor;
   caption?: string;
   level?: number;
   style?: AppendBlockListStyle;
@@ -775,6 +787,8 @@ type NormalizedAppendBlockInput = {
   checked: boolean;
   language: string;
   preview?: boolean;
+  calloutIcon?: string;
+  calloutColor?: CalloutColor;
   caption?: string;
   legacyType?: AppendBlockLegacyType;
   tableData?: string[][];
@@ -858,6 +872,7 @@ export async function deleteDocFromWorkspace(
   workspaceId: string,
   docId: string,
 ) {
+  assertSyncWritable(socket);
   if (docId === workspaceId) {
     throw new Error("delete_doc cannot delete the workspace metadata document; use delete_workspace instead.");
   }
@@ -2162,6 +2177,11 @@ export function registerDocTools(
       throw new Error("Code language is too long (max 64 chars).");
     }
 
+    if (normalized.type !== "callout" && normalized.strict &&
+      (raw.calloutIcon !== undefined || raw.calloutColor !== undefined)) {
+      throw new Error("The 'calloutIcon' and 'calloutColor' fields can only be used with type='callout'.");
+    }
+
     if (normalized.type === "divider" && normalized.text.length > 0 && normalized.strict) {
       throw new Error("Divider blocks do not accept text.");
     }
@@ -2395,6 +2415,8 @@ export function registerDocTools(
       checked: Boolean(parsed.checked),
       language,
       preview: parsed.preview,
+      calloutIcon: parsed.calloutIcon,
+      calloutColor: parsed.calloutColor,
       caption: parsed.caption,
       legacyType: typeInfo.legacyType,
       tableData,
@@ -2586,16 +2608,57 @@ export function registerDocTools(
     return { parentId, parentBlock, children, insertIndex };
   }
 
-  function blockSnapshot(blocks: Y.Map<any>, blockId: string): Record<string, unknown> | null {
+  function firstCalloutParagraph(blocks: Y.Map<any>, callout: Y.Map<any>) {
+    for (const id of childIdsFrom(callout.get("sys:children"))) {
+      const child = findBlockById(blocks, id);
+      if (child?.get("sys:flavour") === "affine:paragraph") return { id, block: child };
+    }
+  }
+
+  function createCalloutParagraph(text: string | TextDelta[]): { blockId: string; block: Y.Map<any> } {
+    const blockId = generateId();
+    const block = new Y.Map<any>();
+    setSysFields(block, blockId, "affine:paragraph");
+    block.set("sys:parent", null);
+    block.set("sys:children", new Y.Array<string>());
+    block.set("prop:type", "text");
+    block.set("prop:text", makeText(text));
+    return { blockId, block };
+  }
+
+  // AFFiNE v0.27.3 callout-model.ts defines IconData and backgroundColorName.
+  // BlockSuite's flat-native-y/y-map-updater.ts stores icon members as dot keys.
+  // Older MCP-created callouts can instead store the icon in one object.
+  function readCalloutAppearance(block: Y.Map<any>): { calloutIcon: string | null; calloutColor: string | null } {
+    const storedIcon: unknown = block.get("prop:icon");
+    const legacy = storedIcon instanceof Y.Map ? storedIcon.toJSON() : storedIcon;
+    const icon = block.has("prop:icon.type") || block.has("prop:icon.unicode")
+      ? { type: block.get("prop:icon.type"), unicode: block.get("prop:icon.unicode") }
+      : legacy;
+    return {
+      calloutIcon: isPlainObjectRecord(icon) && icon.type === "emoji" ? asStringOrNull(icon.unicode) : null,
+      calloutColor: asStringOrNull(block.get("prop:backgroundColorName")),
+    };
+  }
+
+  function writeCalloutIcon(block: Y.Map<any>, unicode: string): void {
+    block.set("prop:icon.type", "emoji");
+    block.set("prop:icon.unicode", unicode);
+  }
+
+  function blockSnapshot(blocks: Y.Map<any>, blockId: string, includeCalloutBody = false): Record<string, unknown> | null {
     const block = findBlockById(blocks, blockId);
     if (!block) return null;
 
-    const rawText = block.get("prop:text");
+    const rawFlavour = block.get("sys:flavour");
+    const textBlock = includeCalloutBody && rawFlavour === "affine:callout"
+      ? firstCalloutParagraph(blocks, block)?.block ?? block
+      : block;
+    const rawText = textBlock.get("prop:text");
     const rawType = block.get("prop:type");
     const rawChecked = block.get("prop:checked");
     const rawLanguage = block.get("prop:language");
     const rawPreview = block.get("prop:preview");
-    const rawFlavour = block.get("sys:flavour");
     const hasRichText = rawText instanceof Y.Text || typeof rawText === "string";
     return {
       id: blockId,
@@ -2607,11 +2670,12 @@ export function registerDocTools(
       checked: typeof rawChecked === "boolean" ? rawChecked : null,
       language: typeof rawLanguage === "string" ? rawLanguage : null,
       preview: typeof rawPreview === "boolean" ? rawPreview : null,
+      ...(rawFlavour === "affine:callout" ? readCalloutAppearance(block) : {}),
       childIds: childIdsFrom(block.get("sys:children")),
     };
   }
 
-  function editableBlockType(block: Y.Map<any>): BlockEditType | null {
+  function editableBlockType(block: Y.Map<any>): Exclude<BlockEditType, "callout"> | null {
     const flavour = block.get("sys:flavour");
     if (flavour === "affine:list") return "list";
     if (flavour === "affine:code") return "code";
@@ -2949,22 +3013,16 @@ export function registerDocTools(
         setSysFields(block, blockId, "affine:callout");
         block.set("sys:parent", null);
         const calloutChildren = new Y.Array<string>();
-        const textBlockId = generateId();
-        const textBlock = new Y.Map<any>();
-        setSysFields(textBlock, textBlockId, "affine:paragraph");
-        textBlock.set("sys:parent", null);
-        textBlock.set("sys:children", new Y.Array<string>());
-        textBlock.set("prop:type", "text");
-        textBlock.set("prop:text", makeText(normalized.deltas ?? content));
-        calloutChildren.push([textBlockId]);
+        const paragraph = createCalloutParagraph(normalized.deltas ?? content);
+        calloutChildren.push([paragraph.blockId]);
         block.set("sys:children", calloutChildren);
-        block.set("prop:icon", { type: "emoji", unicode: "💡" });
-        block.set("prop:backgroundColorName", "grey");
+        writeCalloutIcon(block, normalized.calloutIcon ?? "💡");
+        block.set("prop:backgroundColorName", normalized.calloutColor ?? "grey");
         return {
           blockId,
           block,
           flavour: "affine:callout",
-          extraBlocks: [{ blockId: textBlockId, block: textBlock }],
+          extraBlocks: [paragraph],
         };
       }
       case "latex": {
@@ -6348,6 +6406,8 @@ export function registerDocTools(
         checked: boolean | null;
         language: string | null;
         preview: boolean | null;
+        calloutIcon?: string | null;
+        calloutColor?: string | null;
         childIds: string[];
       }> = [];
       let title = "";
@@ -6395,6 +6455,7 @@ export function registerDocTools(
             checked: typeof checked === "boolean" ? checked : null,
             language: typeof language === "string" ? language : null,
             preview: typeof preview === "boolean" ? preview : null,
+            ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
             childIds,
             ...(flavour === "affine:image"
               ? {
@@ -6464,7 +6525,7 @@ export function registerDocTools(
           .refine(ids => new Set(ids).size === ids.length, "blockIds must not contain duplicates.")
           .optional()
           .describe("Optional block IDs to return (1-200). Results keep document order; missing IDs are listed explicitly. Targeted responses include only selected blocks and selected plain text, without rendered Markdown."),
-        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. Use a full read before editing rich text."),
+        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. All views include the emoji icon and background color for callouts. Use a full read before editing rich text."),
         includePlainText: z.boolean().optional().describe("Include aggregated selected plainText. Defaults to true for full and false for compact/outline."),
         section: z.string().min(1).optional().describe("Heading block ID through the next heading of the same or higher level (exclusive). Mutually exclusive with other selectors."),
         tail: z.number().int().min(1).max(10000).optional().describe("Last N top-level content blocks (children of notes or orphan roots), including descendants. Excludes page/note/surface wrappers."),
@@ -7159,6 +7220,8 @@ export function registerDocTools(
     checked?: boolean;
     language?: string;
     preview?: boolean;
+    calloutIcon?: string;
+    calloutColor?: CalloutColor;
     caption?: string;
     level?: number;
     style?: AppendBlockListStyle;
@@ -7251,6 +7314,7 @@ export function registerDocTools(
         checked: z.boolean().optional().describe("Todo state when type is todo"),
         language: z.string().optional().describe("Code language when type is code"),
         preview: z.boolean().optional().describe("Initial preview state when type is code (for example, open an html code block in Preview). Omit to keep AFFiNE's default."),
+        ...CalloutAppearanceSchema,
         caption: z.string().optional().describe("Code caption when type is code"),
         strict: z.boolean().optional().describe("Strict validation mode (default true)"),
         placement: z
@@ -11241,9 +11305,11 @@ export function registerDocTools(
       params.style === undefined &&
       params.level === undefined &&
       params.language === undefined &&
-      params.preview === undefined
+      params.preview === undefined &&
+      params.calloutIcon === undefined &&
+      params.calloutColor === undefined
     ) {
-      throw new Error("update_block requires at least one of text, checked, type, style, level, language, or preview.");
+      throw new Error("update_block requires at least one of text, checked, type, style, level, language, preview, calloutIcon, or calloutColor.");
     }
     const language = params.language === undefined
       ? undefined
@@ -11261,10 +11327,10 @@ export function registerDocTools(
       throw new Error(`Block '${params.blockId}' not found.`);
     }
 
-    const currentType = editableBlockType(block);
+    const currentType = block.get("sys:flavour") === "affine:callout" ? "callout" : editableBlockType(block);
     if (!currentType) {
       throw new Error(
-        `Block '${params.blockId}' has flavour '${String(block.get("sys:flavour"))}' — update_block supports paragraph, heading, quote, list, and code blocks.`
+        `Block '${params.blockId}' has flavour '${String(block.get("sys:flavour"))}' — update_block supports paragraph, heading, quote, list, code, and callout blocks.`
       );
     }
     const requestedType = params.type ?? currentType;
@@ -11293,8 +11359,11 @@ export function registerDocTools(
     if (params.preview !== undefined && requestedType !== "code") {
       throw new Error("The 'preview' field can only be used with a code block.");
     }
+    if (requestedType !== "callout" && (params.calloutIcon !== undefined || params.calloutColor !== undefined)) {
+      throw new Error("The 'calloutIcon' and 'calloutColor' fields can only be used with a callout block.");
+    }
 
-    const previous = blockSnapshot(blocks, params.blockId);
+    const previous = blockSnapshot(blocks, params.blockId, true);
     const changed: string[] = [];
     const markChanged = (field: string) => {
       if (!changed.includes(field)) changed.push(field);
@@ -11343,15 +11412,42 @@ export function registerDocTools(
         block.set("prop:preview", params.preview);
         markChanged("preview");
       }
+    } else if (requestedType === "callout") {
+      const { calloutIcon, calloutColor } = readCalloutAppearance(block);
+      if (params.calloutIcon !== undefined && params.calloutIcon !== calloutIcon) {
+        for (const key of block.keys()) {
+          if (key === "prop:icon" || key.startsWith("prop:icon.")) block.delete(key);
+        }
+        writeCalloutIcon(block, params.calloutIcon);
+        markChanged("calloutIcon");
+      }
+      if (params.calloutColor !== undefined && params.calloutColor !== calloutColor) {
+        block.set("prop:backgroundColorName", params.calloutColor);
+        markChanged("calloutColor");
+      }
     }
 
     if (params.text !== undefined) {
-      const rawText = block.get("prop:text");
-      const textMatches = typeof params.text === "string"
-        ? asText(rawText) === params.text
-        : isDeepStrictEqual(richTextValueToDeltas(rawText) ?? [], canonicalTextDeltas(params.text));
-      if (!textMatches) {
-        block.set("prop:text", makeText(params.text));
+      const textBlock = requestedType === "callout" ? firstCalloutParagraph(blocks, block)?.block : block;
+      if (textBlock) {
+        const rawText = textBlock.get("prop:text");
+        const textMatches = typeof params.text === "string"
+          ? asText(rawText) === params.text
+          : isDeepStrictEqual(richTextValueToDeltas(rawText) ?? [], canonicalTextDeltas(params.text));
+        if (!textMatches) {
+          textBlock.set("prop:text", makeText(params.text));
+          markChanged("text");
+        }
+      } else {
+        const paragraph = createCalloutParagraph(params.text);
+        blocks.set(paragraph.blockId, paragraph.block);
+        ensureChildrenArray(block).insert(0, [paragraph.blockId]);
+        markChanged("text");
+      }
+      // Versions through v1.7.0 stored the body on the callout itself. Once a
+      // replacement is saved in a paragraph, the old text must stop appearing in reads.
+      if (requestedType === "callout" && asText(block.get("prop:text")).length > 0) {
+        block.delete("prop:text");
         markChanged("text");
       }
     }
@@ -11361,7 +11457,7 @@ export function registerDocTools(
       blockId: params.blockId,
       changed,
       previous,
-      block: blockSnapshot(blocks, params.blockId),
+      block: blockSnapshot(blocks, params.blockId, true),
     };
   }
 
@@ -11406,8 +11502,20 @@ export function registerDocTools(
         throw new Error(`Document '${params.docId}' not found or has no content.`);
       }
 
-      const pendingUpdate = captureDocUpdate(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
+      if (edits.length > 1) {
+        const textEdits = edits.filter(edit => edit.text !== undefined);
+        const textEditIds = new Set(textEdits.map(edit => edit.blockId));
+        for (const edit of textEdits) {
+          const block = findBlockById(blocks, edit.blockId);
+          if (block?.get("sys:flavour") !== "affine:callout") continue;
+          const child = firstCalloutParagraph(blocks, block);
+          if (child && textEditIds.has(child.id)) {
+            throw new Error(`Edits '${edit.blockId}' and '${child.id}' both replace the same callout paragraph text.`);
+          }
+        }
+      }
+      const pendingUpdate = captureDocUpdate(doc);
       const results = doc.transact(() => edits.map(edit => applyBlockEdit(blocks, edit)));
       const updated = results.filter(result => result.updated).length;
       // Hash the state used for this edit so a later external edit cannot be folded into the token.
@@ -12404,7 +12512,7 @@ export function registerDocTools(
     {
       title: "Update Block",
       description:
-        "Partially update one paragraph, heading, quote, list, or code block while preserving its block id. Omitted fields remain unchanged. Paragraph/heading/quote conversions preserve ids; cross-flavour conversions are rejected. Returns the resulting document revision for the next expectedRevision check. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
+        "Partially update one paragraph, heading, quote, list, code, or callout block while preserving its block id. Omitted fields remain unchanged. Callout text edits target the first child paragraph. Paragraph/heading/quote conversions preserve ids; cross-flavour conversions are rejected. Returns the resulting document revision for the next expectedRevision check. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
       inputSchema: {
         return: ReturnMode,
         workspaceId: WorkspaceId.optional(),
@@ -12419,7 +12527,7 @@ export function registerDocTools(
     "update_blocks",
     {
       title: "Update Blocks",
-      description: "Apply several update_block edits within one document using one content update. Each block id must be unique. If any edit is invalid, no content update is sent. Returns per-block results in input order and the resulting document revision.",
+      description: "Apply several update_block edits within one document using one content update. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. If any edit is invalid, no content update is sent. Returns per-block results in input order and the resulting document revision.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
