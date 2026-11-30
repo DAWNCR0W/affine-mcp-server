@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.0] - 2026-11-30
+
 ### Added
 - Create and edit callout emoji, background colors, and body text with `append_block`, `update_block`, and `update_blocks`. Callout appearance is available in `read_doc` and editing snapshots (#497).
+
+### Changed
+- Update the locked `jose` dependency from 6.2.17 to 6.2.18 (#496).
 
 ### Fixed
 - Restore realtime reads and writes on AFFiNE 0.27.5+ by selecting `space:join-batch` per connection, subscribing to each document, and sending protocol-1 write intent. Retain legacy joins for 0.27.4 and expose join mode, protocol, and client-version overrides.
@@ -1120,4 +1125,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.13.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.13.1
 [3.14.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.14.0
 [3.15.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.15.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.15.0...HEAD
+[3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.16.0...HEAD
