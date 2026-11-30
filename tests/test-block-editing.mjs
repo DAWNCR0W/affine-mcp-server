@@ -981,6 +981,29 @@ async function main() {
     expectEqual(markdown.markdown.includes('[GitLab](https://gitlab.com)'), true, 'export_doc_markdown link');
     expectEqual(markdown.markdown.includes('\\|'), true, 'export_doc_markdown escaped table pipe');
 
+    const calloutDocument = { workspaceId: state.workspaceId, docId: state.docId };
+    const callout = await call('append_block', {
+      ...calloutDocument, type: 'callout', text: 'Original callout body', calloutIcon: '🧪', calloutColor: 'blue',
+    });
+    const calloutBefore = await call('read_doc', { ...calloutDocument, blockIds: [callout.blockId] });
+    expectEqual(calloutBefore.blocks[0]?.calloutIcon, '🧪', 'callout initial emoji');
+    expectEqual(calloutBefore.blocks[0]?.calloutColor, 'blue', 'callout initial background');
+    const calloutBodyId = calloutBefore.blocks[0]?.childIds[0];
+    expectTruthy(calloutBodyId, 'callout child paragraph id');
+    const updatedCallout = await call('update_block', {
+      ...calloutDocument, blockId: callout.blockId, expectedRevision: calloutBefore.revision,
+      text: 'Updated callout body', calloutColor: 'teal',
+    });
+    expectEqual(updatedCallout.previous?.text, 'Original callout body', 'callout previous body');
+    expectEqual(updatedCallout.block?.text, 'Updated callout body', 'callout updated body');
+    const calloutAfter = await call('read_doc', {
+      ...calloutDocument, blockIds: [callout.blockId, calloutBodyId], view: 'compact',
+    });
+    expectEqual(calloutAfter.revision, updatedCallout.revision, 'callout persisted revision');
+    expectEqual(calloutAfter.blocks[0]?.calloutIcon, '🧪', 'callout preserves omitted emoji');
+    expectEqual(calloutAfter.blocks[0]?.calloutColor, 'teal', 'callout persisted background');
+    expectEqual(calloutAfter.blocks[1]?.text, 'Updated callout body', 'callout persisted child text');
+
     state.updatedDate = await readWorkspacePageUpdatedDate(state.workspaceId, state.docId, state.creatorId);
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));
     console.log();

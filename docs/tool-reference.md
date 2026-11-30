@@ -372,6 +372,27 @@ creation leaves AFFiNE's default behavior intact; omitting it during an update
 preserves the existing state. Preview rendering depends on the language and the
 AFFiNE client, so setting the state does not add renderers for unsupported languages.
 
+#### Callout appearance and body
+
+With `append_block` and `type: "callout"`, pass `calloutIcon` as a single
+emoji and `calloutColor` as one of `grey`, `blue`, `green`, `magenta`,
+`orange`, `purple`, `red`, `teal`, or `yellow`. Omitted values default to
+💡 and `grey`. Other block types reject these fields unless `strict: false`.
+
+`update_block` and `update_blocks` accept both fields for existing callouts.
+Omitted fields preserve their stored values. A `text` edit updates the first
+child paragraph in place and preserves other children. If the callout has no
+child paragraph, the edit adds one. Pass a plain string or rich-text deltas.
+Use a single target ID for the paragraph's text in a batch, either the
+callout or its child paragraph.
+
+All `read_doc` views and editing snapshots include `calloutIcon` and
+`calloutColor` for callouts. `calloutIcon` is `null` for an absent icon or
+a named AFFiNE icon. `calloutColor` is `null` when unset. In `read_doc`, the
+body remains a separate child row. An `update_block` or `update_blocks`
+snapshot shows the first child paragraph's text and deltas. Markdown exports
+use a plain admonition.
+
 For inline-rich-text blocks, `append_block.text`, `update_block.text`, and `update_table_cell.text` accept either a string or a delta array. Each delta requires a string `insert` and may contain arbitrary `attributes`; the server passes attributes through without restricting them to a fixed formatting vocabulary.
 
 ```json

@@ -5,6 +5,7 @@
     "test-blob-live.mjs": "integration",
     "test-blob-upload-contract.mjs": "fast",
     "test-block-editing.mjs": "integration",
+    "test-callout-editing.mjs": "fast",
     "test-canvas-tool-map-demo.mjs": "integration",
     "test-capabilities-blob-upload.mjs": "fast",
     "test-capabilities-fidelity.mjs": "integration",
@@ -110,6 +111,7 @@
     "fast": [
       "test-auth-session.mjs",
       "test-blob-upload-contract.mjs",
+      "test-callout-editing.mjs",
       "test-capabilities-blob-upload.mjs",
       "test-cli-commands.mjs",
       "test-cli-onboarding.mjs",
