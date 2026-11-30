@@ -390,8 +390,10 @@ All `read_doc` views and editing snapshots include `calloutIcon` and
 `calloutColor` for callouts. `calloutIcon` is `null` for an absent icon or
 a named AFFiNE icon. `calloutColor` is `null` when unset. In `read_doc`, the
 body remains a separate child row. An `update_block` or `update_blocks`
-snapshot shows the first child paragraph's text and deltas. Markdown exports
-use a plain admonition.
+snapshot shows the first child paragraph's text and deltas. Older callouts
+can store text directly on the callout. A body edit replaces that text with
+the child paragraph, and appearance edits preserve the existing body.
+Markdown exports use a plain admonition.
 
 For inline-rich-text blocks, `append_block.text`, `update_block.text`, and `update_table_cell.text` accept either a string or a delta array. Each delta requires a string `insert` and may contain arbitrary `attributes`; the server passes attributes through without restricting them to a fixed formatting vocabulary.
 
