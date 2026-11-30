@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import fsPromises, { mkdir, mkdtemp, realpath, rm, symlink, writeFile, appendFile, truncate, rename } from "node:fs/promises";
+import fsPromises, { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile, appendFile, truncate, rename } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,10 +15,14 @@ import {
   openUploadFile,
   createUploadFileStream,
   loadBlobUploadConfig,
+  loadBlobDownloadConfig,
+  resolveBlobOutputTarget,
+  writeBlobOutput,
   normalizeBlobKey,
   validateBlobRedirect,
   registerBlobTools,
 } from "../dist/tools/blobStorage.js";
+import { createToolFilter } from "../dist/toolSurface.js";
 import { normalizeBlobSourceId } from "../dist/urlSafety.js";
 
 function parseToolResult(result) {
@@ -43,9 +47,11 @@ function expectToolFailure(result, expected, label) {
 
 class ToolRegistry {
   tools = new Map();
+  definitions = new Map();
 
-  registerTool(name, _definition, handler) {
+  registerTool(name, definition, handler) {
     this.tools.set(name, handler);
+    this.definitions.set(name, definition);
   }
 }
 
@@ -616,6 +622,251 @@ async function testGetBlobContract() {
   }
 }
 
+async function testGetBlobOutputPathContract() {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+  const pngSha = createHash("sha256").update(png).digest("hex");
+  const affine = await listen((req, res) => {
+    const blobs = "/api/workspaces/workspace-1/blobs/";
+    if (req.url === `${blobs}card.png` || req.url === `${blobs}Folder%2Fcard.png`) {
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(png);
+    } else if (req.url === `${blobs}notes.txt`) {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("hello");
+    } else if (req.url === `${blobs}declared-big.bin`) {
+      res.writeHead(200, { "content-length": "64" });
+      res.end(Buffer.alloc(64));
+    } else if (req.url === `${blobs}chunked-big.bin`) {
+      res.writeHead(200);
+      res.write(Buffer.alloc(8, 1));
+      res.end(Buffer.alloc(8, 2));
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  const sandbox = await realpath(await mkdtemp(path.join(tmpdir(), "affine-mcp-blob-out-")));
+  try {
+    const root = path.join(sandbox, "allowed");
+    const outside = path.join(sandbox, "outside");
+    await mkdir(root);
+    await mkdir(outside);
+    await writeFile(path.join(outside, "secret.txt"), "secret");
+    await symlink(outside, path.join(root, "escape-dir"));
+    await symlink(path.join(outside, "secret.txt"), path.join(root, "escape.txt"));
+
+    assert.deepEqual(loadBlobDownloadConfig({}), { fileRoots: [] });
+    assert.deepEqual(loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: ` ${root} ` }), { fileRoots: [root] });
+    assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: "relative/dir" }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entries must be absolute/);
+    assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: path.join(sandbox, "missing") }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entry does not exist/);
+
+    assert.deepEqual(loadBlobDownloadConfig({}, { profile: "read_only" }), { fileRoots: [] });
+
+    const downloadEnv = { AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: root };
+    const bearerHttpEnv = { ...downloadEnv, MCP_TRANSPORT: "http", AFFINE_MCP_AUTH_MODE: "bearer" };
+    const allowedDownload = loadBlobDownloadConfig(bearerHttpEnv, createToolFilter(bearerHttpEnv));
+    assert.deepEqual(allowedDownload, { fileRoots: [root] }, "explicit roots enable file output in full bearer HTTP mode");
+    assert.deepEqual(
+      loadBlobDownloadConfig(downloadEnv, { profile: "full", oauthServiceWritesAllowed: true }),
+      { fileRoots: [root] },
+      "acknowledged OAuth service writes retain configured output roots",
+    );
+
+    const gql = { baseUrl: affine.baseUrl, async getConnectionAuth() { return { headers: {} }; } };
+    const register = (downloadConfig) => {
+      const registry = new ToolRegistry();
+      registerBlobTools(registry, gql, undefined, {}, downloadConfig);
+      register.definition = registry.definitions.get("get_blob");
+      return registry.tools.get("get_blob");
+    };
+    // File output changes the host, so get_blob is advertised as read-only only while it is disabled.
+    register(loadBlobDownloadConfig({}));
+    assert.equal(register.definition.annotations, undefined, "disabled outputPath keeps the static read-only annotations");
+    const getBlob = register(allowedDownload);
+    assert.deepEqual(register.definition.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false });
+    const failed = (result, error, label, code = "blob_read_failed") =>
+      expectToolFailure(result, { code, retryable: false, status: "failed", error }, label);
+    const entries = async (directory) => (await readdir(directory)).sort();
+
+    // Without AFFINE_BLOB_DOWNLOAD_FILE_ROOTS, outputPath is rejected before any request.
+    const beforeUnconfigured = affine.requests.length;
+    const disabled = failed(
+      await register(loadBlobDownloadConfig({}))({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "card.png") }),
+      /outputPath downloads are disabled/,
+      "disabled",
+    );
+    assert.equal(disabled.outputPath, path.join(root, "card.png"));
+    assert.equal(affine.requests.length, beforeUnconfigured);
+
+    const writeRestrictions = [
+      ["read_only profile", createToolFilter({ AFFINE_TOOL_PROFILE: "read_only" })],
+      ["authoring profile", createToolFilter({ AFFINE_TOOL_PROFILE: "authoring" })],
+      ["write group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "write" })],
+      ["destructive group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "destructive" })],
+      ["blobs.write group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "blobs.write" })],
+      ["OAuth service writes denied", { ...createToolFilter({}), oauthServiceWritesAllowed: false }],
+    ];
+    const outputPath = path.join(root, "blocked.png");
+    for (const [label, restrictions] of writeRestrictions) {
+      const config = loadBlobDownloadConfig(downloadEnv, restrictions);
+      assert.deepEqual(config.fileRoots, [], label);
+      assert.ok(config.disabledReason, label);
+      const getRestrictedBlob = register(config);
+      assert.equal(register.definition.annotations, undefined, label);
+      const before = affine.requests.length;
+      failed(
+        await getRestrictedBlob({ workspaceId: "workspace-1", key: "card.png", outputPath }),
+        /outputPath downloads are disabled/,
+        label,
+      );
+      assert.equal(affine.requests.length, before, `${label}: rejected output must not download`);
+      await assert.rejects(() => lstat(outputPath), { code: "ENOENT" }, label);
+      const inline = await getRestrictedBlob({ workspaceId: "workspace-1", key: "card.png" });
+      assert.deepEqual(inline.content[1], { type: "image", data: png.toString("base64"), mimeType: "image/png" }, label);
+    }
+
+    let requests = affine.requests.length;
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: "relative/card.png" }), /absolute path/, "relative");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", overwrite: true }), /overwrite requires outputPath/, "overwrite alone");
+
+    // Outside the root, through '..' or through a symlinked directory: same rejection, nothing written.
+    const outsideError = /not a writable location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS/;
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(outside, "card.png") }), outsideError, "outside root");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: `${root}/../outside/card.png` }), /'\.\.' segments/, "dot-dot");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "escape-dir", "card.png") }), outsideError, "symlinked directory");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "escape-dir", "new", "card.png") }), outsideError, "missing dir below symlink");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "escape-dir") }), outsideError, "symlinked directory target");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: sandbox }), outsideError, "parent of root");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "Folder/card.png", outputPath: outside }), outsideError, "unusable key outside root");
+    assert.deepEqual(await entries(outside), ["secret.txt"]);
+    assert.equal(affine.requests.length, requests, "rejected destinations must not start a download");
+
+    // A file path inside the root: missing parents are created and only metadata is returned.
+    async function downloadWithPermissiveUmask(args) {
+      if (process.platform === "win32") return getBlob(args);
+      const previousUmask = process.umask(0);
+      try {
+        return await getBlob(args);
+      } finally {
+        process.umask(previousUmask);
+      }
+    }
+    const nestedPath = path.join(root, "photos", "2026", "card.png");
+    const saved = await downloadWithPermissiveUmask({ workspaceId: "workspace-1", key: "card.png", outputPath: nestedPath });
+    assert.equal(saved.isError, undefined);
+    assert.deepEqual(parseToolResult(saved), {
+      workspaceId: "workspace-1",
+      key: "card.png",
+      contentType: "image/png",
+      path: nestedPath,
+      size: png.length,
+      sha256: pngSha,
+    });
+    assert.equal(saved.content.length, 1, "outputPath must not return the blob inline");
+    assert.deepEqual(await readFile(nestedPath), png);
+    if (process.platform !== "win32") {
+      assert.equal((await lstat(nestedPath)).mode & 0o777, 0o600, "new output is owner-readable and writable");
+      assert.equal((await lstat(path.dirname(nestedPath))).mode & 0o777, 0o700, "new output directories are private");
+    }
+
+    // Existing files are kept unless overwrite is set, and the check runs before downloading.
+    requests = affine.requests.length;
+    failed(
+      await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: nestedPath }),
+      /outputPath already exists/,
+      "exists",
+      "blob_output_exists",
+    );
+    assert.equal(affine.requests.length, requests);
+    assert.deepEqual(await readFile(nestedPath), png);
+    if (process.platform !== "win32") await chmod(nestedPath, 0o644);
+    const replaced = parseToolResult(await downloadWithPermissiveUmask({
+      workspaceId: "workspace-1", key: "notes.txt", outputPath: nestedPath, overwrite: true,
+    }));
+    assert.equal(replaced.contentType, "text/plain");
+    assert.equal(replaced.size, 5);
+    assert.equal(await readFile(nestedPath, "utf8"), "hello");
+    if (process.platform !== "win32") {
+      assert.equal((await lstat(nestedPath)).mode & 0o777, 0o600, "replacement is private even when the original file was public");
+    }
+    assert.deepEqual(await entries(path.dirname(nestedPath)), ["card.png"], "no temporary file may remain");
+
+    // Overwriting a symlink replaces the link itself, never the file it points to.
+    failed(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: path.join(root, "escape.txt") }), /already exists/, "symlink exists", "blob_output_exists");
+    await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: path.join(root, "escape.txt"), overwrite: true });
+    assert.equal(await readFile(path.join(outside, "secret.txt"), "utf8"), "secret");
+    assert.equal((await lstat(path.join(root, "escape.txt"))).isFile(), true);
+
+    // A directory target (the root itself, or a new path ending in a separator) uses the blob key as filename.
+    const intoRoot = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "affine://blob/card.png", outputPath: root }));
+    assert.equal(intoRoot.path, path.join(root, "card.png"));
+    assert.deepEqual(await readFile(path.join(root, "card.png")), png);
+    const intoNewDirectory = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: `${path.join(root, "inbox")}${path.sep}` }));
+    assert.equal(intoNewDirectory.path, path.join(root, "inbox", "card.png"));
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: root }), /already exists/, "directory target exists", "blob_output_exists");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "Folder/card.png", outputPath: root }), /cannot be used as a filename/, "key with slash");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: `${nestedPath}${path.sep}` }), outsideError, "file used as directory");
+
+    // maxBytes applies to the declared and the streamed size; failures leave no file behind.
+    const limitDirectory = path.join(root, "limits");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "declared-big.bin", outputPath: path.join(limitDirectory, "a.bin"), maxBytes: 16 }), /configured limit is 16 bytes/, "declared size");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "b.bin"), maxBytes: 12 }), /configured limit of 12 bytes/, "streamed size");
+    assert.deepEqual(await entries(limitDirectory), []);
+    await writeFile(path.join(limitDirectory, "keep.bin"), "keep");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "keep.bin"), maxBytes: 12, overwrite: true }), /configured limit of 12 bytes/, "streamed size with overwrite");
+    assert.equal(await readFile(path.join(limitDirectory, "keep.bin"), "utf8"), "keep", "a failed download must keep the existing file");
+    assert.deepEqual(await entries(limitDirectory), ["keep.bin"]);
+    assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "c.bin"), maxBytes: 16 })).size, 16);
+
+    // A missing blob creates neither the file nor its parent directories.
+    failed(await getBlob({ workspaceId: "workspace-1", key: "missing.png", outputPath: path.join(root, "never", "missing.png") }), /was not found/, "missing blob", "blob_not_found");
+    await assert.rejects(() => lstat(path.join(root, "never")), { code: "ENOENT" });
+
+    // A deadline that expires while the last bytes are written must not publish the file.
+    const deadlineDirectory = path.join(root, "deadline");
+    await mkdir(deadlineDirectory);
+    await writeFile(path.join(deadlineDirectory, "kept.bin"), "kept");
+    for (const [name, overwrite] of [["new.bin", false], ["kept.bin", true]]) {
+      const controller = new AbortController();
+      const body = (async function* () { yield Buffer.from("late"); controller.abort(); })();
+      const target = await resolveBlobOutputTarget(path.join(deadlineDirectory, name), "late.bin", [root]);
+      await assert.rejects(
+        () => writeBlobOutput({ body, headers: new Headers() }, target, { maxBytes: 16, overwrite, fileRoots: [root], signal: controller.signal }),
+        /timed out/,
+      );
+    }
+    assert.deepEqual(await entries(deadlineDirectory), ["kept.bin"]);
+    assert.equal(await readFile(path.join(deadlineDirectory, "kept.bin"), "utf8"), "kept");
+
+    // A failing exclusive write must not remove the file a concurrent overwrite publishes.
+    const raceDirectory = path.join(root, "race");
+    await mkdir(raceDirectory);
+    const racePath = path.join(raceDirectory, "result.bin");
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const slowBody = (async function* () { yield Buffer.from("aaaa"); await gate; yield Buffer.alloc(32); })();
+    const first = writeBlobOutput({ body: slowBody, headers: new Headers() },
+      await resolveBlobOutputTarget(racePath, "a.bin", [root]), { maxBytes: 16, overwrite: false, fileRoots: [root] });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = writeBlobOutput({ body: (async function* () { yield Buffer.from("winner"); })(), headers: new Headers() },
+      await resolveBlobOutputTarget(racePath, "b.bin", [root]), { maxBytes: 16, overwrite: true, fileRoots: [root] });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    await assert.rejects(first, /configured limit of 16 bytes/);
+    assert.equal((await second).size, 6);
+    assert.equal(await readFile(racePath, "utf8"), "winner");
+    assert.deepEqual(await entries(raceDirectory), ["result.bin"]);
+
+    // Without outputPath the blob is still returned inline.
+    const inline = await getBlob({ workspaceId: "workspace-1", key: "card.png" });
+    assert.deepEqual(inline.content[1], { type: "image", data: png.toString("base64"), mimeType: "image/png" });
+    assert.equal("path" in parseToolResult(inline), false);
+  } finally {
+    await affine.close();
+    await rm(sandbox, { recursive: true, force: true });
+  }
+}
+
 function testRedirectPolicy() {
   const https = new URL("https://affine.example");
   for (const target of ["http://storage.example/file", "file:///etc/passwd", "ftp://storage.example/file", "https://user:password@storage.example/file"]) {
@@ -850,5 +1101,6 @@ testContentDecoding();
 testConfiguration();
 await testToolContract();
 await testGetBlobContract();
+await testGetBlobOutputPathContract();
 await testFilePathContract();
 console.log("Blob upload contract tests passed");

@@ -247,6 +247,29 @@ async function run() {
       hasFailures = true;
     }
 
+    // 0d. The actual server advertises host file output only when writes are enabled.
+    console.log("\nCase 0d: Blob output annotations follow effective write policy");
+    const blobSurfaceCases = [
+      ["full", "", false],
+      ["authoring", "", true],
+      ["full", "destructive", true],
+    ];
+    for (const [profile, disabledGroups, readOnly] of blobSurfaceCases) {
+      const entries = await listToolEntries({
+        MCP_TRANSPORT: "stdio",
+        AFFINE_MCP_AUTH_MODE: "bearer",
+        AFFINE_TOOL_PROFILE: profile,
+        AFFINE_DISABLED_GROUPS: disabledGroups,
+        AFFINE_DISABLED_TOOLS: "",
+        AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: __dirname,
+      });
+      const annotations = entries.find(tool => tool.name === "get_blob")?.annotations;
+      if (annotations?.readOnlyHint !== readOnly || annotations?.destructiveHint !== !readOnly) {
+        console.error(`Blob output annotations did not match ${profile} with disabled groups "${disabledGroups}".`);
+        hasFailures = true;
+      }
+    }
+
     // 1. Test "users" group consolidation
     console.log("\nCase 1: Disable group 'users'");
     const tools1 = await testFiltering({ AFFINE_DISABLED_GROUPS: "users" });

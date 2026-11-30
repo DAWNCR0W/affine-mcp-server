@@ -88,7 +88,7 @@ from the saved config file:
 | `AFFINE_CLIENT_VERSION` | No | `0.26.0` | AFFiNE web-client version sent as the `x-affine-version` header on GraphQL/REST requests. Servers that gate on client version reject sign-in with `403 UNSUPPORTED_CLIENT_VERSION` when it is too low; raise this if your deployment pins a higher minimum. Also used as the fallback override for `AFFINE_WS_CLIENT_VERSION`; an explicit value below `0.27.5-0` is rejected by batch servers |
 | `XDG_CONFIG_HOME` | No | `~/.config` | Changes the parent directory used for the saved `affine-mcp/config` file |
 
-### Blob upload safeguards
+### Blob upload and download safeguards
 
 These controls are environment-only and are not read from the saved config file.
 
@@ -98,6 +98,7 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_BLOB_UPLOAD_TIMEOUT_MS` | No | `30000` | Maximum time allowed for upload authentication and the multipart request |
 | `AFFINE_BLOB_UPLOAD_RESPONSE_MAX_BYTES` | No | `1048576` (1 MiB) | Maximum AFFiNE response body size read after an upload |
 | `AFFINE_BLOB_UPLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter (`:` on Linux/macOS, `;` on Windows), from which `upload_blob` may read files passed as `filePath`. Each entry must be an existing directory at startup |
+| `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter, into which `get_blob` may save blobs passed an `outputPath`. Each entry must be an existing directory at startup |
 
 `upload_blob` treats content as UTF-8 by default and preserves it exactly, including leading and trailing whitespace. Binary callers must pass `encoding: "base64"`; Base64 input is validated for canonical padding before it is decoded. ASCII whitespace inside explicit Base64 input is ignored.
 
@@ -106,6 +107,22 @@ These controls are environment-only and are not read from the saved config file.
 Every client that can call `upload_blob` can read any file under the configured roots and store it in a workspace it can write to. In HTTP mode that includes remote clients, so point the roots at dedicated upload directories, never at a home directory or `/`.
 
 On Linux the opened file is checked against the roots through `/proc/self/fd`, so swapping a path component during the upload cannot redirect it. Other platforms, and Linux without `/proc`, fall back to an inode comparison that a local user with write access to a directory inside a root can race. Keep the roots and their parent directories writable only by trusted users. This is an administrative trust requirement, not a sandbox for hostile local writers. Keep uploaded files unchanged until the call finishes: growth is excluded at the checked length and truncation fails the request.
+
+`get_blob` can save a blob to a file on the server host with `outputPath`, for example to assemble a PDF from photos stored in AFFiNE, instead of returning the bytes to the client. This is disabled until `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` is set:
+
+```bash
+AFFINE_BLOB_DOWNLOAD_FILE_ROOTS=/srv/affine-mcp/downloads
+```
+
+```json
+{ "workspaceId": "<workspace-id>", "key": "affine://blob/<key>", "outputPath": "/srv/affine-mcp/downloads/trip/photo-1.jpg" }
+```
+
+The result holds only `{ workspaceId, key, contentType, size, sha256, path }`. The path must be absolute and must not contain `..` segments; its existing directories are resolved with `realpath`, so symlinks cannot lead outside the roots. Missing parent directories are created inside the root. An existing directory, or a path ending in a separator, receives a file named after the blob key; keys containing a path separator need an explicit file name. Existing files are kept unless `overwrite: true` is passed. The body is streamed to disk under the same `maxBytes` limit as inline reads: without `overwrite` the file is created exclusively, with `overwrite` a temporary file in the same directory replaces the target only after a complete download. A failed download removes the file it created and leaves an existing file unchanged.
+
+File output requires the `full` tool profile. Disabling the `write`, `destructive`, or `blobs.write` group also disables `outputPath`. OAuth deployments additionally require `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`. These restrictions preserve inline reads wherever `get_blob` is available. The tool advertises `readOnlyHint: false` and `destructiveHint: true` only when file output is enabled.
+
+When enabled, any client with access to `get_blob`, including remote HTTP clients, can save blobs it can read under the download roots and replace files there with `overwrite`. On POSIX, files are created with mode `0600` and new directories with mode `0700`. On Windows, restrict access using directory ACLs. Use dedicated output roots that other services do not read as code or configuration. Give write access to the roots and their parent directories only to trusted local users. Concurrent calls for the same destination are serialized within one server process.
 
 ### Upstream response safeguards
 

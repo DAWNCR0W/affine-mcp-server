@@ -10,7 +10,7 @@ import { registerCommentTools } from "./tools/comments.js";
 import { registerHistoryTools } from "./tools/history.js";
 import { registerUserTools } from "./tools/user.js";
 import { registerUserCRUDTools } from "./tools/userCRUD.js";
-import { registerBlobTools } from "./tools/blobStorage.js";
+import { loadBlobDownloadConfig, registerBlobTools } from "./tools/blobStorage.js";
 import { registerNotificationTools } from "./tools/notifications.js";
 import { AuthSession, parseLoginMode } from "./authSession.js";
 import { registerAuthTools } from "./tools/auth.js";
@@ -72,6 +72,11 @@ const toolFilterEnvironment = createToolFilterEnvironment(config.authMode, proce
 
 // Tool filtering is parsed once at module load (not per-session in HTTP mode).
 const toolFilter = createToolFilter(toolFilterEnvironment);
+const blobDownloadConfig = loadBlobDownloadConfig(process.env, {
+  profile: toolFilter.profile,
+  disabledGroups: toolFilter.disabledGroups,
+  oauthServiceWritesAllowed: config.authMode !== "oauth" || config.oauthAllowServiceWrites,
+});
 
 if (config.authMode === "oauth" && !useHttpTransport) {
   throw new Error("AFFINE_MCP_AUTH_MODE=oauth requires MCP_TRANSPORT=http (or streamable/sse).");
@@ -204,7 +209,13 @@ async function buildServer() {
   if (config.authMode !== "oauth") {
     registerAuthTools(server, gql, config.baseUrl);
   }
-  registerBlobTools(server, gql, undefined, { workspaceId: config.defaultWorkspaceId });
+  registerBlobTools(
+    server,
+    gql,
+    undefined,
+    { workspaceId: config.defaultWorkspaceId },
+    blobDownloadConfig,
+  );
   registerNotificationTools(server, gql);
   stripSchemaDialect(server);
   return server;
