@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Create and edit callout emoji, background colors, and body text with `append_block`, `update_block`, and `update_blocks`. Callout appearance is available in `read_doc` and editing snapshots (#497).
+
 ### Fixed
 - Restore realtime reads and writes on AFFiNE 0.27.5+ by selecting `space:join-batch` per connection, subscribing to each document, and sending protocol-1 write intent. Retain legacy joins for 0.27.4 and expose join mode, protocol, and client-version overrides.
 - Bound (2 seconds by default, `AFFINE_WS_INFO_TIMEOUT_MS`) and cache authenticated compatibility discovery, preserve legacy date-form canaries, reject unsupported pre-beta.3 batch servers explicitly, and prevent every mutation when protocol 2 is selected.

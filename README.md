@@ -44,6 +44,7 @@ Highlights:
 - Updates database columns, select options, and view column order or visibility in place
 - Reads native database `created-by` (user ID) and `created-time` (timestamp) columns from row metadata; missing or invalid metadata returns `null` without backfilling it
 - Creates and updates code blocks with optional native preview state, with language and preview readback
+- Sets native callout emoji and background colors on creation or edit and returns both in document reads
 - Places, resizes, and connects images on edgeless canvases, with blob identifiers and geometry in readback
 - Appends canvas frames in creation-order presentation sequence while preserving their native background layering
 - Sets and clears native AFFiNE Journal dates with `set_doc_journal`
