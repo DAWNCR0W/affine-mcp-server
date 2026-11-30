@@ -2652,9 +2652,9 @@ export function registerDocTools(
 
     const rawFlavour = block.get("sys:flavour");
     const textBlock = includeCalloutBody && rawFlavour === "affine:callout"
-      ? firstCalloutParagraph(blocks, block)?.block
+      ? firstCalloutParagraph(blocks, block)?.block ?? block
       : block;
-    const rawText = textBlock?.get("prop:text");
+    const rawText = textBlock.get("prop:text");
     const rawType = block.get("prop:type");
     const rawChecked = block.get("prop:checked");
     const rawLanguage = block.get("prop:language");
@@ -11442,6 +11442,12 @@ export function registerDocTools(
         const paragraph = createCalloutParagraph(params.text);
         blocks.set(paragraph.blockId, paragraph.block);
         ensureChildrenArray(block).insert(0, [paragraph.blockId]);
+        markChanged("text");
+      }
+      // Versions through v1.7.0 stored the body on the callout itself. Once a
+      // replacement is saved in a paragraph, the old text must stop appearing in reads.
+      if (requestedType === "callout" && asText(block.get("prop:text")).length > 0) {
+        block.delete("prop:text");
         markChanged("text");
       }
     }

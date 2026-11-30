@@ -115,6 +115,38 @@ try {
   assert.equal((await read(newBody.block.childIds[0])).text, 'Added body');
   assert.equal((await read(list.blockId)).text, 'Keep this list');
 
+  const historical = await call('append_block', { type: 'callout' });
+  const historicalBlock = blocks.get(historical.blockId);
+  const historicalChildren = historicalBlock.get('sys:children');
+  blocks.delete(historicalChildren.get(0));
+  historicalChildren.delete(0);
+  historicalBlock.set('prop:text', new Y.Text('Legacy callout body'));
+  const appearanceOnly = await call('update_block', { blockId: historical.blockId, calloutColor: 'green' });
+  assert.equal(appearanceOnly.previous.text, 'Legacy callout body');
+  assert.equal(appearanceOnly.block.text, 'Legacy callout body');
+  assert.deepEqual(appearanceOnly.block.childIds, []);
+  assert.equal((await read(historical.blockId)).text, 'Legacy callout body');
+
+  const migrated = await call('update_block', {
+    blockId: historical.blockId, text: 'Native paragraph body', expectedRevision: appearanceOnly.revision,
+  });
+  assert.equal(migrated.previous.text, 'Legacy callout body');
+  assert.deepEqual(migrated.previous.deltas, [{ insert: 'Legacy callout body' }]);
+  assert.equal(migrated.block.text, 'Native paragraph body');
+  assert.deepEqual(migrated.changed, ['text']);
+  assert.equal(migrated.block.childIds.length, 1);
+  assert.equal(historicalBlock.has('prop:text'), false);
+  const migratedRead = await call('read_doc', { blockIds: [historical.blockId, migrated.block.childIds[0]] });
+  assert.equal(migratedRead.plainText, 'Native paragraph body');
+
+  // Some documents can already contain both forms after an editor upgrade.
+  historicalBlock.set('prop:text', new Y.Text('Stale container text'));
+  const reconciled = await call('update_block', { blockId: historical.blockId, text: 'Native paragraph body' });
+  assert.equal(reconciled.previous.text, 'Native paragraph body');
+  assert.deepEqual(reconciled.changed, ['text']);
+  assert.deepEqual(reconciled.block.childIds, migrated.block.childIds);
+  assert.equal(historicalBlock.has('prop:text'), false);
+
   await rejectedWithoutWrite('append_block', { type: 'paragraph', calloutIcon: '💡' }, /calloutIcon.*callout/);
   const relaxed = await call('append_block', { type: 'paragraph', calloutColor: 'red', strict: false });
   assert.equal(blocks.get(relaxed.blockId).has('prop:backgroundColorName'), false);
