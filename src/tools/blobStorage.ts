@@ -570,9 +570,10 @@ async function streamBlobOutput(
   }
 
   let created = true;
-  let owned: { dev: number; ino: number } | null = null;
+  // bigint keeps large device and inode numbers exact for the ownership check.
+  let owned: { dev: bigint; ino: bigint } | null = null;
   try {
-    owned = await handle.stat();
+    owned = await handle.stat({ bigint: true });
     await assertOpenedWithinRoots(handle, writePath, options.fileRoots, OUTPUT_OUTSIDE_ROOTS_ERROR);
     const hash = createHash("sha256");
     let size = 0;
@@ -605,7 +606,7 @@ async function streamBlobOutput(
     await handle.close().catch(() => undefined);
     if (created) {
       // Remove the path only while it is still the file this call created.
-      const current = await lstat(writePath).catch(() => null);
+      const current = await lstat(writePath, { bigint: true }).catch(() => null);
       if (current && owned && current.dev === owned.dev && current.ino === owned.ino) {
         await unlink(writePath).catch(() => undefined);
       }
