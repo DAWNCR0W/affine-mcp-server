@@ -13,6 +13,7 @@ import { requireMatchingConfirmation } from "../util/inputSchemas.js";
 import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody } from "../util/httpResponse.js";
 import { normalizeBlobSourceId } from "../urlSafety.js";
 import { isLoopbackHostname } from "../networkSecurity.js";
+import type { ToolProfile } from "../toolSurface.js";
 
 export type BlobContentEncoding = "utf8" | "base64";
 
@@ -189,22 +190,28 @@ export function loadBlobUploadConfig(env: NodeJS.ProcessEnv = process.env): Blob
   };
 }
 
-/**
- * The read_only tool profile promises no writes at all, so it disables
- * outputPath even when download roots are configured.
- */
+/** Applies the server's write restrictions without disabling inline reads. */
 export function loadBlobDownloadConfig(
   env: NodeJS.ProcessEnv = process.env,
-  toolProfile?: string,
+  {
+    profile = "full",
+    disabledGroups,
+    oauthServiceWritesAllowed = true,
+  }: { profile?: ToolProfile; disabledGroups?: ReadonlySet<string>; oauthServiceWritesAllowed?: boolean } = {},
 ): BlobDownloadConfig {
-  if (toolProfile === "read_only") {
-    return env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS?.trim()
-      ? { fileRoots: [], disabledReason: "AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the read_only tool profile." }
-      : { fileRoots: [] };
+  const roots = env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS;
+  if (!roots?.trim()) return { fileRoots: [] };
+  if (profile !== "full") {
+    return { fileRoots: [], disabledReason: `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the ${profile} tool profile.` };
   }
-  return {
-    fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS),
-  };
+  const disabledWriteGroup = ["write", "destructive", "blobs.write"].find((group) => disabledGroups?.has(group));
+  if (disabledWriteGroup) {
+    return { fileRoots: [], disabledReason: `The ${disabledWriteGroup} tool group is disabled.` };
+  }
+  if (!oauthServiceWritesAllowed) {
+    return { fileRoots: [], disabledReason: "File output in OAuth mode requires AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true." };
+  }
+  return { fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", roots) };
 }
 
 function assertWithinDecodedLimit(size: number, maxDecodedBytes: number): void {
@@ -481,7 +488,7 @@ async function createBlobOutputDirectories(target: BlobOutputTarget, fileRoots: 
   for (const name of target.missingDirectories) {
     const next = path.join(directory, name);
     try {
-      await mkdir(next);
+      await mkdir(next, { mode: 0o700 });
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
     }
@@ -556,7 +563,7 @@ async function streamBlobOutput(
     handle = await open(
       writePath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-      0o666,
+      0o600,
     );
   } catch (error) {
     if (errorCode(error) === "EEXIST" && !options.overwrite) {
@@ -819,7 +826,7 @@ export function registerBlobTools(
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
         maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
           .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
-        outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Only works inside directories listed in AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
+        outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Requires file output to be allowed by the server and a location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
         overwrite: z.boolean().optional().describe("Replace an existing file at outputPath. Defaults to false, which refuses to overwrite."),
       },
     },

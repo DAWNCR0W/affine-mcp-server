@@ -126,7 +126,7 @@ export const ALL_TOOLS = [
 ] as const;
 
 export type ToolName = typeof ALL_TOOLS[number];
-type ToolProfile = "full" | "read_only" | "core" | "authoring";
+export type ToolProfile = "full" | "read_only" | "core" | "authoring";
 type ToolAnnotations = {
   readOnlyHint: boolean;
   destructiveHint: boolean;

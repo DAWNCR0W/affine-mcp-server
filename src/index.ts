@@ -72,6 +72,11 @@ const toolFilterEnvironment = createToolFilterEnvironment(config.authMode, proce
 
 // Tool filtering is parsed once at module load (not per-session in HTTP mode).
 const toolFilter = createToolFilter(toolFilterEnvironment);
+const blobDownloadConfig = loadBlobDownloadConfig(process.env, {
+  profile: toolFilter.profile,
+  disabledGroups: toolFilter.disabledGroups,
+  oauthServiceWritesAllowed: config.authMode !== "oauth" || config.oauthAllowServiceWrites,
+});
 
 if (config.authMode === "oauth" && !useHttpTransport) {
   throw new Error("AFFINE_MCP_AUTH_MODE=oauth requires MCP_TRANSPORT=http (or streamable/sse).");
@@ -209,7 +214,7 @@ async function buildServer() {
     gql,
     undefined,
     { workspaceId: config.defaultWorkspaceId },
-    loadBlobDownloadConfig(process.env, toolFilter.profile),
+    blobDownloadConfig,
   );
   registerNotificationTools(server, gql);
   stripSchemaDialect(server);

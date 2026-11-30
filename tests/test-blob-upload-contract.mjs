@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import fsPromises, { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile, appendFile, truncate, rename } from "node:fs/promises";
+import fsPromises, { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile, appendFile, truncate, rename } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,6 +22,7 @@ import {
   validateBlobRedirect,
   registerBlobTools,
 } from "../dist/tools/blobStorage.js";
+import { createToolFilter } from "../dist/toolSurface.js";
 import { normalizeBlobSourceId } from "../dist/urlSafety.js";
 
 function parseToolResult(result) {
@@ -659,41 +660,72 @@ async function testGetBlobOutputPathContract() {
     assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: "relative/dir" }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entries must be absolute/);
     assert.throws(() => loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: path.join(sandbox, "missing") }), /AFFINE_BLOB_DOWNLOAD_FILE_ROOTS entry does not exist/);
 
-    const readOnlyProfile = loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: root }, "read_only");
-    assert.deepEqual(readOnlyProfile.fileRoots, [], "the read_only profile never writes files");
-    assert.match(readOnlyProfile.disabledReason, /ignored by the read_only tool profile/);
-    assert.deepEqual(loadBlobDownloadConfig({}, "read_only"), { fileRoots: [] });
+    assert.deepEqual(loadBlobDownloadConfig({}, { profile: "read_only" }), { fileRoots: [] });
+
+    const downloadEnv = { AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: root };
+    const bearerHttpEnv = { ...downloadEnv, MCP_TRANSPORT: "http", AFFINE_MCP_AUTH_MODE: "bearer" };
+    const allowedDownload = loadBlobDownloadConfig(bearerHttpEnv, createToolFilter(bearerHttpEnv));
+    assert.deepEqual(allowedDownload, { fileRoots: [root] }, "explicit roots enable file output in full bearer HTTP mode");
+    assert.deepEqual(
+      loadBlobDownloadConfig(downloadEnv, { profile: "full", oauthServiceWritesAllowed: true }),
+      { fileRoots: [root] },
+      "acknowledged OAuth service writes retain configured output roots",
+    );
 
     const gql = { baseUrl: affine.baseUrl, async getConnectionAuth() { return { headers: {} }; } };
-    const register = (fileRoots, extra = {}) => {
+    const register = (downloadConfig) => {
       const registry = new ToolRegistry();
-      registerBlobTools(registry, gql, undefined, {}, { fileRoots, ...extra });
+      registerBlobTools(registry, gql, undefined, {}, downloadConfig);
       register.definition = registry.definitions.get("get_blob");
       return registry.tools.get("get_blob");
     };
     // File output changes the host, so get_blob is advertised as read-only only while it is disabled.
-    register([]);
+    register(loadBlobDownloadConfig({}));
     assert.equal(register.definition.annotations, undefined, "disabled outputPath keeps the static read-only annotations");
-    register([root]);
+    const getBlob = register(allowedDownload);
     assert.deepEqual(register.definition.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false });
-    const getBlob = register([root]);
     const failed = (result, error, label, code = "blob_read_failed") =>
       expectToolFailure(result, { code, retryable: false, status: "failed", error }, label);
     const entries = async (directory) => (await readdir(directory)).sort();
 
     // Without AFFINE_BLOB_DOWNLOAD_FILE_ROOTS, outputPath is rejected before any request.
-    let requests = affine.requests.length;
+    const beforeUnconfigured = affine.requests.length;
     const disabled = failed(
-      await register([])({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "card.png") }),
+      await register(loadBlobDownloadConfig({}))({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "card.png") }),
       /outputPath downloads are disabled/,
       "disabled",
     );
     assert.equal(disabled.outputPath, path.join(root, "card.png"));
-    failed(
-      await register([], { disabledReason: readOnlyProfile.disabledReason })({ workspaceId: "workspace-1", key: "card.png", outputPath: path.join(root, "card.png") }),
-      /ignored by the read_only tool profile/,
-      "read_only profile",
-    );
+    assert.equal(affine.requests.length, beforeUnconfigured);
+
+    const writeRestrictions = [
+      ["read_only profile", createToolFilter({ AFFINE_TOOL_PROFILE: "read_only" })],
+      ["authoring profile", createToolFilter({ AFFINE_TOOL_PROFILE: "authoring" })],
+      ["write group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "write" })],
+      ["destructive group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "destructive" })],
+      ["blobs.write group disabled", createToolFilter({ AFFINE_DISABLED_GROUPS: "blobs.write" })],
+      ["OAuth service writes denied", { ...createToolFilter({}), oauthServiceWritesAllowed: false }],
+    ];
+    const outputPath = path.join(root, "blocked.png");
+    for (const [label, restrictions] of writeRestrictions) {
+      const config = loadBlobDownloadConfig(downloadEnv, restrictions);
+      assert.deepEqual(config.fileRoots, [], label);
+      assert.ok(config.disabledReason, label);
+      const getRestrictedBlob = register(config);
+      assert.equal(register.definition.annotations, undefined, label);
+      const before = affine.requests.length;
+      failed(
+        await getRestrictedBlob({ workspaceId: "workspace-1", key: "card.png", outputPath }),
+        /outputPath downloads are disabled/,
+        label,
+      );
+      assert.equal(affine.requests.length, before, `${label}: rejected output must not download`);
+      await assert.rejects(() => lstat(outputPath), { code: "ENOENT" }, label);
+      const inline = await getRestrictedBlob({ workspaceId: "workspace-1", key: "card.png" });
+      assert.deepEqual(inline.content[1], { type: "image", data: png.toString("base64"), mimeType: "image/png" }, label);
+    }
+
+    let requests = affine.requests.length;
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: "relative/card.png" }), /absolute path/, "relative");
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", overwrite: true }), /overwrite requires outputPath/, "overwrite alone");
 
@@ -710,8 +742,17 @@ async function testGetBlobOutputPathContract() {
     assert.equal(affine.requests.length, requests, "rejected destinations must not start a download");
 
     // A file path inside the root: missing parents are created and only metadata is returned.
+    async function downloadWithPermissiveUmask(args) {
+      if (process.platform === "win32") return getBlob(args);
+      const previousUmask = process.umask(0);
+      try {
+        return await getBlob(args);
+      } finally {
+        process.umask(previousUmask);
+      }
+    }
     const nestedPath = path.join(root, "photos", "2026", "card.png");
-    const saved = await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: nestedPath });
+    const saved = await downloadWithPermissiveUmask({ workspaceId: "workspace-1", key: "card.png", outputPath: nestedPath });
     assert.equal(saved.isError, undefined);
     assert.deepEqual(parseToolResult(saved), {
       workspaceId: "workspace-1",
@@ -723,6 +764,10 @@ async function testGetBlobOutputPathContract() {
     });
     assert.equal(saved.content.length, 1, "outputPath must not return the blob inline");
     assert.deepEqual(await readFile(nestedPath), png);
+    if (process.platform !== "win32") {
+      assert.equal((await lstat(nestedPath)).mode & 0o777, 0o600, "new output is owner-readable and writable");
+      assert.equal((await lstat(path.dirname(nestedPath))).mode & 0o777, 0o700, "new output directories are private");
+    }
 
     // Existing files are kept unless overwrite is set, and the check runs before downloading.
     requests = affine.requests.length;
@@ -734,10 +779,16 @@ async function testGetBlobOutputPathContract() {
     );
     assert.equal(affine.requests.length, requests);
     assert.deepEqual(await readFile(nestedPath), png);
-    const replaced = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: nestedPath, overwrite: true }));
+    if (process.platform !== "win32") await chmod(nestedPath, 0o644);
+    const replaced = parseToolResult(await downloadWithPermissiveUmask({
+      workspaceId: "workspace-1", key: "notes.txt", outputPath: nestedPath, overwrite: true,
+    }));
     assert.equal(replaced.contentType, "text/plain");
     assert.equal(replaced.size, 5);
     assert.equal(await readFile(nestedPath, "utf8"), "hello");
+    if (process.platform !== "win32") {
+      assert.equal((await lstat(nestedPath)).mode & 0o777, 0o600, "replacement is private even when the original file was public");
+    }
     assert.deepEqual(await entries(path.dirname(nestedPath)), ["card.png"], "no temporary file may remain");
 
     // Overwriting a symlink replaces the link itself, never the file it points to.
