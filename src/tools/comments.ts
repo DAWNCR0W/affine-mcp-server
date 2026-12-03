@@ -13,11 +13,45 @@ const CommentPageSize = BoundedPageSize.describe("Maximum number of comments to 
 const CommentOffset = BoundedOffset.describe("Zero-based offset used by AFFiNE pagination (maximum 1,000,000). Do not combine with after unless the AFFiNE API requires it.");
 
 export function registerCommentTools(server: McpServer, gql: GraphQLClient, defaults: { workspaceId?: string }) {
-  const listCommentsHandler = async (parsed: { workspaceId?: string; docId: string; first?: number; offset?: number; after?: string }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId || parsed.workspaceId;
+  const listCommentsHandler = async (parsed: { workspaceId?: string; docId: string; first?: number; offset?: number; after?: string; includeContent?: boolean }) => {
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId required (or set AFFINE_WORKSPACE_ID)");
-    const query = `query ListComments($workspaceId:String!,$docId:String!,$first:Int,$offset:Int,$after:String){ workspace(id:$workspaceId){ comments(docId:$docId, pagination:{first:$first, offset:$offset, after:$after}){ totalCount pageInfo{ hasNextPage endCursor } edges{ cursor node{ id content createdAt updatedAt resolved user{ id name avatarUrl } replies{ id content createdAt updatedAt user{ id name avatarUrl } } } } } } }`;
-    const data = await gql.request<{ workspace: any }>(query, { workspaceId, docId: parsed.docId, first: parsed.first, offset: parsed.offset, after: parsed.after });
+    const query = `
+      query ListComments($workspaceId: String!, $docId: String!, $first: Int, $offset: Int, $after: String, $includeContent: Boolean!) {
+        workspace(id: $workspaceId) {
+          comments(docId: $docId, pagination: {first: $first, offset: $offset, after: $after}) {
+            totalCount
+            pageInfo { hasNextPage endCursor }
+            edges {
+              cursor
+              node {
+                id
+                content @include(if: $includeContent)
+                createdAt
+                updatedAt
+                resolved
+                user { id name avatarUrl }
+                replies {
+                  id
+                  content @include(if: $includeContent)
+                  createdAt
+                  updatedAt
+                  user { id name avatarUrl }
+                }
+              }
+            }
+          }
+        }
+      }
+    `;
+    const data = await gql.request<{ workspace: any }>(query, {
+      workspaceId,
+      docId: parsed.docId,
+      first: parsed.first,
+      offset: parsed.offset,
+      after: parsed.after,
+      includeContent: parsed.includeContent ?? true,
+    });
     return text(data.workspace.comments);
   };
   server.registerTool(
@@ -30,7 +64,8 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
         docId: z.string().describe("Document id whose comments should be listed."),
         first: CommentPageSize.optional(),
         offset: CommentOffset.optional(),
-        after: z.string().optional().describe("Cursor from pageInfo.endCursor for fetching the next page.")
+        after: z.string().optional().describe("Cursor from pageInfo.endCursor for fetching the next page."),
+        includeContent: z.boolean().optional().describe("Set false to omit comment and reply contents when only ids or thread metadata are needed. Defaults to true."),
       }
     },
     listCommentsHandler as any
