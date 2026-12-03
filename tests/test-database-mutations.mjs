@@ -74,7 +74,7 @@ async function unchanged(action) {
   const snapshots = [...docs.values()].map(doc => Y.encodeStateAsUpdate(doc));
   const before = blockPushes.length;
   await action();
-  assert.equal(blockPushes.length, before, "rejected mutation must not push content or metadata");
+  assert.equal(blockPushes.length, before, "unchanged calls must not push content or metadata");
   assert.deepEqual([...docs.values()].map(doc => Y.encodeStateAsUpdate(doc)), snapshots);
 }
 const rejects = (name, args, pattern) => unchanged(() => assert.rejects(invoke(name, args), pattern));
@@ -237,7 +237,14 @@ try {
   await mutate("update_database_view", { ...args, hiddenColumnIds: [] });
   assert.ok((await read()).views[0].columns.every(column => !column.hidden));
   const unchangedRevision = await revision();
-  assert.equal((await mutate("update_database_view", { ...args, hiddenColumnIds: [] })).revision, unchangedRevision);
+  await unchanged(async () => {
+    assert.equal((await call("update_database_view", { ...args, hiddenColumnIds: [] })).revision, unchangedRevision);
+    const noOpRename = await call("update_database_column", {
+      databaseBlockId, columnId: "tags",
+      optionChanges: [{ action: "rename", optionId: "keep", name: "Keep" }],
+    });
+    assert.equal(noOpRename.revision, unchangedRevision);
+  });
   await mutate("update_database_view", { viewId: "board", columnOrder: reordered, hiddenColumnIds: ["notes"] });
   const board = (await read()).views[1];
   assert.deepEqual(board.columnIds, reordered);

@@ -171,13 +171,20 @@ function updateColumn(block: Y.Map<unknown>, args: {
         if (change?.action === "rename") rename(options[i], change.name, next => replaceAt(rawOptions, i, next));
       }
     } else {
+      let didChange = false;
       const next = options.flatMap(option => {
         const change = changes.get(field(option, "id") as string);
-        if (change?.action === "delete") return [];
-        if (change?.action === "rename") return [{ ...record(option), value: change.name }];
+        if (change?.action === "delete") {
+          didChange = true;
+          return [];
+        }
+        if (change?.action === "rename" && field(option, "value") !== change.name) {
+          didChange = true;
+          return [{ ...record(option), value: change.name }];
+        }
         return [option];
       });
-      setField(data, "options", next, nextData => setField(updated, "data", nextData, replaceColumn));
+      if (didChange) setField(data, "options", next, nextData => setField(updated, "data", nextData, replaceColumn));
     }
     for (const apply of cleanup) apply();
   }
