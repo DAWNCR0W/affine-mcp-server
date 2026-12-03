@@ -676,26 +676,25 @@ function testDollarTextRoundTripsAsText() {
   assert.equal(onlyOperation(tableText.markdown).tableData[1][0], '$5 or $6');
 }
 
-function testCodeFallbackDollarTextRoundTripsAsText() {
+function testTableCodePipeAndDollarTextRoundTrip() {
+  const code = { insert: 'a|b$', attributes: { code: true } };
+  const text = { insert: 'c$' };
+  const tableData = [['Value'], ['a|b$c$'], ['c$a|b$']];
+  const tableCellDeltas = [[[{ insert: 'Value' }]], [[code, text]], [[text, code]]];
   const table = renderSingleBlock(markdownBlock({
     flavour: 'affine:table',
     type: null,
-    tableData: [['Value'], ['a|b$c$']],
-    tableCellDeltas: [[[{ insert: 'Value' }]], [[
-      { insert: 'a|b$', attributes: { code: true } },
-      { insert: 'c$' },
-    ]]],
+    tableData,
+    tableCellDeltas,
   }));
-  assert.equal(table.markdown, '| Value |\n| --- |\n| a\\|b\\$c\\$ |');
+  assert.equal(table.markdown, '| Value |\n| --- |\n| `a\\|b$`c\\$ |\n| c\\$`a\\|b$` |');
   const operation = onlyOperation(table.markdown);
-  assert.equal(operation.tableData[1][0], 'a|b$c$');
-  assert.deepEqual(latexValues(operation.tableCellDeltas[1][0]), []);
-  assert.equal(table.lossy, true);
-  assert.equal(table.stats.unsupportedCount, 1);
-  assert.equal(table.stats.unsupportedInlineAttributeCount, 1);
-  assert.equal(table.warnings.length, 1);
-  assert.match(table.warnings[0], /'code'/);
+  assert.deepEqual(operation.tableData, tableData);
+  assert.deepEqual(operation.tableCellDeltas, tableCellDeltas);
+  assert.equal(table.lossy, false);
+}
 
+function testCodeFallbackDollarTextRoundTripsAsText() {
   for (const [lineBreak, escaped] of [
     ['\n', '&#10;'],
     ['\r', '&#13;'],
@@ -757,19 +756,6 @@ function testDollarTextAcrossCodeAndLinksRoundTripsAsText() {
     assert.equal(rendered.lossy, false, rendered.markdown);
     assert.deepEqual(rendered.warnings, [], rendered.markdown);
   }
-
-  const reversedFallback = renderSingleBlock(markdownBlock({
-    flavour: 'affine:table', type: null, tableData: [['Value'], ['c$a|b$']],
-    tableCellDeltas: [[[{ insert: 'Value' }]], [[{ insert: 'c$' }, { insert: 'a|b$', attributes: { code: true } }]]],
-  }));
-  assert.equal(reversedFallback.markdown, '| Value |\n| --- |\n| c\\$a\\|b\\$ |');
-  const fallbackDeltas = onlyOperation(reversedFallback.markdown).tableCellDeltas[1][0];
-  assert.equal(fallbackDeltas.map(delta => delta.insert).join(''), 'c$a|b$');
-  assert.deepEqual(latexValues(fallbackDeltas), []);
-  assert.equal(reversedFallback.lossy, true);
-  assert.equal(reversedFallback.stats.unsupportedInlineAttributeCount, 1);
-  assert.equal(reversedFallback.warnings.length, 1);
-  assert.match(reversedFallback.warnings[0], /'code'/);
 }
 
 testDisplayMathBecomesLatexBlock();
@@ -797,6 +783,7 @@ testUnrepresentableInlineLatexIsReported();
 testTableCellLatexExport();
 testExportedMathCannotInjectMarkup();
 testDollarTextRoundTripsAsText();
+testTableCodePipeAndDollarTextRoundTrip();
 testCodeFallbackDollarTextRoundTripsAsText();
 testDollarTextAcrossCodeAndLinksRoundTripsAsText();
 console.log('Markdown math tests passed');
