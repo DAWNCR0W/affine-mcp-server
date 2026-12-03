@@ -509,6 +509,10 @@ async function testGetBlobContract() {
     } else if (req.url === `${blobs}private.png`) {
       res.writeHead(401);
       res.end();
+    } else if (req.url === `${blobs}hanging-denial.png`) {
+      res.once("close", () => abandonedBodies.add("hanging-denial.png"));
+      res.writeHead(403, { "content-type": "application/json" });
+      res.write('{"name":"UNSUPPORTED_CLIENT_VERSION","data":');
     } else if (req.url === `${blobs}scoped.png`) {
       res.writeHead(403, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -698,10 +702,16 @@ async function testGetBlobContract() {
     assert(abandonedBodies.has("hanging-error"), "error bodies must be destroyed, not drained indefinitely");
     assert(abandonedBodies.has("hanging-redirect"), "redirect bodies must be destroyed before following");
 
-    // Accelerate only the production deadline; leave HTTP and socket timers alone.
+    // Accelerate the download and probe deadlines; leave HTTP and socket timers alone.
     const realSetTimeout = globalThis.setTimeout;
-    globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 30_000 ? 30 : ms, ...args);
+    const shortenedDeadlines = new Map([[30_000, 125], [2_000, 25]]);
+    globalThis.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, shortenedDeadlines.get(ms) ?? ms, ...args);
     try {
+      const beforeDenial = affine.requests.length;
+      expectToolFailure(await getBlob({ workspaceId: "workspace-1", key: "hanging-denial.png", docId: "doc/1" }), {
+        code: "blob_read_failed", retryable: false, status: "failed", error: /HTTP 403/,
+      }, "a stalled JSON denial uses a separate deadline and never starts a second request");
+      assert.equal(affine.requests.length, beforeDenial + 1);
       const timedOut = await getBlob({ workspaceId: "workspace-1", key: "hanging-success" });
       assert.equal(timedOut.isError, true);
       assert.match(parseToolResult(timedOut).error, /timed out/);
@@ -719,6 +729,7 @@ async function testGetBlobContract() {
     } finally {
       globalThis.setTimeout = realSetTimeout;
     }
+    assert(abandonedBodies.has("hanging-denial.png"), "the short protocol probe must cancel a stalled denial body");
     assert(abandonedBodies.has("hanging-success"), "timeout must cancel the response body");
   } finally {
     await affine.close();
@@ -758,6 +769,9 @@ async function testGetBlobOutputPathContract() {
     await writeFile(path.join(outside, "secret.txt"), "secret");
     await symlink(outside, path.join(root, "escape-dir"));
     await symlink(path.join(outside, "secret.txt"), path.join(root, "escape.txt"));
+    await symlink(path.join(outside, "missing.txt"), path.join(root, "dangling.txt"));
+    await writeFile(path.join(root, "kept.txt"), "kept");
+    await symlink(path.join(root, "kept.txt"), path.join(root, "in-root.txt"));
 
     assert.deepEqual(loadBlobDownloadConfig({}), { fileRoots: [] });
     assert.deepEqual(loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: ` ${root} ` }), { fileRoots: [root] });
@@ -895,11 +909,23 @@ async function testGetBlobOutputPathContract() {
     }
     assert.deepEqual(await entries(path.dirname(nestedPath)), ["card.png"], "no temporary file may remain");
 
-    // Overwriting a symlink replaces the link itself, never the file it points to.
-    failed(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: path.join(root, "escape.txt") }), /already exists/, "symlink exists", "blob_output_exists");
-    await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: path.join(root, "escape.txt"), overwrite: true });
+    // Links outside the root and dangling links produce the same failure before fetching.
+    requests = affine.requests.length;
+    for (const name of ["escape.txt", "escape-dir", "dangling.txt"]) {
+      failed(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: path.join(root, name), overwrite: true }),
+        outsideError, name);
+      assert.equal((await lstat(path.join(root, name))).isSymbolicLink(), true);
+    }
+    assert.equal(affine.requests.length, requests);
     assert.equal(await readFile(path.join(outside, "secret.txt"), "utf8"), "secret");
-    assert.equal((await lstat(path.join(root, "escape.txt"))).isFile(), true);
+
+    // Overwriting a permitted file link replaces only the link.
+    const inRootFileLink = path.join(root, "in-root.txt");
+    failed(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: inRootFileLink }), /already exists/, "symlink exists", "blob_output_exists");
+    await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: inRootFileLink, overwrite: true });
+    assert.equal(await readFile(path.join(root, "kept.txt"), "utf8"), "kept");
+    assert.equal((await lstat(inRootFileLink)).isFile(), true);
+    assert.equal(await readFile(inRootFileLink, "utf8"), "hello");
 
     // A directory target (the root itself, or a new path ending in a separator) uses the blob key as filename.
     const intoRoot = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "affine://blob/card.png", outputPath: root }));
@@ -907,6 +933,13 @@ async function testGetBlobOutputPathContract() {
     assert.deepEqual(await readFile(path.join(root, "card.png")), png);
     const intoNewDirectory = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: `${path.join(root, "inbox")}${path.sep}` }));
     assert.equal(intoNewDirectory.path, path.join(root, "inbox", "card.png"));
+    const inboxLink = path.join(root, "inbox-link");
+    await symlink(path.join(root, "inbox"), inboxLink);
+    const intoLinkedDirectory = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: inboxLink }));
+    assert.equal(intoLinkedDirectory.path, path.join(root, "inbox", "notes.txt"));
+    await symlink(path.join(outside, "secret.txt"), path.join(root, "inbox", "outside.txt"));
+    failed(await getBlob({ workspaceId: "workspace-1", key: "outside.txt", outputPath: inboxLink, overwrite: true }),
+      outsideError, "outside symlink derived from blob key");
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: root }), /already exists/, "directory target exists", "blob_output_exists");
     failed(await getBlob({ workspaceId: "workspace-1", key: "Folder/card.png", outputPath: root }), /cannot be used as a filename/, "key with slash");
     failed(await getBlob({ workspaceId: "workspace-1", key: "card.png", outputPath: `${nestedPath}${path.sep}` }), outsideError, "file used as directory");
@@ -926,6 +959,57 @@ async function testGetBlobOutputPathContract() {
     failed(await getBlob({ workspaceId: "workspace-1", key: "missing.png", outputPath: path.join(root, "never", "missing.png") }), /was not found/, "missing blob", "blob_not_found");
     await assert.rejects(() => lstat(path.join(root, "never")), { code: "ENOENT" });
 
+    // An expired waiter returns while the earlier writer still owns the same path.
+    const queuedTarget = await resolveBlobOutputTarget(path.join(root, "queued.bin"), "queued.bin", [root]);
+    const queuedOptions = { maxBytes: 16, overwrite: true, fileRoots: [root] };
+    const headers = new Headers();
+    let markActive;
+    const active = new Promise(resolve => { markActive = resolve; });
+    let releaseActive;
+    const activeGate = new Promise(resolve => { releaseActive = resolve; });
+    const activeBody = (async function* () {
+      markActive();
+      await activeGate;
+      yield Buffer.from("first");
+    })();
+    const activeWrite = writeBlobOutput({ body: activeBody, headers }, queuedTarget, queuedOptions);
+    let nextWrite;
+    await active;
+    const watchdog = setTimeout(releaseActive, 1_500);
+    try {
+      let expiredBodyRead = false;
+      const expiredBody = (async function* () {
+        expiredBodyRead = true;
+        yield Buffer.from("expired");
+      })();
+      const controller = new AbortController();
+      const expiredWrite = writeBlobOutput({ body: expiredBody, headers }, queuedTarget, {
+        ...queuedOptions, signal: controller.signal,
+      });
+      const rejected = assert.rejects(expiredWrite, /timed out/);
+      await Promise.resolve();
+      controller.abort();
+      await rejected;
+
+      let nextBodyRead = false;
+      const nextBody = (async function* () {
+        nextBodyRead = true;
+        yield Buffer.from("next");
+      })();
+      nextWrite = writeBlobOutput({ body: nextBody, headers }, queuedTarget, queuedOptions);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(nextBodyRead, false, "an expired waiter must not release the preceding writer's lock");
+      releaseActive();
+      await activeWrite;
+      await nextWrite;
+      assert.equal(expiredBodyRead, false, "an expired waiter must never start writing");
+      assert.equal(await readFile(queuedTarget.path, "utf8"), "next");
+    } finally {
+      clearTimeout(watchdog);
+      releaseActive();
+      await Promise.allSettled([activeWrite, nextWrite]);
+    }
+
     // A deadline that expires while the last bytes are written must not publish the file.
     const deadlineDirectory = path.join(root, "deadline");
     await mkdir(deadlineDirectory);
@@ -942,24 +1026,76 @@ async function testGetBlobOutputPathContract() {
     assert.deepEqual(await entries(deadlineDirectory), ["kept.bin"]);
     assert.equal(await readFile(path.join(deadlineDirectory, "kept.bin"), "utf8"), "kept");
 
-    // A failing exclusive write must not remove the file a concurrent overwrite publishes.
+    // Case variants must wait for the first writer, even on case-sensitive test volumes.
     const raceDirectory = path.join(root, "race");
     await mkdir(raceDirectory);
     const racePath = path.join(raceDirectory, "result.bin");
+    const raceAlias = path.join(raceDirectory, "Result.bin");
+    let startWrite;
+    const writing = new Promise(resolve => { startWrite = resolve; });
     let release;
     const gate = new Promise(resolve => { release = resolve; });
-    const slowBody = (async function* () { yield Buffer.from("aaaa"); await gate; yield Buffer.alloc(32); })();
+    const slowBody = (async function* () { startWrite(); await gate; yield Buffer.alloc(32); })();
     const first = writeBlobOutput({ body: slowBody, headers: new Headers() },
-      await resolveBlobOutputTarget(racePath, "a.bin", [root]), { maxBytes: 16, overwrite: false, fileRoots: [root] });
-    await new Promise(resolve => setTimeout(resolve, 20));
-    const second = writeBlobOutput({ body: (async function* () { yield Buffer.from("winner"); })(), headers: new Headers() },
-      await resolveBlobOutputTarget(racePath, "b.bin", [root]), { maxBytes: 16, overwrite: true, fileRoots: [root] });
-    await new Promise(resolve => setTimeout(resolve, 20));
-    release();
-    await assert.rejects(first, /configured limit of 16 bytes/);
+      await resolveBlobOutputTarget(raceAlias, "a.bin", [root]), { maxBytes: 16, overwrite: false, fileRoots: [root] });
+    const firstFailed = assert.rejects(first, /configured limit of 16 bytes/);
+    await writing;
+    const replacementTarget = await resolveBlobOutputTarget(racePath, "b.bin", [root]);
+    const realOpen = fsPromises.open;
+    let replacementOpened = false;
+    fsPromises.open = (name, ...args) => {
+      if (name.startsWith(path.join(raceDirectory, ".affine-blob-"))) replacementOpened = true;
+      return realOpen(name, ...args);
+    };
+    syncBuiltinESMExports();
+    let second;
+    try {
+      second = writeBlobOutput({ body: (async function* () { yield Buffer.from("winner"); })(), headers: new Headers() },
+        replacementTarget, { maxBytes: 16, overwrite: true, fileRoots: [root] });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(replacementOpened, false, "the case-variant overwrite must wait for the first writer");
+    } finally {
+      fsPromises.open = realOpen;
+      syncBuiltinESMExports();
+      release();
+    }
+    await firstFailed;
     assert.equal((await second).size, 6);
     assert.equal(await readFile(racePath, "utf8"), "winner");
     assert.deepEqual(await entries(raceDirectory), ["result.bin"]);
+
+    // The resolver can observe an incomplete file that disappears before preflight acts on it.
+    const stalePath = path.join(raceDirectory, "retry.bin");
+    let beginStaleWrite;
+    const staleWriting = new Promise(resolve => { beginStaleWrite = resolve; });
+    let finishStaleWrite;
+    const staleWriteGate = new Promise(resolve => { finishStaleWrite = resolve; });
+    const staleBody = (async function* () { beginStaleWrite(); await staleWriteGate; yield Buffer.alloc(32); })();
+    const staleWrite = writeBlobOutput({ body: staleBody, headers: new Headers() },
+      await resolveBlobOutputTarget(stalePath, "retry.bin", [root]), { maxBytes: 16, overwrite: false, fileRoots: [root] });
+    const staleWriteFailed = assert.rejects(staleWrite, /configured limit of 16 bytes/);
+    await staleWriting;
+    const realLstat = fsPromises.lstat;
+    fsPromises.lstat = async (name, options) => {
+      const result = await realLstat(name, options);
+      // Pause only the resolver's first observation, leaving cleanup's bigint lstat alone.
+      if (name === stalePath && !options) {
+        finishStaleWrite();
+        await staleWriteFailed;
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    try {
+      const retried = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "notes.txt", outputPath: stalePath }));
+      assert.equal(retried.path, stalePath);
+      assert.equal(await readFile(stalePath, "utf8"), "hello");
+    } finally {
+      fsPromises.lstat = realLstat;
+      syncBuiltinESMExports();
+      finishStaleWrite();
+      await staleWriteFailed;
+    }
 
     // Without outputPath the blob is still returned inline.
     const inline = await getBlob({ workspaceId: "workspace-1", key: "card.png" });

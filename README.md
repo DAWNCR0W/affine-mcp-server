@@ -6,7 +6,7 @@
 
 Search and edit documents, update databases, and build edgeless canvases with MCP.
 
-[![Release version](https://img.shields.io/badge/version-3.16.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.17.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -146,7 +146,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.17.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -184,7 +184,7 @@ the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-br
 | MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
 Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
-0.27.5-beta.3. The `develop` build was also tested with 0.27.5-beta.4. Lifecycle-enabled
+0.27.5-beta.3. This release was tested with 0.27.4 and 0.27.5-beta.4. Lifecycle-enabled
 workspaces require the protocol-2 override for reads. Selecting protocol 2
 rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
@@ -210,16 +210,15 @@ for supported operations and exact arguments.
 | `authoring` | Writing and editing tools for content authors. |
 | `core` | Everyday workspace discovery, document editing, tags, and database tasks. |
 | `read_only` | Discovery, reading, inspection, and exports. Default in OAuth mode. |
-| `compact` | Full permissions with five redundant single-item tools hidden in favor of batch calls. Available on `develop`. |
+| `compact` | Full permissions with five single-item tools hidden in favor of batch calls. |
 
 Set `AFFINE_TOOL_PROFILE` and limit individual operations further with
 `AFFINE_DISABLED_GROUPS` or `AFFINE_DISABLED_TOOLS`. [Profile reference and migration examples](docs/configuration-and-deployment.md#use-a-tool-profile)
 
 Use `tools/list` to inspect the tools a client can call. `get_capabilities`
 reports feature support and the currently enabled tool names. The
-[tool manifest](tool-manifest.json) lists the canonical names. On `develop`, pass
+[tool manifest](tool-manifest.json) lists the canonical names. Pass
 `{"view":"summary"}` for the active profile and tool counts.
-Check [release notes](RELEASE_NOTES.md) for availability in published builds.
 
 ### Keep responses focused
 

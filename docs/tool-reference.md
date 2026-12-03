@@ -272,7 +272,7 @@ counts the tools in the server's complete catalog.
 | `create_doc_from_markdown` | Create a document from Markdown content | Creates native blocks, accepts `folderId` for immediate organize-folder placement, converts `[label](LinkedPage:<docId>)` links to native inline linked-doc references, and converts `$$...$$` and `$...$` math to native equations |
 | `inspect_template_structure` | Inspect a template's native AFFiNE structure and native-clone support | Helps choose a clone strategy |
 | `instantiate_template_native` | Instantiate a template via native AFFiNE block cloning, with optional Markdown fallback | Higher-fidelity than Markdown-only cloning |
-| `move_doc` | Move a document in the sidebar by relinking it under another parent | Validates resources and cycles, verifies the destination link before removing linked or synced embeds and inline page references from the source, and reports partial source-removal failures |
+| `move_doc` | Move a document in the sidebar by relinking it under another parent | Validates resources and cycles. Verifies the destination link before removing linked or synced embeds and inline page references from the source. A failed verification reports partial progress and identifies which parent to inspect before retrying. |
 | `trash_doc` | Move a document to the AFFiNE trash | Recoverable with `restore_doc`; preserves document content and is safe to retry |
 | `restore_doc` | Restore a document from the AFFiNE trash | Preserves document content and is safe to retry |
 | `delete_doc` | Delete a document | WebSocket-backed and destructive; `confirmDocId` must exactly match `docId`. Metadata removal, request acknowledgement, and verified content absence are reported separately. Servers may retain readable, syncing content; unverified deletion returns `status: partial`, `contentDeleted: false`, and a warning. Returns `revision: null` only after content absence is verified; partial and error results omit `revision`. |
@@ -322,7 +322,7 @@ imported as an inline equation in that block.
 | `create_semantic_page` | Create an AFFiNE-native page with an intentional section skeleton and native block composition | High-level authoring helper |
 | `append_semantic_section` | Append a semantic section to an existing page by heading title | High-level authoring helper |
 | `append_markdown` | Append Markdown content to an existing document | |
-| `replace_doc_with_markdown` | Replace the main note content with Markdown | Destructive; requires `full` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch; empty output requires `allowEmpty: true` |
+| `replace_doc_with_markdown` | Replace the main note content with Markdown | Destructive. Requires `full` or `compact` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch. Empty output requires `allowEmpty: true`. |
 
 For native tables, `append_block` accepts up to 1,000 rows, 100 columns,
 and 5,000 cells per creation request. The cell count bounds the generated

@@ -1214,16 +1214,68 @@ function dependencies(overrides = {}) {
   assert.deepEqual(events, ["add-destination"], "source removal must not run when destination addition fails");
 }
 
-{
-  const deps = dependencies({ addToNewParent: async () => {} });
-  await assert.rejects(
-    executeSafeDocumentMove(
-      { docId: "doc-1", toParentDocId: "new-parent", fromParentDocId: "old-parent" },
-      deps.value,
-    ),
-    /could not be verified in destination parent/,
+for (const readDestinationAfterWrite of [
+  async () => false,
+  async () => { throw new Error("destination read timed out"); },
+]) {
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const events = [];
+  let destinationWritten = false;
+  const deps = dependencies({
+    isLinkedToNewParent: async () => {
+      events.push("inspect-destination");
+      return destinationWritten ? readDestinationAfterWrite() : false;
+    },
+    addToNewParent: async () => {
+      events.push("add-destination");
+      destinationWritten = true;
+    },
+    removeFromOldParent: async () => {
+      assert.fail("source removal must wait for a verified destination");
+    },
+  });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.deepEqual(events, ["inspect-destination", "add-destination", "inspect-destination"]);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, false);
+  assert.equal(response.structuredContent.addedToNewParent, false);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link may have been saved.*Source cleanup did not run.*Inspect the destination parent/,
   );
-  assert.deepEqual(deps.events, ["assert", "cycle", "inspect-destination", "inspect-destination"]);
+}
+
+{
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const deps = dependencies({ removeFromOldParent: async () => "unverified" });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, true);
+  assert.equal(response.structuredContent.addedToNewParent, true);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link was confirmed.*Source cleanup may have been saved.*Inspect the source parent/,
+  );
 }
 
 {
