@@ -73,6 +73,27 @@ test('a maximum-size outline produces a bounded final update with native styles 
   f.doc.destroy();
 });
 
+test('balanced layout keeps deep visible branches on their sides and leaves hidden descendants in place', () => {
+  const f = fixture();
+  let outline = { text: 'Deepest' };
+  for (let depth = 62; depth > 0; depth--) {
+    outline = { text: `Level ${depth}`, children: [outline] };
+  }
+  const map = f.mutate('create', { text: 'Root', children: [{ text: 'Right' }, outline] });
+  const hidden = map.nodes.find(node => node.text === 'Deepest');
+  const collapsed = map.nodes.find(node => node.text === 'Level 31');
+  f.mutate('update', { mindmapId: map.mindmapId, nodeId: collapsed.nodeId, collapsed: true });
+  const placed = f.mutate('layout', { mindmapId: map.mindmapId, layout: 'balance' });
+  const left = placed.nodes.find(node => node.text === 'Level 31');
+  const right = placed.nodes.find(node => node.text === 'Right');
+  const root = placed.nodes.find(node => node.nodeId === map.rootId);
+  const x = node => JSON.parse(node.xywh)[0];
+  assert.ok(x(left) < x(root));
+  assert.ok(x(right) > x(root));
+  assert.equal(placed.nodes.find(node => node.nodeId === hidden.nodeId).xywh, hidden.xywh);
+  f.doc.destroy();
+});
+
 test('compact responses keep counts and ids but drop the node list', () => {
   const f = fixture(), added = f.mutate('add', { mindmapId: f.map.mindmapId, parentId: f.map.rootId, text: 'A' });
   const compact = compactMindmap(added);
