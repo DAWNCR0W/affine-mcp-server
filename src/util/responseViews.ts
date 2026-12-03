@@ -3,9 +3,20 @@ import type { TextDelta } from "../markdown/types.js";
 import { text } from "./mcp.js";
 
 export const WRITE_RESPONSE_TOOLS = [
-  "update_block", "delete_block", "append_block", "append_markdown", "move_block", "update_database_row",
+  "update_block", "update_blocks", "delete_block", "append_block", "append_markdown",
+  "move_block", "update_database_row", "update_database_rows",
 ] as const;
 export type WriteResponseMode = "full" | "after" | "minimal";
+
+export function minimalWriteResponseIdField(name: string) {
+  switch (name) {
+    case "update_blocks":
+    case "append_markdown": return "blockIds";
+    case "delete_block": return "deletedIds";
+    case "update_database_rows": return "rowBlockIds";
+    default: return "blockId";
+  }
+}
 
 /** Shape only successful receipts. Errors and partial-write recovery details stay intact. */
 export function writeResponse(name: string, mode: WriteResponseMode | undefined, result: any) {
@@ -15,12 +26,17 @@ export function writeResponse(name: string, mode: WriteResponseMode | undefined,
     (Array.isArray(payload.missing) && payload.missing.length > 0) ||
     ["partial", "failed", "not_applied"].includes(payload.status)) return result;
   if (mode === "minimal") {
-    const ids = name === "delete_block" ? { deletedIds: payload.deletedIds }
-      : name === "append_markdown" ? { blockIds: payload.blockIds }
-      : { blockId: payload.blockId ?? payload.rowBlockId };
-    return { ...result, ...text({ ok: true, ...ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
+    const idField = minimalWriteResponseIdField(name);
+    let ids = idField === "blockId" ? payload.blockId ?? payload.rowBlockId : payload[idField];
+    if (name === "update_blocks") {
+      ids = payload.results.map((entry: { blockId: string }) => entry.blockId);
+    }
+    return { ...result, ...text({ ok: true, [idField]: ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
   }
   const after = { ...payload };
+  if (name === "update_blocks") {
+    after.results = after.results.map(({ previous, ...entry }: Record<string, unknown>) => entry);
+  }
   for (const key of ["previous", "deletedBlock", "deletedBlocks", "fromParentId", "fromIndex"]) delete after[key];
   return { ...result, ...text(after) };
 }

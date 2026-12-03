@@ -394,26 +394,36 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
+    let propsDoc: Y.Doc | undefined;
+    let legacyInfo: Y.Doc | undefined;
+    let legacyProps: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
-      const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
-      const { doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      ({ doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId)));
+      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId)));
       const native = propertyListing(infoDoc, propsDoc, parsed.docId);
-      let legacy;
       if (parsed.includeLegacy) {
-        const { doc: legacyInfo } = await loadSubdoc(socket, workspaceId, "db$docCustomPropertyInfo");
-        const { doc: legacyProps } = await loadSubdoc(socket, workspaceId, "db$docProperties");
-        legacy = propertyListing(legacyInfo, legacyProps, parsed.docId);
+        try {
+          ({ doc: legacyInfo } = await loadSubdoc(socket, workspaceId, "db$docCustomPropertyInfo"));
+          ({ doc: legacyProps } = await loadSubdoc(socket, workspaceId, "db$docProperties"));
+        } catch (error) {
+          // Some servers deny the old unscoped IDs. Keep the scoped result
+          // and report that legacy data could not be inspected.
+          if (!(error instanceof Error) || !(error.name === "DOC_ACTION_DENIED"
+            || (error as { code?: unknown }).code === "DOC_ACTION_DENIED")) throw error;
+          return text({ workspaceId, docId: parsed.docId, ...native, legacyUnavailable: true });
+        }
+        return text({ workspaceId, docId: parsed.docId, ...native, legacy: propertyListing(legacyInfo, legacyProps, parsed.docId) });
       }
-      return text({
-        workspaceId,
-        docId: parsed.docId,
-        ...native,
-        ...(legacy ? { legacy } : {}),
-      });
+      return text({ workspaceId, docId: parsed.docId, ...native });
     } finally {
+      legacyProps?.destroy();
+      legacyInfo?.destroy();
+      propsDoc?.destroy();
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };

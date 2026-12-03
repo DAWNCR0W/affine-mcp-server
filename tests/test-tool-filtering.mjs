@@ -217,6 +217,7 @@ async function run() {
     console.log("\nCase 0c: Capabilities effective tools match tools/list");
     const capabilityCases = [
       ["full", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
+      ["compact", { AFFINE_TOOL_PROFILE: "compact", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
       ["read_only", { AFFINE_TOOL_PROFILE: "read_only", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
       ["disabled", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "create_doc" }],
     ];
@@ -228,19 +229,30 @@ async function run() {
       const supportedMatchesManifest = sameToolNames(server?.supportedTools || [], MANIFEST_TOOLS);
       const effectiveMatchesToolsList = sameToolNames(effective?.enabledTools || [], surface.toolNames);
       const profileMatches = effective?.profile === (label === "disabled" ? "full" : label);
-      if (!supportedMatchesManifest || !effectiveMatchesToolsList || !profileMatches) {
+      const compactMatches = label !== "compact" || sameToolNames(
+        surface.toolNames,
+        MANIFEST_TOOLS.filter(name => ![
+          "add_database_row",
+          "add_surface_element",
+          "update_block",
+          "update_database_row",
+          "update_surface_element",
+        ].includes(name)),
+      );
+      if (!supportedMatchesManifest || !effectiveMatchesToolsList || !profileMatches || !compactMatches) {
         capabilityFailures.push({
           label,
           supportedMatchesManifest,
           effectiveMatchesToolsList,
           profile: effective?.profile,
+          compactMatches,
           toolCount: surface.toolNames.length,
           enabledCount: effective?.enabledTools?.length,
         });
       }
     }
     if (capabilityFailures.length === 0) {
-      console.log("✅ Success: Full, read-only, and disabled surfaces report effective tools/list accurately.");
+      console.log("✅ Success: Full, compact, read-only, and disabled surfaces match tools/list.");
     } else {
       console.error("❌ Failed: Capability effective surface diverged from tools/list.");
       console.error(JSON.stringify(capabilityFailures, null, 2));
@@ -251,6 +263,8 @@ async function run() {
     console.log("\nCase 0d: Blob output annotations follow effective write policy");
     const blobSurfaceCases = [
       ["full", "", false],
+      ["compact", "", false],
+      ["compact", "destructive", true],
       ["authoring", "", true],
       ["full", "destructive", true],
     ];

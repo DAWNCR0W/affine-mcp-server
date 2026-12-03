@@ -134,6 +134,49 @@ try {
     assert(!schema.safeParse({ ...minimal, unexpected: 'synthetic' }).success);
     assert(!validate({ ...minimal, unexpected: 'synthetic' }).valid);
   }
+
+  fixture.reset();
+  const singleEdit = { blockId: 'b01', text: 'Edit through either block tool' };
+  const legacyBlock = await fixture.call('update_block', singleEdit);
+  fixture.reset();
+  const defaultBatch = await fixture.call('update_blocks', { updates: [singleEdit] });
+  const { revision: legacyRevision, ...legacyEntry } = legacyBlock;
+  assert.deepEqual(defaultBatch.results[0], legacyEntry);
+  assert.equal(defaultBatch.updated, 1);
+  assert.match(legacyRevision, /^[a-f0-9]{64}$/);
+  fixture.reset();
+  const batchAfter = await fixture.call('update_blocks', { updates: [singleEdit], return: 'after' });
+  const { previous, ...afterEntry } = defaultBatch.results[0];
+  assert.notEqual(previous.text, singleEdit.text);
+  assert.deepEqual(batchAfter.results, [afterEntry]);
+  assert.equal(batchAfter.updated, 1);
+  assert.equal((await fixture.call('get_doc_revision')).revision, batchAfter.revision);
+
+  const blockSchema = toolOutputSchemaFor('update_blocks');
+  const validateBatch = new AjvJsonSchemaValidator().getValidator(outputZ.toJSONSchema(blockSchema));
+  const beforeMinimal = fixture.pushes;
+  const secondEdit = { blockId: 'b02', text: 'Second edit with a minimal receipt' };
+  const batchMinimal = await fixture.call('update_blocks', {
+    updates: [secondEdit, singleEdit], expectedRevision: batchAfter.revision, return: 'minimal',
+  });
+  assert.deepEqual(Object.keys(batchMinimal).sort(), ['blockIds', 'ok', 'revision']);
+  assert.deepEqual(batchMinimal.blockIds, ['b02', 'b01']);
+  assert.equal(fixture.pushes, beforeMinimal + 1);
+  assert.equal((await fixture.call('get_doc_revision')).revision, batchMinimal.revision);
+  for (const payload of [defaultBatch, batchAfter, batchMinimal]) {
+    assert(blockSchema.safeParse(payload).success);
+    assert(validateBatch(payload).valid);
+  }
+  assert(!validateBatch({ ...batchMinimal, blockIds: [false] }).valid);
+  assert(!validateBatch({ ...batchMinimal, revision: undefined }).valid);
+  const staleMinimalBatch = await fixture.raw('update_blocks', {
+    updates: [{ ...secondEdit, text: 'Reject the stale edit' }],
+    expectedRevision: batchAfter.revision,
+    return: 'minimal',
+  });
+  assert.equal(staleMinimalBatch.isError, true);
+  assert.equal(staleMinimalBatch.structuredContent.code, 'STALE_DOCUMENT_REVISION');
+  assert.equal(fixture.pushes, beforeMinimal + 1);
   fixture.reset();
   const revision = (await fixture.call('read_doc')).revision;
   await fixture.call('update_block', { blockId: 'b01', text: 'new text', return: 'minimal' });
@@ -156,7 +199,7 @@ try {
   assert.deepEqual(Object.keys(resolvedFrame).sort(), ['blockId', 'ok', 'revision']);
   fixture.reset(); fixture.accepted = false;
   await assert.rejects(fixture.call('append_block', { type: 'paragraph', text: 'uncertain', return: 'minimal' }), { code: 'write_ack_uncertain' });
-  console.log('PASS: all 6 write tools, all modes, runtime/advertised schemas, stale edits and uncertain acknowledgements');
+  console.log('PASS: write response modes, runtime/advertised schemas, stale edits and uncertain acknowledgements');
 
   fixture.reset();
   assert.deepEqual(await fixture.call('read_database_cells', { ...db, compact: false, where: [], sort: [] }),

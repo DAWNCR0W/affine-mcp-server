@@ -81,17 +81,18 @@ async function main() {
     process.stderr.write(`[mcp-server] ${chunk}`);
   });
 
-  async function call(toolName, args = {}) {
+  async function call(toolName, args = {}, { allowedErrorCode } = {}) {
     console.log(`  → ${toolName}(${JSON.stringify(args)})`);
     const result = await client.callTool(
       { name: toolName, arguments: args },
       undefined,
       { timeout: TOOL_TIMEOUT_MS },
     );
+    const parsed = parseContent(result);
+    if (result?.isError && allowedErrorCode && parsed?.code === allowedErrorCode) return parsed;
     if (result?.isError) {
       throw new Error(`${toolName} MCP error: ${result?.content?.[0]?.text || "unknown"}`);
     }
-    const parsed = parseContent(result);
     if (parsed && typeof parsed === "object" && parsed.error) {
       throw new Error(`${toolName} failed: ${parsed.error}`);
     }
@@ -264,11 +265,14 @@ async function main() {
       docId: createdDocs[0].docId,
       confirmDocId: createdDocs[0].docId,
     });
-    const remainingContent = await call("read_doc", { workspaceId: workspace.id, docId: createdDocs[0].docId });
-    expectEqual(typeof remainingContent?.exists, "boolean", "read_doc existence evidence");
+    const remainingContent = await call("read_doc", { workspaceId: workspace.id, docId: createdDocs[0].docId }, { allowedErrorCode: "DOC_ACTION_DENIED" });
     const contentAbsent = deletion?.contentAbsenceVerified === true;
-    if (contentAbsent) expectEqual(remainingContent.exists, false, "verified deletion reads absent");
-    if (remainingContent.exists) expectEqual(contentAbsent, false, "readable content is not reported deleted");
+    // A denied post-delete read provides no evidence of physical absence.
+    if (remainingContent?.code !== "DOC_ACTION_DENIED") {
+      expectEqual(typeof remainingContent?.exists, "boolean", "read_doc existence evidence");
+      if (contentAbsent) expectEqual(remainingContent.exists, false, "verified deletion reads absent");
+      if (remainingContent.exists) expectEqual(contentAbsent, false, "readable content is not reported deleted");
+    }
     expectEqual(deletion?.status, contentAbsent ? "deleted" : "partial", "delete_doc status");
     expectEqual(deletion?.deleted, contentAbsent, "delete_doc deleted");
     expectEqual(deletion?.metadataRemoved, true, "delete_doc metadataRemoved");

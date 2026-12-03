@@ -120,7 +120,7 @@ AFFINE_BLOB_DOWNLOAD_FILE_ROOTS=/srv/affine-mcp/downloads
 
 The result holds only `{ workspaceId, key, contentType, size, sha256, path }`. The path must be absolute and must not contain `..` segments; its existing directories are resolved with `realpath`, so symlinks cannot lead outside the roots. Missing parent directories are created inside the root. An existing directory, or a path ending in a separator, receives a file named after the blob key; keys containing a path separator need an explicit file name. Existing files are kept unless `overwrite: true` is passed. The body is streamed to disk under the same `maxBytes` limit as inline reads: without `overwrite` the file is created exclusively, with `overwrite` a temporary file in the same directory replaces the target only after a complete download. A failed download removes the file it created and leaves an existing file unchanged.
 
-File output requires the `full` tool profile. Disabling the `write`, `destructive`, or `blobs.write` group also disables `outputPath`. OAuth deployments additionally require `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`. These restrictions preserve inline reads wherever `get_blob` is available. The tool advertises `readOnlyHint: false` and `destructiveHint: true` only when file output is enabled.
+File output requires the `full` or `compact` tool profile. Disabling the `write`, `destructive`, or `blobs.write` group also disables `outputPath`. OAuth deployments additionally require `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`. These restrictions preserve inline reads wherever `get_blob` is available. The tool advertises `readOnlyHint: false` and `destructiveHint: true` only when file output is enabled.
 
 When enabled, any client with access to `get_blob`, including remote HTTP clients, can save blobs it can read under the download roots and replace files there with `overwrite`. On POSIX, files are created with mode `0600` and new directories with mode `0700`. On Windows, restrict access using directory ACLs. Use dedicated output roots that other services do not read as code or configuration. Give write access to the roots and their parent directories only to trusted local users. Concurrent calls for the same destination are serialized within one server process.
 
@@ -155,7 +155,7 @@ These controls are environment-only and are not read from the saved config file.
 
 | Variable | Purpose |
 | --- | --- |
-| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `read_only`, `core`, `authoring`) |
+| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `compact`, `read_only`, `core`, `authoring`) |
 | `AFFINE_DISABLED_GROUPS` | Environment-only comma-separated tool groups to disable |
 | `AFFINE_DISABLED_TOOLS` | Environment-only exact canonical tool names to disable |
 
@@ -502,11 +502,22 @@ Example:
 Available profiles:
 
 - `full`: expose the complete public tool surface; this is the default outside OAuth mode
+- `compact`: expose the capabilities and permissions of `full`, using the batch tools for the single-item calls documented below
 - `read_only`: expose discovery, reading, export, fidelity, and inspection tools, plus `sign_in`
 - `core`: expose the compact everyday surface for workspace/doc discovery, basic document authoring, tags, and database row/schema edits; omits admin tools, cleanup tools, experimental organize tools, and destructive tools
 - `authoring`: expose non-destructive creation and editing tools, including semantic pages, native templates, database composition, and edgeless canvas authoring; omits admin, cleanup, destructive, and experimental organize tools
 
-`replace_doc_with_markdown` removes the existing main-note content and is classified as destructive. It is available in `full`, but excluded from `core`, `authoring`, and deployments with `AFFINE_DISABLED_GROUPS=destructive`. Use `append_markdown` or `update_block` for incremental edits in those profiles.
+Existing profiles keep their tool names and response formats. Set `AFFINE_TOOL_PROFILE=compact` once callers use these batch requests. Keep `workspaceId`, `docId`, and any `expectedRevision` at the top level.
+
+| Single-item tool | Batch request | Single-item result |
+| --- | --- | --- |
+| `add_surface_element` | `add_surface_elements` with the element fields in `elements[0]` | The ID, type, and ignored fields are in `elements[0]`. `added` is a count. |
+| `update_surface_element` | `update_surface_elements` with the element ID and changes in `updates[0]` | The ID, type, and changed or ignored fields are in `updates[0]`. `updated` is a count. |
+| `add_database_row` | `add_database_rows` with `cells` and optional `linkedDocId` in `rows[0]` | The new row ID is `rowBlockIds[0]`. |
+| `update_database_row` | `update_database_rows` with `rowBlockId`, `cells` and optional `linkedDocId` in `rows[0]`. Keep `createOption` at the top level. | The updated row ID is `rowBlockIds[0]`. `return: "minimal"` retains the row IDs and revision. |
+| `update_block` | `update_blocks` with the block ID and changes in `updates[0]` | The block and its previous snapshot are in `results[0]`. Use `return: "after"` to omit previous snapshots, or `"minimal"` for block IDs and revision. |
+
+`replace_doc_with_markdown` is available in `full` and `compact` with the `destructive` group enabled. It removes the existing main-note content. Use `append_markdown` or `update_blocks` for incremental edits.
 
 Profile, group, and tool names are validated at startup. An unknown value stops the server instead of falling back to a broader tool surface. This prevents a configuration typo from silently enabling tools that an operator intended to hide.
 

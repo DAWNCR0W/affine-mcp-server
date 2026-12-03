@@ -291,7 +291,9 @@ moving existing rows preserves their creation metadata; older rows are not backf
 
 Use `AFFINE_TOOL_PROFILE=read_only`, `core`, or `authoring` when a deployment should expose a smaller surface than the complete `full` default. This is the recommended path for hosted, browser-connected, or least-privilege deployments because it reduces agent choice overload while keeping the full tool catalog available as an opt-in surface. You can also combine profiles with `AFFINE_DISABLED_GROUPS` such as `docs.database`, `destructive`, or `admin` for finer control.
 
-Full-note replacement with `replace_doc_with_markdown` is destructive and requires `full` without disabling the `destructive` group. `core` and `authoring` retain incremental editing through `append_markdown`, `update_block`, and `update_blocks`.
+Choose `AFFINE_TOOL_PROFILE=compact` for the permissions and tools of `full` with redundant single-item tool names hidden. Existing callers can keep their current profile and tool names. See the [tool migration examples](docs/configuration-and-deployment.md#use-a-tool-profile).
+
+Full-note replacement with `replace_doc_with_markdown` is destructive and requires `full` or `compact` with the `destructive` group enabled. `core` and `authoring` retain incremental editing through `append_markdown`, `update_block`, and `update_blocks`.
 
 For smaller tool calls, use these JSON arguments:
 

@@ -16,6 +16,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  *
  * Outputs tests/test-database-cells-state.json for UI verification.
  */
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,11 +65,7 @@ function expectEqual(actual, expected, message) {
 }
 
 function expectArrayEqual(actual, expected, message) {
-  const actualJson = JSON.stringify(actual);
-  const expectedJson = JSON.stringify(expected);
-  if (actualJson !== expectedJson) {
-    throw new Error(`${message}: expected ${expectedJson}, got ${actualJson}`);
-  }
+  assert.deepEqual(actual, expected, message);
 }
 
 function expectTruthy(value, message) {

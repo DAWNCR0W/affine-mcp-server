@@ -36,7 +36,7 @@ assert.doesNotThrow(() => assertOAuthServiceWritePolicy({
   enabledWriteTools: bearerDefaultFilter.enabledWriteTools,
 }));
 
-for (const profile of ["full", "core", "authoring"]) {
+for (const profile of ["full", "compact", "core", "authoring"]) {
   const filter = createToolFilter(createToolFilterEnvironment("oauth", {
     AFFINE_TOOL_PROFILE: profile,
   }));

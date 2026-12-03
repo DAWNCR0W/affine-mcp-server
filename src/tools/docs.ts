@@ -37,7 +37,7 @@ import {
 } from "../util/inputSchemas.js";
 import { secureAffineId, secureRandomInt31 } from "../util/random.js";
 import { currentDocumentRevision, staleDocumentRevision } from "../toolCoordination.js";
-import { documentMutationRevision, documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
+import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "../util/documentRevision.js";
 import { activeDocumentMutation } from "../util/documentMutation.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
@@ -8332,7 +8332,7 @@ export function registerDocTools(
     const preserveTags = parsed.preserveTags !== false;
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     let createdDocForRecovery: Pick<CreateDocResult, "workspaceId" | "docId" | "title"> | null = null;
 
     try {
@@ -8403,6 +8403,12 @@ export function registerDocTools(
         title: targetTitle,
       });
       createdDocForRecovery = created;
+
+      // Creation uses another connection and can invalidate the permission
+      // generation of the root subscription on this socket.
+      socket.disconnect();
+      socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+      await joinWorkspace(socket, workspaceId);
 
       const targetSnapshot = await loadDoc(socket, workspaceId, created.docId);
       if (!targetSnapshot.missing) {
@@ -9200,43 +9206,51 @@ export function registerDocTools(
     }
   }
 
-  // ADD DATABASE ROW
-  const addDatabaseRowHandler = async (parsed: {
+  type DatabaseRowContext = {
     workspaceId?: string;
     docId: string;
     databaseBlockId: string;
-    cells: Record<string, unknown>;
-    linkedDocId?: string;
-  }) => {
+  };
+
+  type DatabaseRowValues = { cells: Record<string, unknown>; linkedDocId?: string };
+
+  async function addDatabaseRows(parsed: DatabaseRowContext, rows: DatabaseRowValues[]) {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
       const creatorId = await fetchCurrentUserId(gql);
-      const rowBlockId = addDatabaseRowToBlock({
+      const rowBlockIds = rows.map((row, index) => addDatabaseRowToBlock({
         blocks: ctx.blocks,
         dbBlock: ctx.dbBlock,
         cellsMap: ctx.cellsMap,
         databaseBlockId: parsed.databaseBlockId,
-        lookup: ctx,
-        cells: parsed.cells,
-        linkedDocId: parsed.linkedDocId,
+        // Rebuild after rows that may have created new select options.
+        lookup: index === 0 ? ctx : buildDatabaseColumnLookup(readColumnDefs(ctx.dbBlock)),
+        cells: row.cells,
+        linkedDocId: row.linkedDocId,
         creatorId,
-      });
-
+      }));
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-
-      return text({
-        added: true,
-        rowBlockId,
-        databaseBlockId: parsed.databaseBlockId,
-        cellCount: Object.keys(parsed.cells).length,
-        linkedDocId: parsed.linkedDocId || null,
-      });
+      return rowBlockIds;
     } finally {
+      ctx.doc.destroy();
       ctx.socket.disconnect();
     }
+  }
+
+  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
+
+  const addDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowValues) => {
+    const [rowBlockId] = await addDatabaseRows(parsed, [parsed]);
+    return text({
+      added: true,
+      rowBlockId,
+      databaseBlockId: parsed.databaseBlockId,
+      cellCount: Object.keys(parsed.cells).length,
+      linkedDocId: parsed.linkedDocId || null,
+    });
   };
   server.registerTool(
     "add_database_row",
@@ -9254,46 +9268,21 @@ export function registerDocTools(
     addDatabaseRowHandler as any
   );
 
-  const addDatabaseRowsHandler = async (parsed: {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    rows: Array<{ cells: Record<string, unknown>; linkedDocId?: string }>;
-  }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
-    try {
-      const creatorId = await fetchCurrentUserId(gql);
-      const rowBlockIds = parsed.rows.map(row => addDatabaseRowToBlock({
-        blocks: ctx.blocks,
-        dbBlock: ctx.dbBlock,
-        cellsMap: ctx.cellsMap,
-        databaseBlockId: parsed.databaseBlockId,
-        lookup: buildDatabaseColumnLookup(readColumnDefs(ctx.dbBlock)), // Rebuilt so options created by earlier rows resolve.
-        cells: row.cells,
-        linkedDocId: row.linkedDocId,
-        creatorId,
-      }));
-      // Nothing is pushed unless every row was valid.
-      const delta = ctx.pendingUpdate.finish();
-      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      return text({ added: rowBlockIds.length, rowBlockIds, databaseBlockId: parsed.databaseBlockId });
-    } finally {
-      ctx.socket.disconnect();
-    }
+  const addDatabaseRowsHandler = async (parsed: DatabaseRowContext & { rows: DatabaseRowValues[] }) => {
+    const rowBlockIds = await addDatabaseRows(parsed, parsed.rows);
+    return text({ added: rowBlockIds.length, rowBlockIds, databaseBlockId: parsed.databaseBlockId });
   };
   server.registerTool(
     "add_database_rows",
     {
       title: "Add Database Rows",
-      description: "Add many rows to an AFFiNE database block with one write. Each row is {cells, linkedDocId?} with the same cell rules as add_database_row. Atomic: an invalid row rejects the whole call. Returns row block ids in input order.",
+      description: "Add 1–200 database rows atomically in one write. An invalid row rejects the whole call. Returns row block IDs in input order.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rows: z.array(z.object({
-          cells: z.record(z.unknown()).describe("Map of column name (or column ID) to cell value, as in add_database_row."),
+          cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
           linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID."),
         })).min(1).max(200),
       },
@@ -9566,11 +9555,7 @@ export function registerDocTools(
     readDatabaseColumnsHandler as any
   );
 
-  type DatabaseRowEdit = {
-    rowBlockId: string;
-    cells: Record<string, unknown>;
-    linkedDocId?: string;
-  };
+  type DatabaseRowEdit = DatabaseRowValues & { rowBlockId: string };
 
   function applyDatabaseRowEdit(
     ctx: DatabaseDocContext,
@@ -9605,30 +9590,37 @@ export function registerDocTools(
     }
   }
 
-  const updateDatabaseRowHandler = async (parsed: DatabaseRowEdit & {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    createOption?: boolean;
-  }) => {
+  async function updateDatabaseRows(parsed: DatabaseRowContext & { createOption?: boolean }, rows: DatabaseRowEdit[]) {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
+    const rowBlockIds = rows.map(row => row.rowBlockId);
+    if (new Set(rowBlockIds).size !== rowBlockIds.length) throw new Error("Duplicate row block IDs.");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
-      applyDatabaseRowEdit(ctx, parsed.databaseBlockId, parsed, parsed.createOption ?? true);
-
+      // Use a private snapshot so rows share newly created select options.
+      // An invalid row discards the snapshot without writing.
+      const createOption = parsed.createOption ?? true;
+      ctx.doc.transact(() => {
+        for (const row of rows) {
+          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, createOption);
+        }
+      });
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-
-      return text({
-        updated: true,
-        rowBlockId: parsed.rowBlockId,
-        cellCount: Object.keys(parsed.cells).length,
-      });
+      return rowBlockIds;
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();
     }
+  }
+
+  const updateDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowEdit & { createOption?: boolean }) => {
+    await updateDatabaseRows(parsed, [parsed]);
+    return text({
+      updated: true,
+      rowBlockId: parsed.rowBlockId,
+      cellCount: Object.keys(parsed.cells).length,
+    });
   };
   server.registerTool(
     "update_database_row",
@@ -9649,52 +9641,29 @@ export function registerDocTools(
     withWriteResponse("update_database_row", updateDatabaseRowHandler) as any
   );
 
-  const updateDatabaseRowsHandler = async (parsed: {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    rows: DatabaseRowEdit[];
-    createOption?: boolean;
-  }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-    const rowBlockIds = parsed.rows.map(row => row.rowBlockId);
-    if (new Set(rowBlockIds).size !== rowBlockIds.length) throw new Error("Duplicate row block IDs.");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
-    try {
-      // Validate against a private snapshot so rows can share newly created
-      // select options. Discard the whole snapshot if any row fails.
-      ctx.doc.transact(() => {
-        for (const row of parsed.rows) {
-          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, parsed.createOption ?? true);
-        }
-      });
-      const delta = ctx.pendingUpdate.finish();
-      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      return text({ updated: rowBlockIds.length, rowBlockIds });
-    } finally {
-      ctx.doc.destroy();
-      ctx.socket.disconnect();
-    }
+  const updateDatabaseRowsHandler = async (parsed: DatabaseRowContext & { rows: DatabaseRowEdit[]; createOption?: boolean }) => {
+    const rowBlockIds = await updateDatabaseRows(parsed, parsed.rows);
+    return text({ updated: rowBlockIds.length, rowBlockIds });
   };
   server.registerTool(
     "update_database_rows",
     {
       title: "Update Database Rows",
-      description: "Update 1–200 existing rows in one database and one content write. Uses the same cell value rules as update_database_row. An invalid row rejects the entire batch.",
+      description: "Update 1–200 distinct rows in one database atomically. An invalid row rejects the whole call.",
       inputSchema: {
+        return: z.enum(["full", "after", "minimal"]).optional().describe("Full and after return the update count, row IDs and revision. Minimal returns ok, rowBlockIds and revision."),
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         databaseBlockId: z.string().min(1),
         rows: z.array(z.object({
           rowBlockId: z.string().min(1),
-          cells: z.record(z.unknown()).describe("Column names or IDs mapped to new cell values."),
+          cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
           linkedDocId: z.string().optional().describe("Link the row to an existing document by ID."),
         }).strict()).min(1).max(200),
         createOption: z.boolean().optional().describe("Create missing select or multi-select options (default true)."),
       },
     },
-    updateDatabaseRowsHandler as any
+    withWriteResponse("update_database_rows", updateDatabaseRowsHandler) as any
   );
 
   const composeDatabaseFromIntentCore = async (parsed: {
@@ -10613,47 +10582,6 @@ export function registerDocTools(
     return { elementId, type: params.type, ignored };
   }
 
-  const addSurfaceElementHandler = async (params: AddSurfaceElementInput) => {
-    const workspaceId = params.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error(
-        "workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment."
-      );
-    }
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, params.docId);
-      if (snapshot.missing) {
-        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      }
-      const pendingUpdate = captureDocUpdate(doc);
-      const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const ctx = getSurfaceElementsValueMap(blocks, { create: true })!;
-      const { elementId, ignored } = addSurfaceElementTo(ctx, blocks, params);
-      const delta = pendingUpdate.finish();
-      await pushPageDocUpdate(
-        socket,
-        workspaceId,
-        params.docId,
-        Buffer.from(delta).toString("base64")
-      );
-      return text({
-        added: true,
-        elementId,
-        type: params.type,
-        surfaceBlockId: ctx.surfaceId,
-        ignored,
-      });
-    } finally {
-      socket.disconnect();
-    }
-  };
-
   const listSurfaceElementsHandler = async (params: ListSurfaceElementsInput) => {
     const workspaceId = params.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -10947,45 +10875,6 @@ export function registerDocTools(
     return { elementId: params.elementId, type: typeof elementType === "string" ? elementType : null, changed, ignored };
   }
 
-  const updateSurfaceElementHandler = async (params: UpdateSurfaceElementInput) => {
-    const workspaceId = params.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error(
-        "workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment."
-      );
-    }
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, params.docId);
-      if (!snapshot.missing) {
-        throw new Error(`Document '${params.docId}' not found or has no content.`);
-      }
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      const pendingUpdate = captureDocUpdate(doc);
-      const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const ctx = getSurfaceElementsValueMap(blocks, { create: false });
-      if (!ctx) throw new Error("Document has no surface elements to update.");
-      const result = updateSurfaceElementIn(ctx.value, blocks, params);
-      if (result.changed.length > 0) {
-        const delta = pendingUpdate.finish();
-        await pushPageDocUpdate(
-          socket,
-          workspaceId,
-          params.docId,
-          Buffer.from(delta).toString("base64")
-        );
-      }
-      return text({ updated: result.changed.length > 0, ...result });
-    } finally {
-      socket.disconnect();
-    }
-  };
-
   /**
    * Loads a document's surface, runs `edit`, and pushes one delta only if it reports a change.
    * Atomic: `edit` throwing means nothing is pushed.
@@ -10993,7 +10882,8 @@ export function registerDocTools(
   async function editSurface<T>(
     params: { workspaceId?: string; docId: string },
     create: boolean,
-    edit: (ctx: { surfaceId: string; value: Y.Map<any> }, blocks: Y.Map<any>) => { changed: boolean; result: T }
+    edit: (ctx: { surfaceId: string; value: Y.Map<any> }, blocks: Y.Map<any>) => { changed: boolean; result: T },
+    missingSurfaceMessage = "Document has no surface elements."
   ): Promise<T & { surfaceBlockId: string }> {
     const workspaceId = params.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -11010,7 +10900,7 @@ export function registerDocTools(
       const pendingUpdate = captureDocUpdate(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
       const ctx = getSurfaceElementsValueMap(blocks, { create });
-      if (!ctx) throw new Error("Document has no surface elements.");
+      if (!ctx) throw new Error(missingSurfaceMessage);
       const { changed, result } = edit(ctx, blocks);
       if (changed) {
         await pushPageDocUpdate(socket, workspaceId, params.docId, Buffer.from(pendingUpdate.finish()).toString("base64"));
@@ -11021,26 +10911,54 @@ export function registerDocTools(
     }
   }
 
-  const addSurfaceElementsHandler = async (params: {
+  const addSurfaceElements = (params: {
     workspaceId?: string;
     docId: string;
     elements: Array<BatchItem & SurfaceElementFields & { type: SurfaceElementType }>;
   }) =>
-    text(await editSurface(params, true, (ctx, blocks) => {
+    editSurface(params, true, (ctx, blocks) => {
       const elements = addBatch(params.elements, item => addSurfaceElementTo(ctx, blocks, item as any));
       return { changed: true, result: { added: elements.length, elements } };
-    }));
+    });
 
-  const updateSurfaceElementsHandler = async (params: {
-    workspaceId?: string;
-    docId: string;
-    updates: Array<SurfaceElementFields & { elementId: string }>;
-  }) =>
-    text(await editSurface(params, false, (ctx, blocks) => {
+  const updateSurfaceElements = (
+    params: {
+      workspaceId?: string;
+      docId: string;
+      updates: Array<SurfaceElementFields & { elementId: string }>;
+    },
+    missingSurfaceMessage?: string,
+  ) =>
+    editSurface(params, false, (ctx, blocks) => {
       const updates = params.updates.map(update => updateSurfaceElementIn(ctx.value, blocks, update));
       const changed = updates.filter(update => update.changed.length > 0).length;
       return { changed: changed > 0, result: { updated: changed, updates } };
-    }));
+    }, missingSurfaceMessage);
+
+  const addSurfaceElementsHandler = async (params: Parameters<typeof addSurfaceElements>[0]) =>
+    text(await addSurfaceElements(params));
+
+  const updateSurfaceElementsHandler = async (params: Parameters<typeof updateSurfaceElements>[0]) =>
+    text(await updateSurfaceElements(params));
+
+  const addSurfaceElementHandler = async ({ workspaceId, docId, ...element }: AddSurfaceElementInput) => {
+    const { elements: [created], surfaceBlockId } = await addSurfaceElements({
+      workspaceId,
+      docId,
+      elements: [element],
+    });
+    const { elementId, type, ignored } = created!;
+    return text({ added: true, elementId, type, surfaceBlockId, ignored });
+  };
+
+  const updateSurfaceElementHandler = async ({ workspaceId, docId, ...update }: UpdateSurfaceElementInput) => {
+    const { updated, updates: [result] } = await updateSurfaceElements({
+      workspaceId,
+      docId,
+      updates: [update],
+    }, "Document has no surface elements to update.");
+    return text({ updated: updated > 0, ...result });
+  };
 
   const deleteSurfaceElementHandler = async (params: DeleteSurfaceElementInput) => {
     const workspaceId = params.workspaceId || defaults.workspaceId;
@@ -11550,7 +11468,8 @@ export function registerDocTools(
       if (snapshot.missing) Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       if (params.expectedRevision !== undefined) {
         const currentRevision = snapshot.missing ? documentRevision(doc, registered) : null;
-        if (currentRevision !== params.expectedRevision) {
+        if (currentRevision !== params.expectedRevision &&
+            !(snapshot.missing && matchesLegacyDocumentRevision(doc, registered, params.expectedRevision))) {
           return staleDocumentRevision(workspaceId, params.docId, params.expectedRevision, currentRevision);
         }
       }
@@ -12428,7 +12347,7 @@ export function registerDocTools(
     {
       title: "Add Surface Elements",
       description:
-        "Add many shapes, connectors, texts or groups to the edgeless canvas in ONE atomic write. Each item takes the same fields as add_surface_element plus an optional `key`: a local name that LATER connectors may use as sourceId/targetId, so a whole diagram needs one call. Other endpoint ids must exist in the surface or document blocks. Invalid items, duplicate keys or forward references reject the whole call. Returns each element's id in input order.",
+        "Add many shapes, connectors, texts or groups to the edgeless canvas in ONE atomic write. Pass one item for a single element. An item can have a `key`: a local name that LATER connectors may use as sourceId/targetId, so a whole diagram needs one call. Other endpoint ids must exist in the surface or document blocks. Invalid items, duplicate keys or forward references reject the whole call. Returns each element's id in input order.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),
@@ -12447,7 +12366,7 @@ export function registerDocTools(
     {
       title: "Update Surface Elements",
       description:
-        "Partially update many surface elements in ONE atomic write. Each item takes the same fields as update_surface_element. A missing element rejects the whole call. Returns per-element changed/ignored lists.",
+        "Partially update many surface elements in ONE atomic write. Pass one item for a single element. A missing element rejects the whole call. Returns per-element changed/ignored lists.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),
@@ -12588,16 +12507,17 @@ export function registerDocTools(
     "update_blocks",
     {
       title: "Update Blocks",
-      description: "Apply several update_block edits within one document using one content update. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. If any edit is invalid, no content update is sent. Returns per-block results in input order and the resulting document revision.",
+      description: "Edit one or more paragraph, heading, quote, list, code, or callout blocks in one document. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. Invalid edits reject the whole batch. Returns per-block results in input order and the resulting revision.",
       inputSchema: {
+        return: ReturnMode.describe("full (default), after omits previous block snapshots, minimal returns ok, blockIds, and revision."),
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         updates: z.array(z.object(BlockEditSchema).strict()).min(1).max(200).describe(
-          "One to 200 edits with the same fields as update_block, using a distinct block id for each edit."
+          "One to 200 partial edits. Omitted fields stay unchanged."
         ),
       },
     },
-    updateBlocksHandler as any
+    withWriteResponse("update_blocks", updateBlocksHandler) as any
   );
 
   server.registerTool(

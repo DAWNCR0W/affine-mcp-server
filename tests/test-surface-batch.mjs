@@ -52,6 +52,7 @@ async function main() {
       AFFINE_EMAIL: EMAIL,
       AFFINE_PASSWORD: PASSWORD,
       AFFINE_LOGIN_AT_START: "sync",
+      AFFINE_TOOL_PROFILE: "compact",
       XDG_CONFIG_HOME: testTempPath("surface-batch-config"),
     },
     stderr: "pipe",
@@ -155,6 +156,19 @@ async function main() {
     }, "malformed layer indexes reject before persistence");
     expectEqual((await call("list_surface_elements", { workspaceId, docId: canvas.docId })).count, 6,
       "rejected endpoint, index and stale-revision writes add nothing");
+
+    const single = await call("add_surface_elements", {
+      workspaceId, docId: canvas.docId, elements: [{ type: "text", text: "One element" }],
+    });
+    expectEqual(single.added, 1, "one element uses the batch tool");
+    const { elementId } = single.elements[0];
+    const singleUpdate = await call("update_surface_elements", {
+      workspaceId, docId: canvas.docId, updates: [{ elementId, text: "Updated element" }],
+    });
+    expectEqual(singleUpdate.updated, 1, "one changed element uses the batch tool");
+    expectEqual(singleUpdate.updates[0].elementId, elementId, "the receipt identifies the updated element");
+    const singleReadback = await call("list_surface_elements", { workspaceId, docId: canvas.docId, elementId });
+    expectEqual(singleReadback.elements[0].text, "Updated element", "one-element update persists");
 
     console.log("\nSurface Batch Integration Test passed");
   } finally {
