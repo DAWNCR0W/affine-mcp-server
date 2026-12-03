@@ -97,7 +97,7 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
   return {
     id: block.id, flavour: block.flavour, type: block.type, parentId: block.parentId,
     text: view === "outline" && headingLevel(block) === null && block.text !== null
-      ? Array.from(block.text).slice(0, 80).join("") : block.text,
+      ? block.text.slice(0, codePointPrefixEnd(block.text, 80)) : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
     ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
     ...(view === "compact" && block.deltas.some(delta => Object.keys(delta.attributes ?? {}).length > 0)
@@ -108,6 +108,15 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
 export type MarkdownReadOptions = { tailSections?: number; fromHeading?: string; maxChars?: number };
 const markdownParser = new MarkdownIt();
 export const TRUNCATION_MARKER = "\n\n[... truncated ...]";
+
+function codePointPrefixEnd(value: string, limit: number): number {
+  let end = 0;
+  for (const character of value) {
+    if (limit-- === 0) break;
+    end += character.length;
+  }
+  return end;
+}
 
 /** Parse Markdown headings so fenced code and Setext headings are handled correctly. */
 export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
@@ -132,12 +141,14 @@ export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
     if (line !== undefined) selected = markdown.split("\n").slice(line).join("\n");
   }
   if (options.maxChars === undefined) return { markdown: selected };
-  const chars = Array.from(selected);
-  const truncated = chars.length > options.maxChars;
-  const marker = options.maxChars >= Array.from(TRUNCATION_MARKER).length ? TRUNCATION_MARKER : "…";
+  const { maxChars } = options;
+  if (selected.length <= maxChars || codePointPrefixEnd(selected, maxChars) === selected.length) {
+    return { markdown: selected, truncated: false };
+  }
+  const marker = maxChars >= TRUNCATION_MARKER.length ? TRUNCATION_MARKER : "…";
   return {
-    markdown: truncated ? chars.slice(0, options.maxChars - Array.from(marker).length).join("") + marker : selected,
-    truncated,
+    markdown: selected.slice(0, codePointPrefixEnd(selected, maxChars - marker.length)) + marker,
+    truncated: true,
   };
 }
 
