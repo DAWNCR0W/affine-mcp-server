@@ -92,16 +92,32 @@ affine-mcp doctor
 
 Once connected, ask your client to list the AFFiNE workspaces it can access.
 
+### Try a canvas
+
+> Create an edgeless canvas called Release plan. Add Draft, Review, and Ship, then connect them in that order.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-release-plan-dark.png">
+  <img src="docs/assets/readme-release-plan-light.png" alt="Release plan canvas with arrows connecting Draft, Review, and Ship" width="760">
+</picture>
+
+The illustration renders the shapes and connectors saved by `add_surface_elements` and read back with `get_edgeless_canvas`. [Edgeless canvas cookbook](docs/edgeless-canvas-cookbook.md)
+
 ## Overview
 
 The MCP server uses the workspace permissions of the configured AFFiNE account
 and returns structured results that a client can use in its next tool call.
+
+<details>
+<summary>How requests reach AFFiNE</summary>
 
 ```mermaid
 flowchart LR
     client["MCP client"] -->|"stdio or HTTP"| server["AFFiNE MCP Server"]
     server -->|"GraphQL, REST, WebSocket"| affine["AFFiNE Cloud or self-hosted"]
 ```
+
+</details>
 
 With one server process, writes are coordinated per workspace. Pass the revision
 from a document read as `expectedRevision` to reject edits based on stale
@@ -212,8 +228,8 @@ minimal write receipts to keep large documents and edits manageable.
 
 | Need | Example |
 | --- | --- |
-| Read a section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"Decisions"}` |
-| Search within a document | `find_blocks` with `{"docId":"project-notes","query":"review","limit":10}` |
+| Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
+| Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
@@ -240,10 +256,11 @@ minimal write receipts to keep large documents and edits manageable.
 | `affine-mcp config-path` | Locate the saved config |
 | `affine-mcp snippet codex` | Print a registration command that uses the saved login |
 
-Use `affine-mcp <command> --help` for subcommand options. Snippets for
+Use `affine-mcp help <command>` for subcommand options. Snippets for
 `claude`, `cursor`, or `all` are also available. Add `--env` only when you want
 an explicit environment snapshot that can include credentials.
-Configuration resolves in the order environment, saved config, then defaults.
+Settings that support saved config resolve in the order environment, saved
+config, then defaults. HTTP limits and WebSocket overrides use environment variables only.
 [Snippet options](docs/client-setup.md#advanced-explicit-environment-snapshot) · [Environment and advanced connection settings](docs/configuration-and-deployment.md#configuration-precedence) · [First-run troubleshooting](docs/getting-started.md#common-first-run-failures)
 
 ## Security and Scope
