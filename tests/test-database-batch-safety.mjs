@@ -669,6 +669,22 @@ try {
     { insert: "plain " }, { insert: "updated", attributes: { italic: true } },
     { insert: " tail", attributes: externalLink },
   ]);
+  addSearchBlock("legacy-text", "affine:paragraph", "text", []);
+  const legacyText = searchBlocks.get("legacy-text");
+  legacyText.set("prop:text", [
+    { insert: "Before", attributes: { bold: true } },
+    ref("synthetic-legacy-reference"),
+    { insert: "after\n", attributes: externalLink },
+  ]);
+  await call("edit_block_text", {
+    docId: searchDocId, blockId: "legacy-text",
+    edits: [{ old_str: "Before", new_str: "Updated" }],
+  });
+  assert.deepEqual(legacyText.get("prop:text").toDelta(), [
+    { insert: "Updated", attributes: { bold: true } },
+    ref("synthetic-legacy-reference"),
+    { insert: "after\n", attributes: externalLink },
+  ]);
   const guarded = addSearchBlock("guarded", "affine:paragraph", "text", [], [
     { insert: "left" }, { ...ref("synthetic-same"), insert: "  " }, { insert: "right" },
   ]);
