@@ -286,7 +286,17 @@ function createToolOutputSchema(name: string) {
   }).passthrough();
   let alternatives;
   let advertisedBranches;
-  if (name === "delete_doc") {
+  if (name === "get_capabilities") {
+    const summary = z.object({
+      server: z.object({
+        profile: z.string(),
+        enabledCount: z.number().int().nonnegative(),
+        supportedCount: z.number().int().nonnegative(),
+      }).strict(),
+    }).strict();
+    advertisedBranches = [success, summary, error];
+    alternatives = z.union(advertisedBranches);
+  } else if (name === "delete_doc") {
     const verifiedDeletion = success.extend({
       status: z.enum(["deleted", "already_absent"]),
       contentAbsenceVerified: z.literal(true),
@@ -324,7 +334,7 @@ function createToolOutputSchema(name: string) {
   // advertises the same branches to clients. Root properties already type every field.
   const anyOf = advertisedBranches.map(branch => {
     const json = z.toJSONSchema(branch);
-    return name === "delete_doc" || WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])
+    return name === "get_capabilities" || name === "delete_doc" || WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])
       ? { required: json.required, properties: json.properties, additionalProperties: json.additionalProperties }
       : { required: json.required, properties: { ok: json.properties?.ok } };
   });

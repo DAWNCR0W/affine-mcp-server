@@ -100,7 +100,7 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `read_doc` | Read block content and plain text snapshot | WebSocket-backed; block rows include formatting-preserving `deltas`, hierarchy-derived `parentId` values, `linkedDocIds` for inline LinkedPage references, code block `language`/`preview` state (`preview` is `null` when unset), and image `sourceId`, `caption`, and `bounds` |
 | `find_blocks` | Find blocks by text, type, flavour, heading section, or linked page | Returns `{ blocks, revision }` with IDs, parent IDs, types, flavours, and snippets of at most 160 characters. |
 | `get_doc_revision` | Read the current document revision | Returns only `docId` and `revision`. The revision matches `read_doc`; a missing document has `revision: null`. |
-| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Useful for adaptive clients. Reports `blobUpload.filePath` so clients can tell whether `upload_blob` disk paths are enabled. |
+| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Use `view: "summary"` for profile and tool counts. The default full response includes `blobUpload.filePath` for disk upload support. |
 | `analyze_doc_fidelity` | Analyze how a document maps to Markdown and which native AFFiNE structures are lossy | Good before export or migration |
 | `list_children` | List direct child docs linked from a document | |
 
@@ -250,6 +250,12 @@ surface after `AFFINE_TOOL_PROFILE`, disabled groups/tools, and any auth-mode
 policy are applied. A capability can therefore be supported while its related
 tool is absent from `tools/list`; use `tools/list` as the final callable-surface
 check.
+
+Omit `view` or pass `{"view":"full"}` for the full response. Pass
+`{"view":"summary"}` to get only
+`{ server: { profile, enabledCount, supportedCount } }`. `enabledCount` counts
+the tools available to the current process after filtering. `supportedCount`
+counts the tools in the server's complete catalog.
 
 ### Publish and visibility
 
