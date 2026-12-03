@@ -63,7 +63,8 @@ const CONTENT_TYPES_BY_EXTENSION: Record<string, string> = {
   ".webp": "image/webp",
   ".zip": "application/zip",
 };
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const NON_BASE64_CHARACTER = /[^A-Za-z0-9+/]/;
 
 type BlobUploadGraphQLResponse = {
   data?: {
@@ -232,19 +233,23 @@ export function decodeBlobContent(
   }
 
   const normalized = content.replace(/[ \t\r\n\f]/g, "");
-  if (!CANONICAL_BASE64.test(normalized)) {
+  const paddingBytes = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+  const dataEnd = normalized.length - paddingBytes;
+  if (normalized.length % 4 !== 0 || NON_BASE64_CHARACTER.test(normalized.slice(0, dataEnd))) {
     throw new Error("Blob content is not valid canonical Base64.");
   }
 
-  const paddingBytes = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+  if (paddingBytes > 0) {
+    // Each padding byte represents two unused low bits in the final Base64 digit.
+    const lastDigit = BASE64_ALPHABET.indexOf(normalized.charAt(dataEnd - 1));
+    if (lastDigit % (1 << (paddingBytes * 2)) !== 0) {
+      throw new Error("Blob content is not valid canonical Base64.");
+    }
+  }
   const decodedSize = (normalized.length / 4) * 3 - paddingBytes;
   assertWithinDecodedLimit(decodedSize, maxDecodedBytes);
 
-  const decoded = Buffer.from(normalized, "base64");
-  if (decoded.toString("base64") !== normalized) {
-    throw new Error("Blob content is not valid canonical Base64.");
-  }
-  return decoded;
+  return Buffer.from(normalized, "base64");
 }
 
 export function guessContentType(filePath: string): string {

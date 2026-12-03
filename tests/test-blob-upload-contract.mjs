@@ -127,6 +127,8 @@ function testContentDecoding() {
   assert.equal(decodeBlobContent("test").length, 4, "plain text must not be guessed as Base64");
   assert.equal(decodeBlobContent("  test\n", "utf8").toString("utf8"), "  test\n");
   assert.equal(decodeBlobContent("dGVz\ndA==", "base64").toString("utf8"), "test");
+  const largePayload = Buffer.alloc(4 * 1024 * 1024, 0xff);
+  assert.deepEqual(decodeBlobContent(largePayload.toString("base64"), "base64"), largePayload);
 
   assert.throws(
     () => decodeBlobContent("dGVzdA=", "base64"),
@@ -137,6 +139,9 @@ function testContentDecoding() {
     /valid canonical Base64/,
     "non-canonical padding bits must be rejected",
   );
+  assert.throws(() => decodeBlobContent("Zm9=", "base64"), /valid canonical Base64/);
+  assert.throws(() => decodeBlobContent("A===", "base64"), /valid canonical Base64/);
+  assert.throws(() => decodeBlobContent("Zm=v", "base64"), /valid canonical Base64/);
   assert.throws(
     () => decodeBlobContent("hello", "utf8", 4),
     /configured limit is 4 bytes/,
