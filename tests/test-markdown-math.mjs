@@ -80,6 +80,27 @@ function testDisplayMathBecomesLatexBlock() {
   );
 }
 
+function testEscapedDisplayMathCloserDoesNotTerminateBlock() {
+  const escapedLine = String.raw`cost \$$`;
+  const latex = `${escapedLine}\nx^2`;
+  assert.deepEqual(
+    parseMarkdownToOperations(`$$\n${escapedLine}  \nx^2\n$$\nAfter`).operations.map(operation => [
+      operation.type, operation.latex ?? operation.text,
+    ]),
+    [['latex', `${escapedLine}  \nx^2`], ['paragraph', 'After']],
+  );
+
+  const evenBackslashes = String.raw`x\\`;
+  const closed = parseMarkdownToOperations(`$$\n${evenBackslashes}$$\nAfter`);
+  assert.deepEqual(closed.operations[0], { type: 'latex', latex: evenBackslashes });
+  assert.equal(closed.operations[1].text, 'After');
+
+  const rendered = renderSingleBlock(markdownBlock({ flavour: 'affine:latex', type: null, latex }));
+  assert.equal(rendered.markdown, `$$\n${latex}\n$$`);
+  assert.equal(rendered.lossy, false);
+  assert.deepEqual(parseMarkdownToOperations(rendered.markdown).operations, [{ type: 'latex', latex }]);
+}
+
 function testDisplayMathInterruptsParagraphs() {
   const parsed = parseMarkdownToOperations('Before\n$$\nx^2\n$$\nAfter');
   assert.deepEqual(parsed.operations.map(operation => operation.type), ['paragraph', 'latex', 'paragraph']);
@@ -773,6 +794,7 @@ function testDollarTextAcrossCodeAndLinksRoundTripsAsText() {
 }
 
 testDisplayMathBecomesLatexBlock();
+testEscapedDisplayMathCloserDoesNotTerminateBlock();
 testDisplayMathInterruptsParagraphs();
 testDisplayMathLookalikesStayText();
 testEmptyDisplayMathIsReported();
