@@ -113,6 +113,20 @@ function lineText(state: StateBlock, line: number): string {
   return state.src.slice(state.bMarks[line] + state.tShift[line], state.eMarks[line]);
 }
 
+/** A closing pair at the end of a display line must not be escaped by an odd number of backslashes. */
+function displayLineClose(line: string): number {
+  const trimmed = line.trimEnd();
+  if (!trimmed.endsWith("$$")) {
+    return -1;
+  }
+  const start = trimmed.length - 2;
+  let before = start - 1;
+  while (before >= 0 && trimmed.charCodeAt(before) === BACKSLASH) {
+    before -= 1;
+  }
+  return (start - before - 1) % 2 === 0 ? start : -1;
+}
+
 function mathBlock(state: StateBlock, startLine: number, endLine: number, silent: boolean): boolean {
   if (state.sCount[startLine] - state.blkIndent >= 4) {
     return false;
@@ -139,9 +153,9 @@ function mathBlock(state: StateBlock, startLine: number, endLine: number, silent
       if (text.length > 0 && state.sCount[line] < state.blkIndent) {
         break;
       }
-      const trimmed = text.trimEnd();
-      if (trimmed.endsWith("$$")) {
-        closingText = trimmed.slice(0, -2);
+      const close = displayLineClose(text);
+      if (close >= 0) {
+        closingText = text.slice(0, close);
         lastLine = line;
         break;
       }
@@ -230,7 +244,7 @@ export function renderInlineMath(latex: string, nextChar: string = ""): Rendered
 export function renderDisplayMath(latex: string): RenderedMath<string[]> | null {
   const value = inertMath(latex);
   const lines = value.split(/\r\n|\r|\n/);
-  if (lines.some(line => line.trimEnd().endsWith("$$"))) {
+  if (lines.some(line => displayLineClose(line) >= 0)) {
     return null;
   }
   return { markdown: ["$$", ...lines, "$$"], respaced: value !== latex };
