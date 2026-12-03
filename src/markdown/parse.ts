@@ -505,13 +505,14 @@ function collectQuoteText(
   return { text: lines.join("\n"), deltas: allDeltas };
 }
 
-function parseCalloutAdmonition(text: string): string | null {
-  const lines = text.split("\n");
-  const marker = lines[0]?.trim() ?? "";
-  if (!/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(marker)) {
-    return null;
+function hasCalloutAdmonition(tokens: TokenLike[], start: number): boolean {
+  const inline = tokens[start + 1];
+  if (tokens[start]?.type !== "paragraph_open" || inline?.type !== "inline") {
+    return false;
   }
-  return lines.slice(1).join("\n").trim();
+  // Read the source before inline formatting or escapes turn it into a marker.
+  const marker = inline.content.split("\n", 1)[0].trim();
+  return /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(marker);
 }
 
 function parseList(
@@ -766,12 +767,14 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           break;
         }
         const quoteResult = collectQuoteText(tokens, i + 1, close, state);
-        const quoteText = deltaToText(quoteResult.deltas);
-        const calloutText = parseCalloutAdmonition(quoteText);
-        if (calloutText !== null) {
-          state.operations.push({ type: "callout", text: calloutText, deltas: stripFirstDeltaLine(quoteResult.deltas) });
-        } else if (quoteText.length > 0) {
-          state.operations.push({ type: "quote", text: quoteText, deltas: quoteResult.deltas });
+        if (hasCalloutAdmonition(tokens, i + 1)) {
+          const deltas = stripFirstDeltaLine(quoteResult.deltas);
+          state.operations.push({ type: "callout", text: deltaToText(deltas), deltas });
+        } else {
+          const text = deltaToText(quoteResult.deltas);
+          if (text.length > 0) {
+            state.operations.push({ type: "quote", text, deltas: quoteResult.deltas });
+          }
         }
         i = close + 1;
         break;
