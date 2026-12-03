@@ -9,6 +9,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  * - read_doc preserves those reference page ids in each block row
  * - plain blocks expose an empty linkedDocIds array for backward-safe scanning
  */
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,11 +46,7 @@ function expectTruthy(value, message) {
 }
 
 function expectDeepEqual(actual, expected, message) {
-  const actualJson = JSON.stringify(actual);
-  const expectedJson = JSON.stringify(expected);
-  if (actualJson !== expectedJson) {
-    throw new Error(`${message}: expected ${expectedJson}, got ${actualJson}`);
-  }
+  assert.deepEqual(actual, expected, message);
 }
 
 async function delay(ms) {

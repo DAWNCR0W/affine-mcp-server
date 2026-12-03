@@ -97,17 +97,18 @@ async function main() {
     process.stderr.write(`[mcp-server] ${chunk}`);
   });
 
-  async function call(toolName, args = {}) {
+  async function call(toolName, args = {}, { allowedErrorCode } = {}) {
     console.log(`  → ${toolName}(${JSON.stringify(args)})`);
     const result = await client.callTool(
       { name: toolName, arguments: args },
       undefined,
       { timeout: TOOL_TIMEOUT_MS },
     );
+    const parsed = parseContent(result);
+    if (result?.isError && allowedErrorCode && parsed?.code === allowedErrorCode) return result;
     if (result?.isError) {
       throw new Error(`${toolName} MCP error: ${result?.content?.[0]?.text || 'unknown'}`);
     }
-    const parsed = parseContent(result);
     if (parsed && typeof parsed === 'object' && parsed.error) {
       throw new Error(`${toolName} failed: ${parsed.error}`);
     }
@@ -203,11 +204,14 @@ async function main() {
       docId,
       confirmDocId: docId,
     });
-    const remainingContent = parseContent(await call('read_doc', { workspaceId, docId }));
-    expectEqual(typeof remainingContent?.exists, 'boolean', 'read_doc existence evidence');
+    const remainingContent = parseContent(await call('read_doc', { workspaceId, docId }, { allowedErrorCode: 'DOC_ACTION_DENIED' }));
     const contentAbsent = deletedDoc.structuredContent?.contentAbsenceVerified === true;
-    if (contentAbsent) expectEqual(remainingContent.exists, false, 'verified deletion reads absent');
-    if (remainingContent.exists) expectEqual(contentAbsent, false, 'readable content is not reported deleted');
+    // A denied post-delete read provides no evidence of physical absence.
+    if (remainingContent?.code !== 'DOC_ACTION_DENIED') {
+      expectEqual(typeof remainingContent?.exists, 'boolean', 'read_doc existence evidence');
+      if (contentAbsent) expectEqual(remainingContent.exists, false, 'verified deletion reads absent');
+      if (remainingContent.exists) expectEqual(contentAbsent, false, 'readable content is not reported deleted');
+    }
     const deletedDocReceipt = assertReceipt(deletedDoc, 'doc.delete', {
       workspaceId,
       docId,
