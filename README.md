@@ -276,7 +276,7 @@ Domains:
 - Comments: list, create, update, delete, and resolve
 - History: version history listing
 - Users and authentication: current user, sign-in, and profile/settings
-- Notifications: list and mark notifications as read
+- Notifications: list and mark notifications as read. Set `includeBody: false` on `list_notifications` to omit notification bodies.
 - Blob storage: upload, download (inline or to an allowed local directory), delete, and cleanup blobs ([safeguards](docs/configuration-and-deployment.md#blob-upload-and-download-safeguards))
 
 For new document content, use `create_doc` for an optional single plain-text

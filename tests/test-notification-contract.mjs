@@ -117,9 +117,14 @@ const gql = {
       nextListResponse = undefined;
       return response;
     }
+    expect(/body @include\(if: \$includeBody\)/.test(query), "notification body must be projected by GraphQL");
+    const notifications = makeConnection();
+    if (!variables.includeBody) {
+      for (const { node } of notifications.edges) delete node.body;
+    }
     return {
       currentUser: {
-        notifications: makeConnection(),
+        notifications,
       },
     };
   },
@@ -168,6 +173,8 @@ expectEqual(initial.filter, {
   affectsPageInfo: false,
 }, "unfiltered filter metadata");
 expectEqual(requests[0].variables.pagination, { first: 20 }, "default GraphQL pagination variables");
+expectEqual(requests[0].variables.includeBody, true, "default request must fetch bodies");
+expectEqual(initial.notifications[0].body, { text: "First" }, "full response must retain notification bodies");
 
 const unreadResult = await listTool.handler({ first: 3, offset: 10, unreadOnly: true });
 const unread = unreadResult.structuredContent;
@@ -207,6 +214,13 @@ expectEqual(requests[2].variables.pagination, {
   after: "cursor-before",
 }, "cursor GraphQL pagination variables");
 
+const metadataOnly = (await listTool.handler({ includeBody: false })).structuredContent;
+expectEqual(requests[3].variables.includeBody, false, "metadata request must omit bodies in GraphQL");
+expectEqual(metadataOnly.notifications, initial.notifications.map(({ body, ...notification }) => notification),
+  "metadata requests must retain every notification field except the body");
+expectEqual(metadataOnly.pagination, initial.pagination, "metadata requests must retain server page metadata");
+expectEqual(metadataOnly.counts, initial.counts, "metadata requests must retain server and page counts");
+
 const invalidCases = [
   [{ first: 0 }, /greater than or equal to 1/, "first lower bound"],
   [{ first: 101 }, /less than or equal to 100/, "first upper bound"],
@@ -221,7 +235,7 @@ const invalidCases = [
 for (const [args, pattern, label] of invalidCases) {
   await expectRejected(listTool.handler(args), pattern, label);
 }
-expectEqual(requests.length, 3, "invalid pagination must fail before GraphQL requests");
+expectEqual(requests.length, 4, "invalid pagination must fail before GraphQL requests");
 
 const malformedListCases = [
   {
