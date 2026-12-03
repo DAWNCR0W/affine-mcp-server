@@ -122,6 +122,16 @@ try {
   const pageImage = await call('append_block', { type: 'image', sourceId: 'page.png' });
   assert.equal(blocks.get(pageImage.blockId).get('prop:index'), 'a0', 'page images keep their legacy properties');
 
+  // Rounding the origin outwards must not shorten the bottom or right edge.
+  const fractional = await call('add_surface_element', {
+    type: 'shape', x: 0.8, y: -0.2, width: 10.8, height: 20.8,
+  });
+  const bounds = { x: 0, y: -61, width: 12, height: 82 };
+  const frame = await call('append_block', { type: 'frame', childElementIds: [fractional.elementId], padding: 0 });
+  assert.equal(blocks.get(frame.blockId).get('prop:xywh'), '[0,-61,12,82]');
+  const resized = await call('update_frame_children', { blockId: frame.blockId, childElementIds: [fractional.elementId], padding: 0 });
+  assert.deepEqual(resized.xywh, bounds);
+
   // A native surface can have block children before it has an elements wrapper.
   surface.delete('prop:elements');
   const a = await call('append_block', { type: 'frame' });
