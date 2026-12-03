@@ -220,6 +220,12 @@ function deleteColumn(block: Y.Map<unknown>, columnId: string) {
   return { columnId };
 }
 
+// BlockSuite's table view supplies these widths for properties absent from its stored column list.
+export function implicitDatabaseViewColumnWidth(mode: string, type: unknown): number | null {
+  if (mode !== "table") return null;
+  return type === "title" ? 260 : 180;
+}
+
 function updateView(block: Y.Map<unknown>, args: {
   viewId: string; columnOrder?: string[]; hiddenColumnIds?: string[];
 }) {
@@ -243,9 +249,8 @@ function updateView(block: Y.Map<unknown>, args: {
   for (const column of databaseArray(block, "columns").toArray()) {
     const id = field(column, "id");
     if (typeof id !== "string" || byId.has(id)) continue;
-    // Match the defaults on AFFiNE's table view when materializing a property.
-    const width = field(column, "type") === "title" ? 260 : 180;
-    byId.set(id, mode === "table" ? { id, width } : { id });
+    const width = implicitDatabaseViewColumnWidth(mode, field(column, "type"));
+    byId.set(id, width === null ? { id } : { id, width });
   }
   const callOrder = args.columnOrder;
   if (callOrder && (callOrder.length !== byId.size || new Set(callOrder).size !== byId.size ||

@@ -120,7 +120,7 @@ try {
   const plainView = { id: "board", name: "Board", mode: "kanban", columns: [
     { id: "title" }, { id: "status" }, { id: "estimate", hide: true, width: 360 },
   ], groupBy: { type: "groupBy", columnId: "status", name: "select" } };
-  const views = Y.Array.from([tableView, plainView]);
+  const views = Y.Array.from([tableView, plainView, { id: "implicit-table", mode: "table", columns: [] }]);
   const rich = new Y.Text();
   const formatted = [{ insert: "Keep", attributes: { bold: true, link: "https://example.com" } }];
   rich.applyDelta(formatted);
@@ -145,6 +145,14 @@ try {
   const read = () => call("read_database_columns", { databaseBlockId });
   const readCells = () => call("read_database_cells", { databaseBlockId });
   const revision = async () => (await call("get_doc_revision")).revision;
+
+  const [, initialBoard, implicitTable] = (await read()).views;
+  assert.deepEqual(initialBoard.columnIds, ["title", "status", "estimate", "tags", "notes"]);
+  assert.deepEqual(initialBoard.columns[4], { id: "notes", name: "Notes", hidden: false, width: null });
+  assert.deepEqual(views.get(1).columns.map(entry => entry.id), ["title", "status", "estimate"],
+    "reading implicit columns must not persist view changes");
+  assert.deepEqual(implicitTable.columns.map(({ id, width }) => [id, width]),
+    viewIds.map(id => [id, id === "title" ? 260 : 180]));
   const mutate = async (name, args) => {
     const before = blockPushes.filter(id => id === docId).length;
     const result = await call(name, { databaseBlockId, expectedRevision: await revision(), ...args });
