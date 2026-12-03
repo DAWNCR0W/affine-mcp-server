@@ -8332,7 +8332,7 @@ export function registerDocTools(
     const preserveTags = parsed.preserveTags !== false;
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     let createdDocForRecovery: Pick<CreateDocResult, "workspaceId" | "docId" | "title"> | null = null;
 
     try {
@@ -8403,6 +8403,12 @@ export function registerDocTools(
         title: targetTitle,
       });
       createdDocForRecovery = created;
+
+      // Creation uses another connection and can invalidate the permission
+      // generation of the root subscription on this socket.
+      socket.disconnect();
+      socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+      await joinWorkspace(socket, workspaceId);
 
       const targetSnapshot = await loadDoc(socket, workspaceId, created.docId);
       if (!targetSnapshot.missing) {
