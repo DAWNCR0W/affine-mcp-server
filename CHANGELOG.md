@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
+- Support `--help` and `-h` on CLI subcommands.
 
 ## [3.16.0] - 2026-11-30
 
