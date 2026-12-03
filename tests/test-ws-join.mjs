@@ -17,6 +17,22 @@ process.env.AFFINE_WS_INFO_TIMEOUT_MS = '250';
 for (const name of ['AFFINE_WS_JOIN_MODE', 'AFFINE_WS_PROTOCOL_VERSION', 'AFFINE_WS_CLIENT_VERSION', 'AFFINE_CLIENT_VERSION']) delete process.env[name];
 const { connectWorkspaceSocket, joinWorkspace, ensureDocJoined, loadDoc, pushDocUpdate, pushPageDocUpdate, deleteDoc } = await import('../dist/ws.js');
 
+// Discovery is cached by origin, so a recycled port could share another fixture's result.
+const fixturePorts = new Set();
+async function listenOnUniqueFixturePort(server) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address();
+    if (!fixturePorts.has(port)) {
+      fixturePorts.add(port);
+      return port;
+    }
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+  throw new Error('Could not allocate a fresh WebSocket fixture port');
+}
+
 async function fixture(version, run, options = {}) {
   const events = [];
   const infoHeaders = [], handshakeHeaders = [];
@@ -100,9 +116,8 @@ async function fixture(version, run, options = {}) {
       }
     });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const url = `ws://127.0.0.1:${server.address().port}`;
+  const port = await listenOnUniqueFixturePort(server);
+  const url = `ws://127.0.0.1:${port}`;
   const connect = async (cookie, bearer) => { const socket = await connectWorkspaceSocket(url, cookie, bearer); sockets.push(socket); return socket; };
   try { await run({ connect, events, infoHeaders, handshakeHeaders, infoRequests: () => infoRequests, url: url.replace(/^ws/, 'http') + '/info' }); }
   finally { await cleanup(); }
