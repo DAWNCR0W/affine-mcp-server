@@ -12,6 +12,7 @@ export const MAX_TABLE_CELLS = 5000;
 type Block = Y.Map<unknown>;
 type Axis = "row" | "column";
 type Entry = { id: string; order: string };
+type AxisWrites = Array<[id: string, properties: Record<string, unknown>]>;
 type Target = { workspaceId?: string; docId: string; blockId: string };
 type MutationResult = {
   index: number;
@@ -47,19 +48,24 @@ function nestedAxis(block: Block, axis: Axis) {
   const entries = orderedEntries(values.map(([id, entry]) => [id, field(entry, "order")]));
   return {
     entries,
-    write(id: string, properties: Record<string, unknown>) {
+    writeAll(writes: AxisWrites) {
       if (container instanceof Y.Map) {
-        const current = container.get(id);
-        if (current instanceof Y.Map) {
-          for (const [key, value] of Object.entries(properties)) current.set(key, value);
-        } else if (record(current)) {
-          container.set(id, { ...record(current), ...properties });
-        } else {
-          container.set(id, new Y.Map(Object.entries(properties)));
+        for (const [id, properties] of writes) {
+          const current = container.get(id);
+          if (current instanceof Y.Map) {
+            for (const [key, value] of Object.entries(properties)) current.set(key, value);
+          } else if (record(current)) {
+            container.set(id, { ...record(current), ...properties });
+          } else {
+            container.set(id, new Y.Map(Object.entries(properties)));
+          }
         }
       } else {
         const current = record(block.get(prop)) ?? {};
-        block.set(prop, { ...current, [id]: { ...record(current[id]), ...properties } });
+        const replacements = Object.fromEntries(writes.map(([id, properties]) => [
+          id, { ...record(current[id]), ...properties },
+        ]));
+        block.set(prop, { ...current, ...replacements });
       }
     },
     remove(id: string) {
@@ -83,8 +89,10 @@ function flatAxis(block: Block, axis: Axis) {
   }));
   return {
     entries,
-    write(id: string, properties: Record<string, unknown>) {
-      for (const [key, value] of Object.entries(properties)) block.set(`${prefix}${id}.${key}`, value);
+    writeAll(writes: AxisWrites) {
+      for (const [id, properties] of writes) {
+        for (const [key, value] of Object.entries(properties)) block.set(`${prefix}${id}.${key}`, value);
+      }
     },
     remove(id: string) {
       for (const key of [...block.keys()]) if (key.startsWith(`${prefix}${id}.`)) block.delete(key);
@@ -166,14 +174,15 @@ export function registerTableMutationTools(server: McpServer, deps: {
   function insertColumn(args: Target & { index?: number; header?: string | TextDelta[]; width?: number }) {
     return deps.mutate(args, block => {
       const table = tableLayout(block);
-      const { entries, write } = table.column;
+      const { entries, writeAll } = table.column;
       const at = args.index ?? entries.length;
       checkIndex("column", at, entries.length);
       const texts = table.row.entries.map((_, i) => deps.makeCellText(i === 0 ? args.header ?? "" : "", i === 0));
       const { order, replacementOrders } = insertionOrder(entries, at);
       const id = deps.generateId();
-      if (replacementOrders) entries.forEach((entry, i) => write(entry.id, { order: replacementOrders[i] }));
-      write(id, { columnId: id, order, ...(args.width === undefined ? {} : { width: args.width }) });
+      const writes: AxisWrites = replacementOrders ? entries.map((entry, i) => [entry.id, { order: replacementOrders[i] }]) : [];
+      writes.push([id, { columnId: id, order, ...(args.width === undefined ? {} : { width: args.width }) }]);
+      writeAll(writes);
       table.row.entries.forEach(({ id: rowId }, i) => {
         table.insertCell(`${rowId}:${id}`, texts[i]);
       });
@@ -214,16 +223,18 @@ export function registerTableMutationTools(server: McpServer, deps: {
       return cells.map(content => deps.makeCellText(content, false));
     });
     let orders: string[];
+    const writes: AxisWrites = [];
     try {
       orders = generateNKeysBetween(table.row.entries[index - 1]?.order ?? null, table.row.entries[index]?.order ?? null, texts.length);
     } catch {
       const replacement = generateNKeysBetween(null, null, table.row.entries.length + texts.length);
       orders = replacement.splice(index, texts.length);
-      table.row.entries.forEach((entry, i) => table.row.write(entry.id, { order: replacement[i] }));
+      table.row.entries.forEach((entry, i) => writes.push([entry.id, { order: replacement[i] }]));
     }
     const rowIds = texts.map(() => deps.generateId());
+    rowIds.forEach((rowId, i) => writes.push([rowId, { rowId, order: orders[i] }]));
+    table.row.writeAll(writes);
     rowIds.forEach((rowId, i) => {
-      table.row.write(rowId, { rowId, order: orders[i] });
       table.column.entries.forEach(({ id: columnId }, j) => table.insertCell(`${rowId}:${columnId}`, texts[i][j]));
     });
     return { added: rowIds.length, rowIds, index, rowCount: table.row.entries.length + rowIds.length, columnCount: table.column.entries.length };
