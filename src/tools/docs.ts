@@ -8501,6 +8501,8 @@ export function registerDocTools(
     type: string;
     options: Array<{ id: string; value: string; color: string }>;
     raw: any;
+    source: Y.Array<unknown>;
+    sourceIndex: number;
   };
 
   type DatabaseViewColumnDef = {
@@ -8630,7 +8632,7 @@ export function registerDocTools(
     const columnsRaw = dbBlock.get("prop:columns");
     const defs: DatabaseColumnDef[] = [];
     if (!(columnsRaw instanceof Y.Array)) return defs;
-    columnsRaw.forEach((col: any) => {
+    columnsRaw.forEach((col: any, sourceIndex) => {
       const id = col instanceof Y.Map ? col.get("id") : col?.id;
       const name = col instanceof Y.Map ? col.get("name") : col?.name;
       const type = col instanceof Y.Map ? col.get("type") : col?.type;
@@ -8655,7 +8657,10 @@ export function registerDocTools(
           });
         }
       }
-      if (id) defs.push({ id: String(id), name: String(name || ""), type: String(type || "rich-text"), options, raw: col });
+      if (id) defs.push({
+        id: String(id), name: String(name || ""), type: String(type || "rich-text"), options, raw: col,
+        source: columnsRaw, sourceIndex,
+      });
     });
     return defs;
   }
@@ -8924,7 +8929,7 @@ export function registerDocTools(
 
   /** Find or create a select option for a column, mutating the column's data in place */
   function resolveSelectOptionId(
-    col: { name: string; raw: any; options: Array<{ id: string; value: string; color: string }> },
+    col: DatabaseColumnDef,
     valueText: string,
     createOption: boolean = true,
   ): string {
@@ -8938,26 +8943,33 @@ export function registerDocTools(
     const newId = generateId();
     const colorIdx = col.options.length % SELECT_COLORS.length;
     const newOpt = { id: newId, value: valueText, color: SELECT_COLORS[colorIdx] };
-    col.options.push(newOpt);
-    // Mutate the raw column's data to include the new option
-    const rawCol = col.raw;
-    if (rawCol instanceof Y.Map) {
-      let data = rawCol.get("data");
-      if (!(data instanceof Y.Map)) {
-        data = new Y.Map<any>();
-        rawCol.set("data", data);
-      }
-      let opts = data.get("options");
-      if (!(opts instanceof Y.Array)) {
-        opts = new Y.Array<any>();
-        data.set("options", opts);
-      }
-      const optMap = new Y.Map<any>();
-      optMap.set("id", newId);
-      optMap.set("value", valueText);
-      optMap.set("color", SELECT_COLORS[colorIdx]);
-      opts.push([optMap]);
+    let data = databaseRecordValue(col.raw, "data");
+    if (data === undefined && col.raw instanceof Y.Map) {
+      data = createDefaultDatabaseColumnData(col.type);
+      col.raw.set("data", data);
     }
+    const options = databaseRecordValue(data, "options");
+    if (options instanceof Y.Array) {
+      options.push([new Y.Map(Object.entries(newOpt))]);
+    } else {
+      const nextOptions = [...databaseArrayValues(options), newOpt];
+      if (data instanceof Y.Map) {
+        data.set("options", nextOptions);
+      } else {
+        const existingData = data && typeof data === "object" && !Array.isArray(data)
+          && !(data instanceof Y.AbstractType) ? data : {};
+        const nextData = { ...existingData, options: nextOptions };
+        if (col.raw instanceof Y.Map) {
+          col.raw.set("data", nextData);
+        } else {
+          const replacement = { ...col.raw, data: nextData };
+          col.source.delete(col.sourceIndex, 1);
+          col.source.insert(col.sourceIndex, [replacement]);
+          col.raw = replacement;
+        }
+      }
+    }
+    col.options.push(newOpt);
     return newId;
   }
 
