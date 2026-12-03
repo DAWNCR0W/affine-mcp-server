@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
 - Support `--help` and `-h` on CLI subcommands.
 - Validate upstream GraphQL response envelopes so malformed responses produce actionable errors.
+- Limit WebSocket compatibility discovery responses to 64 KiB.
 
 ## [3.16.0] - 2026-11-30
 
