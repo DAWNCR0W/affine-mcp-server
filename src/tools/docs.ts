@@ -37,7 +37,7 @@ import {
 } from "../util/inputSchemas.js";
 import { secureAffineId, secureRandomInt31 } from "../util/random.js";
 import { currentDocumentRevision, staleDocumentRevision } from "../toolCoordination.js";
-import { documentMutationRevision, documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
+import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "../util/documentRevision.js";
 import { activeDocumentMutation } from "../util/documentMutation.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
@@ -11556,7 +11556,8 @@ export function registerDocTools(
       if (snapshot.missing) Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       if (params.expectedRevision !== undefined) {
         const currentRevision = snapshot.missing ? documentRevision(doc, registered) : null;
-        if (currentRevision !== params.expectedRevision) {
+        if (currentRevision !== params.expectedRevision &&
+            !(snapshot.missing && matchesLegacyDocumentRevision(doc, registered, params.expectedRevision))) {
           return staleDocumentRevision(workspaceId, params.docId, params.expectedRevision, currentRevision);
         }
       }

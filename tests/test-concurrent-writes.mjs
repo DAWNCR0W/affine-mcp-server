@@ -216,6 +216,18 @@ function assertStaleConflict(outcome, expectedRevision, workspaceId, docId, mess
   return payload;
 }
 
+function assertUnwritableTarget(outcome, expectedRevision, workspaceId, docId, message) {
+  // Some AFFiNE gateways deny the subscription before offering a revision
+  // for an absent document. The write must still fail without retry advice.
+  if (outcome.payload?.code === "DOC_ACTION_DENIED") {
+    assert.equal(outcome.result?.isError, true, `${message}: MCP isError`);
+    assert.equal(outcome.payload.ok, false, `${message}: ok`);
+    assert.equal(outcome.payload.retryable, false, `${message}: retryable`);
+    return null;
+  }
+  return assertStaleConflict(outcome, expectedRevision, workspaceId, docId, message);
+}
+
 function createBarrier(count, timeoutMs = 15_000) {
   let arrived = 0;
   let release;
@@ -503,14 +515,14 @@ async function main() {
       text: "must not resurrect a deleted document",
       expectedRevision: deletedSnapshot.revision,
     });
-    const deleteConflict = assertStaleConflict(
+    const deleteConflict = assertUnwritableTarget(
       staleAfterDelete,
       deletedSnapshot.revision,
       workspaceId,
       deletedFixture.docId,
       "stale write after delete",
     );
-    if (deleteConflict.details.currentRevision !== null) {
+    if (deleteConflict && deleteConflict.details.currentRevision !== null) {
       assert.match(deleteConflict.details.currentRevision, /^[a-f0-9]{64}$/, "deleted documents report a current revision token");
       assert.notEqual(deleteConflict.details.currentRevision, deletedSnapshot.revision,
         "deleting the workspace registration invalidates the old revision");
@@ -523,15 +535,17 @@ async function main() {
       text: "must remain missing",
       expectedRevision: "a".repeat(64),
     });
-    const missingDocConflict = assertStaleConflict(
+    const missingDocConflict = assertUnwritableTarget(
       staleMissingDoc,
       "a".repeat(64),
       workspaceId,
       missingDocId,
       "stale write against a never-created document",
     );
-    assert.equal(missingDocConflict.details.currentRevision, null,
-      "a never-created document has no current revision");
+    if (missingDocConflict) {
+      assert.equal(missingDocConflict.details.currentRevision, null,
+        "a never-created document has no current revision");
+    }
 
     const appendTexts = connections.map((_, index) => `${testResourceName("append-marker")}-${index}`);
     const appendResults = await runParallel("simultaneous appends", appendTexts.map((text, index) => () =>

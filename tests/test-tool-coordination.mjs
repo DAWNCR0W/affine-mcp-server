@@ -1,11 +1,13 @@
 import './require-destructive-test-safety.mjs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { z } from 'zod/v3';
 import * as Y from 'yjs';
 import { coordinateTool, staleDocumentRevision } from '../dist/toolCoordination.js';
-import { documentRevision, isDocumentRegistered } from '../dist/util/documentRevision.js';
+import { documentMutationRevision, documentRevision, isDocumentRegistered } from '../dist/util/documentRevision.js';
+import { DocumentMutation } from '../dist/util/documentMutation.js';
 import { withToolErrors } from '../dist/util/mcp.js';
 import { loadDoc, pushPageDocUpdate } from '../dist/ws.js';
 import { toolOutputSchemaFor } from '../dist/toolOutputSchemas.js';
@@ -88,6 +90,40 @@ function trackedRevisionSocket(snapshots, rootErrors = []) {
     },
   };
 }
+
+test('revision ignores nested object key order while accepting matching legacy hashes', () => {
+  const fixture = revisionSnapshots();
+  const original = new Y.Doc();
+  const reordered = new Y.Doc();
+  original.clientID = reordered.clientID = 42;
+  const originalLink = { type: 'LinkedPage', pageId: 'target' };
+  const reorderedLink = { pageId: 'target', type: 'LinkedPage' };
+  for (const [doc, link] of [[original, originalLink], [reordered, reorderedLink]]) {
+    doc.getText('rich').insert(0, ' ', { reference: link });
+    doc.getMap('metadata').set('references', [link]);
+  }
+
+  const snapshot = Y.encodeStateAsUpdate(original);
+  assert.notDeepEqual(Y.encodeStateAsUpdate(reordered), snapshot);
+  assert.equal(documentRevision(reordered), documentRevision(original));
+  assert.equal(documentMutationRevision(reordered), documentRevision(original));
+  assert.deepEqual(Object.keys(originalLink), ['type', 'pageId'], 'fingerprinting must not mutate rich-text objects');
+
+  const legacy = createHash('sha256').update('registered\0').update(snapshot).digest('hex');
+  const mutation = new DocumentMutation('workspace', 'doc', legacy);
+  try {
+    mutation.observeRegistration(fixture.workspaceSnapshot);
+    mutation.observeSnapshot(Buffer.from(snapshot).toString('base64'));
+    assert.equal(mutation.revision, documentRevision(original));
+    original.getText('rich').delete(0, 1);
+    assert.throws(() => mutation.observeSnapshot(Buffer.from(Y.encodeStateAsUpdate(original)).toString('base64')), /changed/);
+  } finally {
+    mutation.destroy();
+    fixture.dispose();
+    original.destroy();
+    reordered.destroy();
+  }
+});
 
 test('revision is stable across snapshot reloads and detects deletion-only changes', () => {
   const doc = new Y.Doc();
