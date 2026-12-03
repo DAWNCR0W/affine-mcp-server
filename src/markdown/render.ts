@@ -177,8 +177,11 @@ function trimTextDeltas(deltas: TextDelta[]): TextDelta[] {
 }
 
 function inlineCodeFence(text: string): string {
-  const longestRun = Math.max(0, ...Array.from(text.matchAll(/`+/g), match => match[0].length));
-  const fence = "`".repeat(Math.max(1, longestRun + 1));
+  let longestRun = 0;
+  for (const match of text.matchAll(/`+/g)) {
+    longestRun = Math.max(longestRun, match[0].length);
+  }
+  const fence = "`".repeat(longestRun + 1);
   const hasBoundarySpaces = /^\s/.test(text) && /\s$/.test(text) && /\S/.test(text);
   const needsPadding = text.startsWith("`") || text.endsWith("`") || hasBoundarySpaces;
   return `${fence}${needsPadding ? ` ${text} ` : text}${fence}`;

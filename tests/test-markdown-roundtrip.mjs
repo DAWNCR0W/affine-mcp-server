@@ -288,6 +288,18 @@ function testInlineCodeBoundaryCharactersRoundTrip() {
   assert.ok(hasDelta(deltas, '`ticks`', { code: true }));
 }
 
+function testLargeInlineCodeWithManyBacktickRuns() {
+  const largeCode = '`x'.repeat(150_000);
+  const renderedCode = renderSingleBlock(markdownBlock({
+    textDeltas: [{ insert: largeCode, attributes: { code: true } }],
+  }));
+  assert.ok(hasDelta(
+    parseMarkdownToOperations(renderedCode.markdown).operations[0]?.deltas ?? [],
+    largeCode,
+    { code: true },
+  ));
+}
+
 function testFormattedWhitespaceAndEquivalentRunCoalescing() {
   const whitespace = renderSingleBlock(markdownBlock({
     text: 'A  bold  B',
@@ -475,6 +487,7 @@ testPlainTextExportCompatibility();
 testSupportedRichTextExport();
 testAllSupportedAttributeCombinationsRoundTrip();
 testInlineCodeBoundaryCharactersRoundTrip();
+testLargeInlineCodeWithManyBacktickRuns();
 testFormattedWhitespaceAndEquivalentRunCoalescing();
 testUnsupportedInlineAttributeFidelity();
 testRichTextAcrossBlockTypes();
