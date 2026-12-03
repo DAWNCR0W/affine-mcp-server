@@ -344,16 +344,23 @@ function collectDatabaseRowBlockIds(blocks: Y.Map<any>): Set<string> {
   return databaseRowIds;
 }
 
+function embeddedLinkedDocumentId(block: Y.Map<any>): string | undefined {
+  const flavour = block.get("sys:flavour");
+  if (flavour !== "affine:embed-linked-doc" && flavour !== "affine:embed-synced-doc") {
+    return undefined;
+  }
+
+  const pageId = block.get("prop:pageId");
+  return typeof pageId === "string" && pageId ? pageId : undefined;
+}
+
 export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
   const databaseRowIds = collectDatabaseRowBlockIds(blocks);
   const ids: string[] = [];
   for (const [blockId, raw] of blocks) {
     if (!(raw instanceof Y.Map)) continue;
-    const flavour = raw.get("sys:flavour");
-    if (flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc") {
-      const pid = raw.get("prop:pageId");
-      if (typeof pid === "string" && pid) ids.push(pid);
-    }
+    const embeddedId = embeddedLinkedDocumentId(raw);
+    if (embeddedId) ids.push(embeddedId);
     if (databaseRowIds.has(String(blockId))) continue;
     const propText = raw.get("prop:text");
     if (propText instanceof Y.Text) {
@@ -410,10 +417,7 @@ export function removeEmbeddedLinkedDocumentBlocks(
   const matchingBlockIds = new Set<string>();
   for (const [id, raw] of blocks) {
     if (!(raw instanceof Y.Map)) continue;
-    if (
-      raw.get("sys:flavour") === "affine:embed-linked-doc"
-      && raw.get("prop:pageId") === docId
-    ) {
+    if (embeddedLinkedDocumentId(raw) === docId) {
       matchingBlockIds.add(String(id));
     }
   }
@@ -7004,7 +7008,7 @@ export function registerDocTools(
         workspaceId: z.string().optional(),
         docId: z.string().describe("The doc to move."),
         toParentDocId: z.string().describe("The new parent doc that will link to the moved document."),
-        fromParentDocId: z.string().optional().describe("The current parent doc to remove linked embeds and inline page references from. Omit to link only."),
+        fromParentDocId: z.string().optional().describe("The current parent doc to remove linked and synced embeds and inline page references from. Omit to link only."),
       },
     },
     moveDocHandler as any
