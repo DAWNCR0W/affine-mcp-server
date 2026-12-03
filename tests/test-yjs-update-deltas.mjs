@@ -246,6 +246,33 @@ test('production creator and icon subdocument writes omit unrelated historical d
   properties.destroy(); icons.destroy();
 });
 
+test('setting the same explorer icon or clearing an absent icon skips the write', async () => {
+  const icons = new Y.Doc();
+  try {
+    const workspaceId = 'workspace';
+    const key = 'doc:page';
+    const { socket, updates } = singleDocSocket(icons, explorerIconDocId(workspaceId));
+    const icon = { type: 'affine-icon', name: 'FlagPanel', color: 'red' };
+
+    assert.deepEqual(await setExplorerIcon(socket, workspaceId, key, null), { key, icon: null });
+    assert.equal(icons.share.has(key), false);
+    assert.equal(updates.length, 0);
+
+    await setExplorerIcon(socket, workspaceId, key, icon);
+    await setExplorerIcon(socket, workspaceId, key, { color: 'red', name: 'FlagPanel', type: 'affine-icon' });
+    assert.equal(updates.length, 1);
+    assert.deepEqual(icons.getMap(key).get('icon'), icon);
+
+    await setExplorerIcon(socket, workspaceId, key, null);
+    await setExplorerIcon(socket, workspaceId, key, null);
+    assert.equal(updates.length, 2);
+    assert.equal(icons.getMap(key).get('id'), key);
+    assert.equal(icons.getMap(key).has('icon'), false);
+  } finally {
+    icons.destroy();
+  }
+});
+
 test('production trash and restore retain canonical metadata without resending root history', async () => {
   const root = copy(historical);
   const { socket, updates } = singleDocSocket(root, 'workspace');
