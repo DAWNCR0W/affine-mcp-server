@@ -1,198 +1,75 @@
+<div align="center">
+
 # AFFiNE MCP Server
 
-A Model Context Protocol (MCP) server for AFFiNE. It exposes AFFiNE workspaces and documents to AI assistants over stdio (default) or HTTP (`/mcp`) and supports both AFFiNE Cloud and self-hosted deployments.
+**Connect your AI client to AFFiNE workspaces.**
 
-[![Version](https://img.shields.io/badge/version-3.16.0-blue)](https://github.com/dawncr0w/affine-mcp-server/releases)
-[![MCP SDK](https://img.shields.io/badge/MCP%20SDK-1.32.2-green)](https://github.com/modelcontextprotocol/typescript-sdk)
-[![CI](https://github.com/dawncr0w/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/dawncr0w/affine-mcp-server/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+Search and edit documents, update databases, and build edgeless canvases with MCP.
 
-<a href="https://glama.ai/mcp/servers/@DAWNCR0W/affine-mcp-server">
-  <img width="380" height="200" src="https://glama.ai/mcp/servers/@DAWNCR0W/affine-mcp-server/badge" alt="AFFiNE Server MCP server" />
-</a>
+[![Release version](https://img.shields.io/badge/version-3.16.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
-## Table of Contents
+[Quick start](#quick-start) · [Docker and HTTP](#choose-your-path) · [Tool reference](docs/tool-reference.md) · [Troubleshooting](#verify-your-setup)
 
-- [Overview](#overview)
-- [Choose Your Path](#choose-your-path)
-- [Quick Start](#quick-start)
-- [Compatibility Matrix](#compatibility-matrix)
-- [Tool Surface](#tool-surface)
-- [Documentation Map](#documentation-map)
-- [Verify Your Setup](#verify-your-setup)
-- [Security and Scope](#security-and-scope)
-- [Development](#development)
-- [Release Notes](#release-notes)
-- [License](#license)
-- [Support](#support)
-
-## Overview
-
-AFFiNE MCP Server is designed for three common scenarios:
-- Run a local stdio MCP server for Claude Code, Codex CLI, Cursor, or Claude Desktop
-- Expose a remote HTTP MCP endpoint for hosted or browser-connected clients
-- Automate AFFiNE workspace, document, database, organization, and comment workflows through a stable MCP tool surface
-
-Highlights:
-
-- Supports AFFiNE Cloud and self-hosted AFFiNE instances
-- Supports stdio and HTTP transports
-- Coordinates concurrent writes per workspace through one shared MCP server. Pass a returned document revision string as `expectedRevision` to reject stale edits. Resaving a title that already matches keeps its revision.
-- Offers optional compact/outline document reads, section/tail selection, bounded Markdown exports, compact database queries, paged mindmap nodes, and minimal write receipts. See [response size controls](docs/tool-reference.md#response-size-controls).
-- Supports session-cookie and email/password authentication, plus compatible bearer tokens for older deployments
-- Exposes canonical MCP tools backed by AFFiNE GraphQL, WebSocket, and REST APIs
-- Updates database columns, select options, and view column order or visibility in place
-- Reads native database `created-by` (user ID) and `created-time` (timestamp) columns from row metadata; missing or invalid metadata returns `null` without backfilling it
-- Creates and updates code blocks with optional native preview state, with language and preview readback
-- Sets native callout emoji and background colors on creation or edit and returns both in document reads
-- Places, resizes, and connects images on edgeless canvases, with blob identifiers and geometry in readback
-- Appends canvas frames in creation-order presentation sequence while preserving their native background layering
-- Sets and clears native AFFiNE Journal dates with `set_doc_journal`
-- Includes semantic page composition, native template instantiation, database intent composition, capability and fidelity reporting, and workspace blueprint helpers
-- Inserts and deletes native table rows and columns in place, preserving cell formatting and widths
-- Includes Docker images, health probes, and end-to-end test coverage
-
-Scope boundaries:
-
-- This server can access only server-backed AFFiNE workspaces
-- Browser-local workspaces stored only in local storage are not available through AFFiNE server APIs
-- After a content write, transient workspace timestamp failures are retried up to three times with backoff. If metadata still cannot be confirmed, inspect the saved document before any repair; do not repeat the content edit. See [document mutation recovery](docs/tool-reference.md#content-editing).
-- AFFiNE 0.27+ removed the legacy personal-access-token GraphQL API; this server no longer exposes token-management tools
-- AFFiNE Cloud requires browser-session authentication for this external GraphQL integration; programmatic email/password sign-in is blocked by Cloudflare
-- `delete_doc` removes workspace page metadata and requests content deletion. Some AFFiNE servers retain content despite acknowledging the request; the tool returns a partial result with a warning unless content absence is verified. Use `trash_doc` for recoverable cleanup.
-
-> v3.16.0 adds native callout icon and background controls and restores realtime sync with the AFFiNE 0.27.5-beta.3 batch gateway.
-
-## Choose Your Path
-| Goal | Start here |
-| --- | --- |
-| Set up a local stdio server with the least friction | [docs/getting-started.md](docs/getting-started.md) |
-| Run the server in Docker or another OCI runtime | [docs/getting-started.md#path-c-run-from-the-docker-image](docs/getting-started.md#path-c-run-from-the-docker-image) |
-| Configure Claude Code, Claude Desktop, Codex CLI, or Cursor | [docs/client-setup.md](docs/client-setup.md) |
-| Let multiple agents write through one coordinated server | [Concurrent writes](docs/configuration-and-deployment.md#concurrent-writes) |
-| Run the server remotely over HTTP or behind OAuth | [docs/configuration-and-deployment.md](docs/configuration-and-deployment.md) |
-| Lock down tool exposure for least-privilege deployments | [docs/configuration-and-deployment.md#least-privilege-tool-exposure](docs/configuration-and-deployment.md#least-privilege-tool-exposure) |
-| Learn common AFFiNE workflows and tool sequences | [docs/workflow-recipes.md](docs/workflow-recipes.md) |
-| Browse the tool catalog by domain | [docs/tool-reference.md](docs/tool-reference.md) |
+</div>
 
 ## Quick Start
 
-### 1. Install the CLI
+Use Node.js **20.18.1 or newer** for the local CLI. The server connects to AFFiNE Cloud or a self-hosted AFFiNE instance.
+
+### 1. Install and sign in
 
 ```bash
-npm i -g affine-mcp-server
+npm install -g affine-mcp-server
 affine-mcp --version
-```
-
-You can also run the package ad hoc:
-
-```bash
-npx -y -p affine-mcp-server affine-mcp -- --version
-```
-
-### 2. Or run the server in Docker
-
-```bash
-docker run -d \
-  -p 3000:3000 \
-  -e MCP_TRANSPORT=http \
-  -e AFFINE_BASE_URL=https://your-affine-instance.com \
-  -e AFFINE_EMAIL=you@example.com \
-  -e AFFINE_PASSWORD=your-password \
-  -e AFFINE_MCP_AUTH_MODE=bearer \
-  -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
-```
-
-Then point your client at:
-
-```json
-{
-  "mcpServers": {
-    "affine": {
-      "type": "http",
-      "url": "http://localhost:3000/mcp",
-      "headers": {
-        "Authorization": "Bearer your-strong-secret"
-      }
-    }
-  }
-}
-```
-
-For Docker, health checks, and remote deployment details, see [docs/configuration-and-deployment.md#docker](docs/configuration-and-deployment.md#docker).
-
-HTTP deployments have two environment-only session limits:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `AFFINE_MCP_HTTP_MAX_SESSIONS` | `32` | Combined Streamable HTTP and legacy SSE session capacity, including sessions being initialized |
-| `AFFINE_MCP_HTTP_SESSION_IDLE_TIMEOUT_MS` | `1800000` (30 minutes) | Idle time before an inactive session is closed |
-
-Short-lived Streamable HTTP clients, including cron jobs, should send `DELETE /mcp`
-with their `Mcp-Session-Id` and authentication headers when finished. Exiting the
-client process alone does not terminate its server-side session. A long idle
-timeout can let abandoned sessions fill the limit and cause `503` / `-32002`
-errors. Close unused sessions and choose an appropriate idle timeout before
-raising the cap. See [session capacity troubleshooting](docs/configuration-and-deployment.md#runtime-limits-and-shutdown).
-
-### 3. Save credentials with interactive login
-
-```bash
 affine-mcp login
 ```
 
-This stores credentials in `$XDG_CONFIG_HOME/affine-mcp/config` when `XDG_CONFIG_HOME` is set, otherwise in `~/.config/affine-mcp/config`, with mode `600`.
+For **AFFiNE Cloud**, use the Cookie request header from a signed-in browser session.
+For **self-hosted AFFiNE**, use email and password or a signed-in session cookie.
+The CLI saves the selected workspace locally. [First-run setup](docs/getting-started.md#path-a-saved-config-with-interactive-login)
 
-The login flow reuses the configured or saved AFFiNE URL when you press Enter at
-the URL prompt. After authentication, workspace discovery displays the workspace
-name first and falls back to `Workspace name unavailable` when profile metadata
-has no name; the full ID remains visible. An invalid numeric selection is rejected
-and prompted again. Enter `q` or send end-of-file to cancel without writing a new
-config. A failed discovery request is reported as a failure; it is not treated as
-a completed login.
+<details>
+<summary>Other login and workspace options</summary>
 
-- For AFFiNE Cloud, paste the Cookie request header from a signed-in browser session
-- For self-hosted AFFiNE, use email/password (recommended) or a signed-in session cookie
-- `AFFINE_API_TOKEN` remains available only for deployments that still accept a compatible GraphQL bearer token
+The CLI stores credentials in `$XDG_CONFIG_HOME/affine-mcp/config` when `XDG_CONFIG_HOME`
+is set, or in `~/.config/affine-mcp/config` otherwise, with mode `600`.
+Pressing Enter at the URL prompt reuses the configured or saved URL.
+Enter `q` or send end-of-file to cancel without writing a new config.
 
-The prompt defaults to `AFFINE_BASE_URL` from the environment or the saved config file, so pressing Enter keeps an already-configured self-hosted URL instead of switching back to AFFiNE Cloud.
+To check the published CLI version without a global install, run
+`npm exec --yes --package=affine-mcp-server -- affine-mcp --version`.
 
-For a self-hosted instance reached over plain HTTP on a trusted private network, `AFFINE_ALLOW_INSECURE_HTTP=true` must be set for the login run as well as for the server. The opt-in is read from the environment first and then from the saved config file.
+Use `affine-mcp login --save-credentials` with email and password for automatic
+session renewal. Use a dedicated AFFiNE account with the access it needs.
+For a trusted self-hosted plain HTTP endpoint, set `AFFINE_ALLOW_INSECURE_HTTP=true`
+for login and the server.
 
-To avoid re-running login when a session expires, persist the account credentials instead of the session cookie:
-
-```bash
-affine-mcp login --save-credentials
-```
-
-With the email/password method, this stores `AFFINE_EMAIL` and `AFFINE_PASSWORD` so the server signs in on its own and renews the session before it expires. The password is written to the mode-`600` config file, so use a dedicated least-privilege AFFiNE account. Without this flag the CLI keeps storing only the session credential, which never renews by itself.
-
-For scripted session-cookie setup, keep the cookie out of process arguments:
+Pass a session cookie on stdin to keep it out of command-line arguments.
 
 ```bash
 affine-mcp login --url https://app.affine.pro --cookie-stdin --workspace-id your-workspace-id --force
 ```
 
-Paste the cookie at the hidden prompt, or pipe it from a trusted secret source. The CLI verifies `--workspace-id` against the authenticated account before saving it. Piped input requires `--force` when existing credentials would be replaced.
-
-After login, inspect and switch the saved default workspace without signing in
-again:
+List or switch workspaces using your saved login.
 
 ```bash
 affine-mcp workspaces
-affine-mcp workspaces --json
-affine-mcp workspace <workspace-id>
+affine-mcp workspace your-workspace-id
 ```
 
-`workspaces` lists names first and marks the current default. `workspace` validates
-the requested ID with the active credentials and changes only the local default
-(`AFFINE_WORKSPACE_ID`); it does not grant access to a workspace or change the
-authenticated account. With no ID, it uses the same validated selection flow.
+</details>
 
-### 4. Register the server with your client
+### 2. Register the server with your client
 
-Claude Code project config:
+**Codex CLI**
+
+```bash
+codex mcp add affine -- affine-mcp
+```
+
+**Claude Code**
 
 ```json
 {
@@ -204,224 +81,223 @@ Claude Code project config:
 }
 ```
 
-Codex CLI:
+Restart or reconnect your MCP client after registering the server. [Client setup for Claude Code, Claude Desktop, Codex CLI, and Cursor](docs/client-setup.md)
 
-```bash
-codex mcp add affine -- affine-mcp
-```
-
-More client-specific setup is in [docs/client-setup.md](docs/client-setup.md).
-
-### 5. Verify the connection
+### 3. Verify the connection
 
 ```bash
 affine-mcp status
 affine-mcp doctor
-affine-mcp snippet codex
 ```
 
-The recommended Codex form is a command-only registration line that keeps using
-the current saved login. `snippet claude` and `snippet cursor` print JSON
-configuration instead. Apply the generated snippet, then restart or reconnect
-the MCP client so it starts a fresh server process.
+Once connected, ask your client to list the AFFiNE workspaces it can access.
 
-For an explicit environment snapshot, add `--env` to any snippet command. It
-copies the currently resolved URL, authentication, headers, workspace, and
-relevant OAuth settings; client environment variables win over saved config at
-runtime. Remove or regenerate copied credentials when they expire instead of
-expecting a saved login to override them.
+### Try a canvas
 
-If you want to expose the server remotely over HTTP instead of stdio, start with [docs/configuration-and-deployment.md](docs/configuration-and-deployment.md).
-If an HTTP server already runs on the same host as your stdio client, use the
-private [stdio HTTP bridge](docs/configuration-and-deployment.md#private-stdio-bridge-for-a-local-http-listener)
-instead of starting another full server process.
+> Create an edgeless canvas called Release plan. Add Draft, Review, and Ship, then connect them in that order.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-release-plan-dark.png">
+  <img src="docs/assets/readme-release-plan-light.png" alt="Release plan canvas with arrows connecting Draft, Review, and Ship" width="760">
+</picture>
+
+The illustration renders the shapes and connectors saved by `add_surface_elements` and read back with `get_edgeless_canvas`. [Edgeless canvas cookbook](docs/edgeless-canvas-cookbook.md)
+
+## Overview
+
+The MCP server uses the workspace permissions of the configured AFFiNE account
+and returns structured results that a client can use in its next tool call.
+
+<details>
+<summary>How requests reach AFFiNE</summary>
+
+```mermaid
+flowchart LR
+    client["MCP client"] -->|"stdio or HTTP"| server["AFFiNE MCP Server"]
+    server -->|"GraphQL, REST, WebSocket"| affine["AFFiNE Cloud or self-hosted"]
+```
+
+</details>
+
+With one server process, writes are coordinated per workspace. Pass the revision
+from a document read as `expectedRevision` to reject edits based on stale
+content. [Concurrent writes](docs/configuration-and-deployment.md#concurrent-writes)
+
+## Choose Your Path
+
+| Setup | Where the server runs | Guide |
+| --- | --- | --- |
+| Local stdio | The MCP client starts the CLI on your machine | [Quick start](#quick-start) |
+| Docker | A container exposes an authenticated HTTP endpoint | [Docker setup](docs/getting-started.md#path-c-run-from-the-docker-image) |
+| Hosted HTTP | Your server serves remote MCP clients over HTTPS | [HTTP mode and OAuth](docs/configuration-and-deployment.md#http-mode) |
+
+<details>
+<summary>Run a local Docker example</summary>
+
+This self-hosted AFFiNE example publishes the MCP port on loopback. Replace the
+AFFiNE credentials and use a strong, unique MCP bearer token.
+
+```bash
+docker run -d \
+  -p 127.0.0.1:3000:3000 \
+  -e MCP_TRANSPORT=http \
+  -e AFFINE_BASE_URL=https://your-affine-instance.com \
+  -e AFFINE_EMAIL=you@example.com \
+  -e AFFINE_PASSWORD=your-password \
+  -e AFFINE_MCP_AUTH_MODE=bearer \
+  -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
+  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
+```
+
+Register the HTTP endpoint in a client that accepts an MCP server JSON config.
+
+```json
+{
+  "mcpServers": {
+    "affine": {
+      "type": "http",
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer your-strong-secret"
+      }
+    }
+  }
+}
+```
+
+Use `/healthz` and `/readyz` for deployment probes. Short-lived Streamable HTTP
+clients should send `DELETE /mcp` with their `Mcp-Session-Id` and authorization
+headers when finished to release their session. [Docker and health checks](docs/configuration-and-deployment.md#docker) · [HTTP session limits](docs/configuration-and-deployment.md#runtime-limits-and-shutdown)
+
+</details>
+
+If an HTTP server already runs on the same host as a stdio client, connect through
+the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-bridge-for-a-local-http-listener) to reuse it.
 
 ## Compatibility Matrix
 
-Node.js 20.18.1 is the minimum supported runtime. CI validates the Node.js 20, 22, 24, and 26 release lines.
+| Component | Supported setup |
+| --- | --- |
+| Node.js | 20.18.1 minimum, with CI on release lines 20, 22, 24, and 26 |
+| AFFiNE Cloud | Signed-in browser session cookie for the external GraphQL connection |
+| Self-hosted AFFiNE | Email/password or session cookie. Compatible GraphQL bearer tokens work on deployments that still accept them. |
+| MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
-Realtime sync supports AFFiNE 0.27.4 (legacy joins) and 0.27.5-beta.3 and stable 0.27.5+ (batch joins, verified with beta.3; beta.2 is unsupported). The server's `/info` compatibility version selects the join mode, with bounded authenticated discovery and an expiring cache. Date-form canaries use conservative date boundaries. Batch mode uses sync protocol 1 by default. Lifecycle-activated workspaces need an explicit protocol-2 override for reads; selecting protocol 2 rejects all mutating tools before they run, including document deletion. See [realtime configuration](docs/configuration-and-deployment.md#websocket-compatibility) for overrides and compatibility errors.
-
-| Target | Transport | Recommended auth | Recommended path |
-| --- | --- | --- | --- |
-| Claude Code | stdio | Saved config | [docs/client-setup.md#claude-code](docs/client-setup.md#claude-code) |
-| Claude Desktop | stdio | Saved config or session cookie | [docs/client-setup.md#claude-desktop](docs/client-setup.md#claude-desktop) |
-| Codex CLI | stdio | Saved config or self-hosted email/password | [docs/client-setup.md#codex-cli](docs/client-setup.md#codex-cli) |
-| Cursor | stdio | Saved config or session cookie | [docs/client-setup.md#cursor](docs/client-setup.md#cursor) |
-| Containerized remote deployment | HTTP | Bearer token or OAuth | [docs/getting-started.md#path-c-run-from-the-docker-image](docs/getting-started.md#path-c-run-from-the-docker-image) |
-| Remote MCP clients | HTTP | Bearer token or OAuth | [docs/configuration-and-deployment.md#http-mode](docs/configuration-and-deployment.md#http-mode) |
-| AFFiNE Cloud | stdio or HTTP | Signed-in browser session cookie | [docs/configuration-and-deployment.md#auth-strategy-matrix](docs/configuration-and-deployment.md#auth-strategy-matrix) |
-| Self-hosted AFFiNE | stdio or HTTP | Email/password or session cookie | [docs/configuration-and-deployment.md#auth-strategy-matrix](docs/configuration-and-deployment.md#auth-strategy-matrix) |
+Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
+0.27.5-beta.3. The `develop` build was also tested with 0.27.5-beta.4. Lifecycle-enabled
+workspaces require the protocol-2 override for reads. Selecting protocol 2
+rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
 ## Tool Surface
 
-`tool-manifest.json` is the source of truth for canonical tool names. The MCP server exposes those tools through `tools/list` and `tools/call`; tool definitions returned by `tools/list` include MCP annotations that mark read-only, destructive, idempotent, and external-world behavior for client-side tool selection.
-
-Every canonical tool also declares an MCP `outputSchema` for its `structuredContent`. Object results retain their existing top-level fields, while array and scalar results use stable `{ items }`, `{ text }`, or `{ value }` envelopes. The existing text `content` remains unchanged for compatibility with clients that do not consume structured results.
-
-`get_capabilities` exposes the full implemented list in
-`server.supportedTools` and the currently enabled surface in
-`server.effective.profile` and `server.effective.enabledTools`, after profiles,
-disabled groups or tools, and auth-mode policy. Pass `{"view":"summary"}` for the
-active profile and tool counts. Inspect `tools/list` when you need the final set
-of callable tools.
-
-Advertised input and output schemas omit the SDK-generated draft-07 `$schema` marker. Schema interpretation follows the client context, allowing clients that reject an explicit draft-07 declaration to consume the tool surface.
-
-Domains:
-
-- Workspace: create, inspect, update, delete, and traverse workspaces. Use `get_workspace(includeProfile: false)` to read GraphQL permissions and the workspace URL without realtime profile loading.
-- Organization: collections, collection-rule sync, workspace blueprints, and experimental organize or folder helpers
-- Documents: search, read, create, publish, move, tag, custom properties, import/export, semantic composition, template inspection and native instantiation, capability and fidelity reporting, and block-level mutation. Pass `view: "compact"` to `search_docs` for smaller title search results.
-- Databases: create columns, add rows, update rows, inspect schema, add table/kanban views, and compose database structures from intent
-- Comments: list, create, update, delete, and resolve. Set `includeContent: false` on `list_comments` to fetch thread and reply metadata only.
-- History: version history listing
-- Users and authentication: current user, sign-in, and profile/settings
-- Notifications: list and mark notifications as read. Set `includeBody: false` on `list_notifications` to omit notification bodies.
-- Blob storage: upload, download (inline, metadata-only, or to an allowed local directory), delete, and cleanup blobs ([safeguards](docs/configuration-and-deployment.md#blob-upload-and-download-safeguards))
-
-For new document content, use `create_doc` for an optional single plain-text
-paragraph and `create_doc_from_markdown` for native headings, lists, links,
-code blocks, and `$$...$$`/`$...$` math equations. Both tools accept `folderId` for immediate organize-folder placement.
-New pages record the authenticated AFFiNE account in the app's **Created by**
-property, including semantic pages, template instances, and workspace welcome pages.
-Existing creator records are preserved; older pages are not backfilled.
-New database rows also record the authenticated AFFiNE account and creation time,
-including rows composed from intent or inserted as paragraph blocks. Editing or
-moving existing rows preserves their creation metadata; older rows are not backfilled.
-
-Use `AFFINE_TOOL_PROFILE=read_only`, `core`, or `authoring` when a deployment should expose a smaller surface than the complete `full` default. This is the recommended path for hosted, browser-connected, or least-privilege deployments because it reduces agent choice overload while keeping the full tool catalog available as an opt-in surface. You can also combine profiles with `AFFINE_DISABLED_GROUPS` such as `docs.database`, `destructive`, or `admin` for finer control.
-
-Choose `AFFINE_TOOL_PROFILE=compact` for the permissions and tools of `full` with redundant single-item tool names hidden. Existing callers can keep their current profile and tool names. See the [tool migration examples](docs/configuration-and-deployment.md#use-a-tool-profile).
-
-Full-note replacement with `replace_doc_with_markdown` is destructive and requires `full` or `compact` with the `destructive` group enabled. `core` and `authoring` retain incremental editing through `append_markdown`, `update_block`, and `update_blocks`.
-
-For smaller tool calls, use these JSON arguments:
-
-| Tool | Example arguments |
+| Workflow | What you can do |
 | --- | --- |
-| `find_blocks` | `{"docId":"inventory","query":"Villa 23","type":"list"}` |
-| `edit_block_text` | `{"docId":"inventory","blockId":"item-23","edits":[{"old_str":"Срочная","new_str":"Обычная"}]}` |
-| `update_database_rows` | `{"docId":"inventory","databaseBlockId":"tasks","rows":[{"rowBlockId":"r1","cells":{"Status":"Done"}},{"rowBlockId":"r2","cells":{"Status":"Done"}}]}` |
+| Documents | Find, read, tag, move, publish, and export pages. Create native blocks from Markdown, compose pages from sections, or instantiate native templates. |
+| Databases | Compose tables from intent, query and edit rows, and update columns, select options, and view settings. |
+| Edgeless canvas | Arrange frames, notes, and images. Add shapes and connectors, then read back geometry and ownership. |
+| Workspace organization | Browse linked documents, manage collections and custom properties, and create workspace blueprints. |
+| Collaboration | Read and manage comments, check notifications, and work with blob attachments. |
 
-`find_blocks` returns IDs, snippets of up to 160 characters, and a document
-revision. Pass that revision as `expectedRevision` to either write tool.
-`edit_block_text` replaces unique matches in order and preserves surrounding
-inline formatting. `update_database_rows` applies all row changes in one
-document content write after validating every row.
+The [edgeless cookbook](docs/edgeless-canvas-cookbook.md) shows a canvas assembled
+from frames, connectors, and native notes. See the [tool reference](docs/tool-reference.md)
+for supported operations and exact arguments.
 
-For the grouped catalog, notes, and operational caveats, see [docs/tool-reference.md](docs/tool-reference.md).
+### Control what clients see
+
+| Profile | Surface |
+| --- | --- |
+| `full` | Complete tool surface. Default outside OAuth mode. |
+| `authoring` | Writing and editing tools for content authors. |
+| `core` | Everyday workspace discovery, document editing, tags, and database tasks. |
+| `read_only` | Discovery, reading, inspection, and exports. Default in OAuth mode. |
+| `compact` | Full permissions with five redundant single-item tools hidden in favor of batch calls. Available on `develop`. |
+
+Set `AFFINE_TOOL_PROFILE` and limit individual operations further with
+`AFFINE_DISABLED_GROUPS` or `AFFINE_DISABLED_TOOLS`. [Profile reference and migration examples](docs/configuration-and-deployment.md#use-a-tool-profile)
+
+Use `tools/list` to inspect the tools a client can call. `get_capabilities`
+reports feature support and the currently enabled tool names. The
+[tool manifest](tool-manifest.json) lists the canonical names. On `develop`, pass
+`{"view":"summary"}` for the active profile and tool counts.
+Check [release notes](RELEASE_NOTES.md) for availability in published builds.
+
+### Keep responses focused
+
+Use compact or outline reads, selective section reads, bounded exports, and
+minimal write receipts to keep large documents and edits manageable.
+
+| Need | Example |
+| --- | --- |
+| Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
+| Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
+| Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
+
+[Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
 
 ## Documentation Map
 
-| Document | Purpose |
+| Guide | Use it to |
 | --- | --- |
-| [docs/getting-started.md](docs/getting-started.md) | First-run setup paths and verification |
-| [docs/client-setup.md](docs/client-setup.md) | Client-specific configuration snippets and tips |
-| [docs/configuration-and-deployment.md](docs/configuration-and-deployment.md) | Environment variables, auth modes, Docker, HTTP mode, and deployment guidance |
-| [docs/workflow-recipes.md](docs/workflow-recipes.md) | End-to-end workflows and example tool sequences |
-| [docs/tool-reference.md](docs/tool-reference.md) | Tool catalog grouped by domain |
-| [docs/edgeless-canvas-cookbook.md](docs/edgeless-canvas-cookbook.md) | Edgeless canvas layout helpers and surface elements, worked end-to-end |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor workflow |
-| [SECURITY.md](SECURITY.md) | Security reporting |
+| [Getting started](docs/getting-started.md) | Sign in and verify your first connection |
+| [Client setup](docs/client-setup.md) | Configure your MCP client |
+| [Configuration and deployment](docs/configuration-and-deployment.md) | Choose auth, limit tool access, or host the server |
+| [Workflow recipes](docs/workflow-recipes.md) | Find complete tool sequences for common tasks |
+| [Tool reference](docs/tool-reference.md) | Look up tool behavior, parameters, and output |
+| [Edgeless canvas cookbook](docs/edgeless-canvas-cookbook.md) | Build a canvas from working layout examples |
 
 ## Verify Your Setup
 
-Use `affine-mcp <command> --help` to see options for a subcommand.
+| Command | Use it to |
+| --- | --- |
+| `affine-mcp status --json` | Read the effective connection status in JSON |
+| `affine-mcp doctor` | Diagnose setup and connectivity problems |
+| `affine-mcp workspaces [--json]` | See accessible workspaces and the saved default |
+| `affine-mcp show-config` | Inspect effective settings with secrets redacted |
+| `affine-mcp config-path` | Locate the saved config |
+| `affine-mcp snippet codex` | Print a registration command that uses the saved login |
 
-Useful CLI commands:
-
-- `affine-mcp status` - test the effective configuration
-- `affine-mcp status --json` - machine-readable status output
-- `affine-mcp doctor` - diagnose config and connectivity issues
-- `affine-mcp workspaces [--json]` - list accessible workspaces by name and mark the default
-- `affine-mcp workspace [id]` - validate and set the local default workspace
-- `affine-mcp show-config` - print the effective config with secrets redacted
-- `affine-mcp config-path` - print the config file path
-- `affine-mcp snippet <claude|cursor|codex|all> [--env]` - generate ready-to-paste client config
-- `affine-mcp logout` - remove stored credentials
-
-Core configuration uses `environment > saved config > defaults`. HTTP body/session
-limits, proxy settings, WebSocket timeouts, and the HTTP compatibility escape
-hatches are environment-only runtime flags; they are not read from the saved
-`KEY=value` file. See [configuration precedence and environment scope](docs/configuration-and-deployment.md#configuration-precedence).
-For a self-hosted deployment with a non-standard GraphQL route, use
-`affine-mcp login --graphql-path /your/graphql/path` or set
-`AFFINE_GRAPHQL_PATH`; `show-config --json` prints the exact resolved
-`graphqlEndpoint` without exposing secrets. Generated workspace and document URLs
-use the configured AFFiNE base URL, so a custom GraphQL path does not become part
-of a browser link.
-
-For common failures, see:
-
-- [docs/getting-started.md#common-first-run-failures](docs/getting-started.md#common-first-run-failures)
-- [docs/configuration-and-deployment.md#deployment-checklist](docs/configuration-and-deployment.md#deployment-checklist)
+Use `affine-mcp help <command>` for subcommand options. Snippets for
+`claude`, `cursor`, or `all` are also available. Add `--env` only when you want
+an explicit environment snapshot that can include credentials.
+Settings that support saved config resolve in the order environment, saved
+config, then defaults. HTTP limits and WebSocket overrides use environment variables only.
+[Snippet options](docs/client-setup.md#advanced-explicit-environment-snapshot) · [Environment and advanced connection settings](docs/configuration-and-deployment.md#configuration-precedence) · [First-run troubleshooting](docs/getting-started.md#common-first-run-failures)
 
 ## Security and Scope
 
-- Never commit passwords, session cookies, or compatible bearer tokens
-- Use a dedicated least-privilege AFFiNE account for unattended deployments
-- Email/password HTTP sessions share one login and never fall back to anonymous backend requests after authentication failure
-- Use HTTPS for non-local deployments
-- Keep remote HTTP MCP listeners authenticated; bearer mode refuses a non-loopback bind without `AFFINE_MCP_HTTP_TOKEN`
-- Send MCP bearer tokens in the `Authorization` header, never in the URL
-- Re-run `affine-mcp login` when a saved browser session expires
-- For GUI clients, verify `command -v affine-mcp` and `command -v node`; an absolute
-  script path does not fix a `#!/usr/bin/env node` shebang when the GUI process has
-  no Node.js directory in `PATH`. See [GUI client PATH troubleshooting](docs/client-setup.md#gui-client-path-troubleshooting).
-- Restrict exposed tools with `AFFINE_DISABLED_GROUPS` and `AFFINE_DISABLED_TOOLS` for least-privilege setups
-- Treat OAuth mode as a shared AFFiNE service-account deployment: it defaults to `read_only`, and write-capable profiles require `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`
-- Use `/healthz` and `/readyz` when running the HTTP server behind a container platform or load balancer
-- Set HTTP body, session, idle, and shutdown limits explicitly for high-volume deployments
+- Use a dedicated, least-privilege AFFiNE account for unattended deployments. This server accesses server-backed workspaces. Browser-local workspaces stay in the browser.
+- Protect hosted MCP endpoints with HTTPS and authentication. Send bearer tokens in the authorization header. In OAuth mode, a write-capable profile requires `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`.
+- Keep passwords and session cookies out of source control. For GUI clients, put both `affine-mcp` and `node` on the client's `PATH`. [GUI troubleshooting](docs/client-setup.md#gui-client-path-troubleshooting)
+- Use `trash_doc` for recoverable cleanup. Some AFFiNE versions acknowledge `delete_doc` while retaining the body. Use `contentAbsenceVerified` to confirm permanent deletion. [Deletion contract](docs/tool-reference.md#documents)
+
+[Deployment checklist](docs/configuration-and-deployment.md#deployment-checklist) · [Security reporting](SECURITY.md)
 
 ## Development
 
-Run the main quality gates before opening a PR:
-
 ```bash
+git clone --branch develop https://github.com/DAWNCR0W/affine-mcp-server.git
+cd affine-mcp-server
+npm ci
 npm run ci
 ```
 
-Additional validation:
-
-- `npm test` verifies tool metadata, test-suite coverage, and the fast regression suite without requiring a live AFFiNE instance
-- `npm run test:comprehensive` boots a local Docker AFFiNE stack and validates the tool surface
-- `npm run test:e2e` runs Docker, MCP, and Playwright together
-- `npm run test:playwright` runs the Playwright suite only
-- Focused runners for the new high-level tool surface include `npm run test:create-placement`, `npm run test:capabilities-fidelity`, `npm run test:native-template`, `npm run test:mutation-ack`, `node tests/test-database-intent.mjs`, `node tests/test-semantic-page-composer.mjs`, `node tests/test-structured-receipts.mjs`, `node tests/test-organize-tools.mjs`, and `node tests/test-supporting-tools.mjs`
-
-Live tests can mutate or delete AFFiNE data. They allow loopback targets by
-default and refuse non-loopback targets unless the disposable target is
-explicitly enabled and confirmed as documented in `CONTRIBUTING.md`. Never run
-them against production.
-
-Local clone flow:
-
-```bash
-git clone https://github.com/dawncr0w/affine-mcp-server.git
-cd affine-mcp-server
-npm install
-npm run build
-node dist/index.js
-```
+Run the built server with `node dist/index.js`. Use `npm run test:docs` for
+documentation checks, `npm run test:comprehensive` for the Docker-backed tool
+suite, or `npm run test:e2e` for the API and browser suites. Live tests require
+a disposable AFFiNE instance. [Contributor guide](CONTRIBUTING.md)
 
 ## Release Notes
 
-- [CHANGELOG.md](CHANGELOG.md)
-- [RELEASE_NOTES.md](RELEASE_NOTES.md)
-- [GitHub Releases](https://github.com/dawncr0w/affine-mcp-server/releases)
+[Changelog](CHANGELOG.md) · [Release notes](RELEASE_NOTES.md) · [GitHub Releases](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 
 ## License
 
-MIT License - see [LICENSE](LICENSE).
+[MIT License](LICENSE)
 
 ## Support
 
-- Open an issue on [GitHub](https://github.com/dawncr0w/affine-mcp-server/issues)
-- Review AFFiNE product documentation at [docs.affine.pro](https://docs.affine.pro)
+[Report an issue](https://github.com/DAWNCR0W/affine-mcp-server/issues) · [AFFiNE documentation](https://docs.affine.pro) · [Glama listing](https://glama.ai/mcp/servers/@DAWNCR0W/affine-mcp-server)
 
 ## Acknowledgments
 
-- Built for the [AFFiNE](https://affine.pro) knowledge base platform
-- Uses the [Model Context Protocol](https://modelcontextprotocol.io) specification
-- Powered by [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk)
+Built for [AFFiNE](https://affine.pro) with the [Model Context Protocol](https://modelcontextprotocol.io) and its [TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk).
