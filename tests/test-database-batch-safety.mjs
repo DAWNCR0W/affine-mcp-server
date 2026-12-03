@@ -405,6 +405,26 @@ try {
   assert.equal(unchangedRow.revision, databaseRevision, "empty database row edit leaves revision unchanged");
   assert.equal((await call("read_doc")).revision, databaseRevision, "no-op row revision matches the persisted snapshot");
 
+  const linkedEdit = { rowBlockId: batch.rowBlockIds[0], cells: { Status: "Shared option" }, linkedDocId: "linked-document" };
+  const compactRow = await call("update_database_rows", {
+    databaseBlockId: db.databaseBlockId, rows: [linkedEdit], createOption: false,
+    expectedRevision: databaseRevision, return: "minimal",
+  });
+  assert.deepEqual(compactRow, { ok: true, rowBlockIds: [linkedEdit.rowBlockId], revision: (await call("get_doc_revision")).revision });
+  const readLinked = await call("read_database_cells", {
+    databaseBlockId: db.databaseBlockId, rowBlockIds: compactRow.rowBlockIds,
+  });
+  assert.equal(readLinked.rows[0].linkedDocId, "linked-document");
+  assert.equal(readLinked.rows[0].cells.Status.value, "Shared option");
+  const staleCompactEdit = await rejectedWithoutWrite("update_database_rows", {
+    databaseBlockId: db.databaseBlockId, rows: [linkedEdit], expectedRevision: databaseRevision, return: "minimal",
+  }, /STALE_DOCUMENT_REVISION/);
+  assert.equal(payloadOf(staleCompactEdit).details.currentRevision, compactRow.revision);
+  await rejectedWithoutWrite("update_database_rows", {
+    databaseBlockId: db.databaseBlockId, rows: [{ ...linkedEdit, cells: { Status: "Unknown option" } }],
+    createOption: false, return: "minimal",
+  }, /option "Unknown option" not found/);
+
   const fortyRows = await call("add_database_rows", {
     databaseBlockId: db.databaseBlockId,
     rows: Array.from({ length: 40 }, (_, index) => ({ cells: { title: `Fixture row ${index}`, Count: index } })),
@@ -668,6 +688,22 @@ try {
   assert.deepEqual(mixed.toDelta(), [
     { insert: "plain " }, { insert: "updated", attributes: { italic: true } },
     { insert: " tail", attributes: externalLink },
+  ]);
+  addSearchBlock("legacy-text", "affine:paragraph", "text", []);
+  const legacyText = searchBlocks.get("legacy-text");
+  legacyText.set("prop:text", [
+    { insert: "Before", attributes: { bold: true } },
+    ref("synthetic-legacy-reference"),
+    { insert: "after\n", attributes: externalLink },
+  ]);
+  await call("edit_block_text", {
+    docId: searchDocId, blockId: "legacy-text",
+    edits: [{ old_str: "Before", new_str: "Updated" }],
+  });
+  assert.deepEqual(legacyText.get("prop:text").toDelta(), [
+    { insert: "Updated", attributes: { bold: true } },
+    ref("synthetic-legacy-reference"),
+    { insert: "after\n", attributes: externalLink },
   ]);
   const guarded = addSearchBlock("guarded", "affine:paragraph", "text", [], [
     { insert: "left" }, { ...ref("synthetic-same"), insert: "  " }, { insert: "right" },

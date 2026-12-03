@@ -8,6 +8,7 @@ export interface DocumentMoveOutcome {
   addedToNewParent: boolean;
   removedFromParent: boolean;
   requiresManualRepair: boolean;
+  retryable?: boolean;
   warnings: string[];
 }
 
@@ -16,7 +17,7 @@ export interface SafeDocumentMoveDependencies {
   wouldCreateCycle: () => Promise<boolean>;
   isLinkedToNewParent: () => Promise<boolean>;
   addToNewParent: () => Promise<void>;
-  removeFromOldParent: () => Promise<boolean>;
+  removeFromOldParent: () => Promise<boolean | "unverified">;
 }
 
 /** Return whether the requested move reached a complete, trustworthy state. */
@@ -28,7 +29,6 @@ export type DocumentMoveResult = DocumentMoveOutcome & {
   ok: boolean;
   error?: string;
   code?: "DOCUMENT_MOVE_PARTIAL" | "DOCUMENT_MOVE_INCONSISTENT";
-  retryable?: boolean;
 };
 
 /** Build the stable tool status fields for a document move outcome. */
@@ -42,7 +42,7 @@ export function toDocumentMoveResult(outcome: DocumentMoveOutcome): DocumentMove
     ...outcome,
     error: outcome.warnings[0] ?? "The document move did not reach a complete state.",
     code: outcome.partial ? "DOCUMENT_MOVE_PARTIAL" : "DOCUMENT_MOVE_INCONSISTENT",
-    retryable: outcome.partial,
+    retryable: outcome.retryable ?? outcome.partial,
   };
 }
 
@@ -89,6 +89,22 @@ export async function executeSafeDocumentMove(
   const alreadyLinked = await dependencies.isLinkedToNewParent();
   if (!alreadyLinked) {
     await dependencies.addToNewParent();
+    const destinationVerified = await dependencies.isLinkedToNewParent().catch(() => false);
+    if (!destinationVerified) {
+      return {
+        status: "partial",
+        moved: false,
+        partial: true,
+        linkedToNewParent: false,
+        addedToNewParent: false,
+        removedFromParent: false,
+        requiresManualRepair: true,
+        retryable: false,
+        warnings: [
+          "The destination link may have been saved, but it could not be verified. Source cleanup did not run. Inspect the destination parent before attempting the move again.",
+        ],
+      };
+    }
   }
 
   if (!input.fromParentDocId) {
@@ -108,7 +124,8 @@ export async function executeSafeDocumentMove(
 
   try {
     const removedFromParent = await dependencies.removeFromOldParent();
-    if (!removedFromParent) {
+    if (removedFromParent !== true) {
+      const removalUnverified = removedFromParent === "unverified";
       return {
         status: "partial",
         moved: false,
@@ -117,8 +134,11 @@ export async function executeSafeDocumentMove(
         addedToNewParent: !alreadyLinked,
         removedFromParent: false,
         requiresManualRepair: true,
+        ...(removalUnverified ? { retryable: false } : {}),
         warnings: [
-          "The destination link is present, but no matching link was found in the declared source parent; verify the source parent before retrying.",
+          removalUnverified
+            ? "The destination link was confirmed. Source cleanup may have been saved, but it could not be verified. Inspect the source parent before attempting the move again."
+            : "The destination link is present, but no matching link was found in the declared source parent; verify the source parent before retrying.",
         ],
       };
     }

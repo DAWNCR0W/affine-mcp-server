@@ -532,7 +532,7 @@ try {
   );
 
   for (const [index, item] of uploaded.entries()) {
-    const blob = await call("get_blob", { workspaceId: WORKSPACE, key: item.key });
+    const blob = await call("get_blob", { workspaceId: WORKSPACE, docId, key: item.key });
     check(`get_blob ${index + 1} matches uploaded bytes`, blob.sha256 === PNG_SHA, `${blob.contentType} ${blob.size}B`);
   }
 } finally {

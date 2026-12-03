@@ -88,7 +88,7 @@ from the saved config file:
 | `AFFINE_CLIENT_VERSION` | No | `0.26.0` | AFFiNE web-client version sent as the `x-affine-version` header on GraphQL/REST requests. Servers that gate on client version reject sign-in with `403 UNSUPPORTED_CLIENT_VERSION` when it is too low; raise this if your deployment pins a higher minimum. Also used as the fallback override for `AFFINE_WS_CLIENT_VERSION`; an explicit value below `0.27.5-0` is rejected by batch servers |
 | `XDG_CONFIG_HOME` | No | `~/.config` | Changes the parent directory used for the saved `affine-mcp/config` file |
 
-### Blob upload safeguards
+### Blob upload and download safeguards
 
 These controls are environment-only and are not read from the saved config file.
 
@@ -98,6 +98,7 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_BLOB_UPLOAD_TIMEOUT_MS` | No | `30000` | Maximum time allowed for upload authentication and the multipart request |
 | `AFFINE_BLOB_UPLOAD_RESPONSE_MAX_BYTES` | No | `1048576` (1 MiB) | Maximum AFFiNE response body size read after an upload |
 | `AFFINE_BLOB_UPLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter (`:` on Linux/macOS, `;` on Windows), from which `upload_blob` may read files passed as `filePath`. Each entry must be an existing directory at startup |
+| `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter, into which `get_blob` may save blobs passed an `outputPath`. Each entry must be an existing directory at startup |
 
 `upload_blob` treats content as UTF-8 by default and preserves it exactly, including leading and trailing whitespace. Binary callers must pass `encoding: "base64"`; Base64 input is validated for canonical padding before it is decoded. ASCII whitespace inside explicit Base64 input is ignored.
 
@@ -106,6 +107,22 @@ These controls are environment-only and are not read from the saved config file.
 Every client that can call `upload_blob` can read any file under the configured roots and store it in a workspace it can write to. In HTTP mode that includes remote clients, so point the roots at dedicated upload directories, never at a home directory or `/`.
 
 On Linux the opened file is checked against the roots through `/proc/self/fd`, so swapping a path component during the upload cannot redirect it. Other platforms, and Linux without `/proc`, fall back to an inode comparison that a local user with write access to a directory inside a root can race. Keep the roots and their parent directories writable only by trusted users. This is an administrative trust requirement, not a sandbox for hostile local writers. Keep uploaded files unchanged until the call finishes: growth is excluded at the checked length and truncation fails the request.
+
+`get_blob` can save a blob to a file on the server host with `outputPath`, for example to assemble a PDF from photos stored in AFFiNE, instead of returning the bytes to the client. This is disabled until `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` is set:
+
+```bash
+AFFINE_BLOB_DOWNLOAD_FILE_ROOTS=/srv/affine-mcp/downloads
+```
+
+```json
+{ "workspaceId": "<workspace-id>", "key": "affine://blob/<key>", "outputPath": "/srv/affine-mcp/downloads/trip/photo-1.jpg" }
+```
+
+The result holds only `{ workspaceId, key, contentType, size, sha256, path }`. Use an absolute path without `..` segments. Symlinks must resolve to an existing target inside a configured root. Missing parent directories are created inside the root. An existing directory, or a path ending in a separator, receives a file named after the blob key. Keys containing a path separator need an explicit file name. The body streams to disk under the same `maxBytes` limit as inline reads. By default the server creates the file exclusively. With `overwrite: true`, it replaces the file after downloading to a temporary file in the same directory. A failed download removes the file it created and leaves an existing file unchanged.
+
+File output requires the `full` or `compact` tool profile. Disabling the `write`, `destructive`, or `blobs.write` group also disables `outputPath`. OAuth deployments additionally require `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`. These restrictions preserve inline reads wherever `get_blob` is available. The tool advertises `readOnlyHint: false` and `destructiveHint: true` only when file output is enabled.
+
+When enabled, any client with access to `get_blob`, including remote HTTP clients, can save blobs it can read under the download roots and replace files there with `overwrite`. On POSIX, files are created with mode `0600` and new directories with mode `0700`. On Windows, restrict access using directory ACLs. Use dedicated output roots that other services do not read as code or configuration. Give write access to the roots and their parent directories only to trusted local users. Concurrent calls for the same destination are serialized within one server process.
 
 ### Upstream response safeguards
 
@@ -138,7 +155,7 @@ These controls are environment-only and are not read from the saved config file.
 
 | Variable | Purpose |
 | --- | --- |
-| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `read_only`, `core`, `authoring`) |
+| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `compact`, `read_only`, `core`, `authoring`) |
 | `AFFINE_DISABLED_GROUPS` | Environment-only comma-separated tool groups to disable |
 | `AFFINE_DISABLED_TOOLS` | Environment-only exact canonical tool names to disable |
 
@@ -192,7 +209,7 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_WS_CONNECT_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket connection, after optional discovery (at most `AFFINE_WS_INFO_TIMEOUT_MS`) |
 | `AFFINE_WS_ACK_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket acknowledgement. Automatic registration reads share this budget across all attempts and delays. |
 
-Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Decisions expire after 60 seconds (5 seconds for unavailable metadata); at most 100 decisions are cached per process. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period.
+Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Decisions expire after 60 seconds (5 seconds for unavailable metadata); at most 100 decisions are cached per process. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period. Discovery responses over 64 KiB follow the same unavailable-metadata fallback.
 
 Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
 
@@ -217,7 +234,7 @@ Important note for AFFiNE Cloud:
 Prebuilt images are published to GHCR:
 
 - `ghcr.io/dawncr0w/affine-mcp-server:latest`
-- `ghcr.io/dawncr0w/affine-mcp-server:3.16.0`
+- `ghcr.io/dawncr0w/affine-mcp-server:3.17.0`
 
 Example:
 
@@ -230,7 +247,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.17.0
 ```
 
 Health endpoints:
@@ -485,15 +502,28 @@ Example:
 Available profiles:
 
 - `full`: expose the complete public tool surface; this is the default outside OAuth mode
+- `compact`: expose the capabilities and permissions of `full`, using the batch tools for the single-item calls documented below
 - `read_only`: expose discovery, reading, export, fidelity, and inspection tools, plus `sign_in`
 - `core`: expose the compact everyday surface for workspace/doc discovery, basic document authoring, tags, and database row/schema edits; omits admin tools, cleanup tools, experimental organize tools, and destructive tools
 - `authoring`: expose non-destructive creation and editing tools, including semantic pages, native templates, database composition, and edgeless canvas authoring; omits admin, cleanup, destructive, and experimental organize tools
 
-`replace_doc_with_markdown` removes the existing main-note content and is classified as destructive. It is available in `full`, but excluded from `core`, `authoring`, and deployments with `AFFINE_DISABLED_GROUPS=destructive`. Use `append_markdown` or `update_block` for incremental edits in those profiles.
+Set `AFFINE_TOOL_PROFILE=compact` once callers use these batch requests. Keep `workspaceId`, `docId`, and any `expectedRevision` at the top level. You can keep using the single-item names in any existing profile that exposes them.
+
+| Single-item tool | Batch request | Single-item result |
+| --- | --- | --- |
+| `add_surface_element` | `add_surface_elements` with the element fields in `elements[0]` | The ID, type, and ignored fields are in `elements[0]`. `added` is a count. |
+| `update_surface_element` | `update_surface_elements` with the element ID and changes in `updates[0]` | The ID, type, and changed or ignored fields are in `updates[0]`. `updated` is a count. |
+| `add_database_row` | `add_database_rows` with `cells` and optional `linkedDocId` in `rows[0]` | The new row ID is `rowBlockIds[0]`. |
+| `update_database_row` | `update_database_rows` with `rowBlockId`, `cells` and optional `linkedDocId` in `rows[0]`. Keep `createOption` at the top level. | The updated row ID is `rowBlockIds[0]`. `return: "minimal"` retains the row IDs and revision. |
+| `update_block` | `update_blocks` with the block ID and changes in `updates[0]` | The block and its previous snapshot are in `results[0]`. Use `return: "after"` to omit previous snapshots, or `"minimal"` for block IDs and revision. |
+
+`replace_doc_with_markdown` is available in `full` and `compact` with the `destructive` group enabled. It removes the existing main-note content. Use `append_markdown` or `update_blocks` for incremental edits.
 
 Profile, group, and tool names are validated at startup. An unknown value stops the server instead of falling back to a broader tool surface. This prevents a configuration typo from silently enabling tools that an operator intended to hide.
 
 ### Disable whole groups
+
+Starting with 3.17.0, disabling `docs.table` also hides `update_table_cell` and `update_table_column_widths`. Disabling `docs.edgeless` alone leaves generic `delete_block` available, including for edgeless block IDs. To retain the previous restriction, add `delete_block` to `AFFINE_DISABLED_TOOLS`.
 
 Example:
 
@@ -518,6 +548,7 @@ Current group names:
 - `docs.semantic`
 - `docs.template`
 - `docs.database`
+- `docs.table`
 - `docs.edgeless`
 - `docs.surface`
 - `docs.intent`

@@ -96,6 +96,17 @@ const commandHelp = run("help doctor", [DIST_ENTRY, "help", "doctor"]);
 expectSuccess(commandHelp);
 expect(commandHelp.stdout.includes("affine-mcp doctor"), "help doctor should print command usage");
 
+for (const [command, flag] of [["login", "--help"], ["doctor", "-h"]]) {
+  const result = run(`${command} ${flag}`, [DIST_ENTRY, command, flag], { AFFINE_BASE_URL: "invalid-url" });
+  expectSuccess(result);
+  expect(result.stdout.startsWith(`affine-mcp ${command} `), `${command} ${flag} should print command usage`);
+  expect(!result.stderr, `${command} ${flag} should succeed before reading config or running the command`);
+}
+
+const unsupportedHelp = run("help constructor", [DIST_ENTRY, "help", "constructor"]);
+expectFailure(unsupportedHelp);
+expect(unsupportedHelp.stderr.includes("Unknown command 'constructor'"), "help should recognize only registered commands");
+
 const workspaceHelp = run("help workspaces", [DIST_ENTRY, "help", "workspaces"]);
 expectSuccess(workspaceHelp);
 expect(workspaceHelp.stdout.includes("affine-mcp workspaces [--json]"), "help workspaces should print command usage");
@@ -121,6 +132,7 @@ console.log(JSON.stringify({
     "snippet all --env",
     "unknown command",
     "help doctor",
+    "command-specific help flags",
     "help workspaces",
     "help workspace",
     "snippet snapshot warning",

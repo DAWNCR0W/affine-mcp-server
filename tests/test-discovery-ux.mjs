@@ -37,6 +37,11 @@ function encodeWorkspaceRoot(pages) {
     entry.set("title", page.title);
     entry.set("createDate", page.createDate ?? 1);
     if (page.updatedDate !== undefined) entry.set("updatedDate", page.updatedDate);
+    if (page.tags) {
+      const tags = new Y.Array();
+      tags.push(page.tags);
+      entry.set("tags", tags);
+    }
     for (const key of ["trash", "inTrash", "trashDate"]) {
       if (page[key] !== undefined) entry.set(key, page[key]);
     }
@@ -439,10 +444,13 @@ async function testSearchContinuationAndBrowserUrls() {
     title: `Task ${String(index).padStart(3, "0")}`,
     createDate: index + 1,
     updatedDate: index + 1,
+    tags: index % 2 === 0 ? ["Priority"] : ["Backlog"],
+    inTrash: index === 204,
   }));
   const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot(pages) });
   try {
-    const handler = fixture.registry.tools.get("search_docs").handler;
+    const tool = fixture.registry.tools.get("search_docs");
+    const { handler } = tool;
     const first = parseResult(await handler({ workspaceId: "workspace-ux", query: "Task", limit: 200, offset: 0 }));
     const second = parseResult(await handler({ workspaceId: "workspace-ux", query: "Task", limit: 200, offset: 200 }));
     const combined = [...first.results, ...second.results];
@@ -462,6 +470,27 @@ async function testSearchContinuationAndBrowserUrls() {
     assert.equal(new Set(ids).size, ids.length, "continuation pages must be disjoint");
     assert.ok(first.results.every(result => result.url.startsWith("https://affine.example/custom-base/workspace/")));
     assert.ok(first.results.every(result => !result.url.includes("/api/graphql")));
+
+    const view = tool.definition.inputSchema.view.parse("compact");
+    const compact = parseResult(await handler({ query: "Task", limit: 200, view }));
+    assert.deepEqual(compact, {
+      ...first,
+      results: first.results.map(({ docId, title, inTrash }) => ({ docId, title, inTrash })),
+    });
+    assert.equal(compact.results[0].inTrash, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(first)) / 2);
+
+    const filters = { query: "Task", tag: "RiOr", offset: 1, limit: 2, sortBy: "updatedAt", sortDirection: "asc" };
+    const tagged = parseResult(await handler(filters));
+    assert.equal(tagged.totalCount, 103);
+    assert.deepEqual(tagged.results.map(({ docId, tags }) => ({ docId, tags })), [
+      { docId: "doc-002", tags: ["Priority"] },
+      { docId: "doc-004", tags: ["Priority"] },
+    ]);
+    assert.deepEqual(parseResult(await handler({ ...filters, view })), {
+      ...tagged,
+      results: tagged.results.map(({ docId, title, inTrash }) => ({ docId, title, inTrash })),
+    });
   } finally {
     await fixture.close();
   }

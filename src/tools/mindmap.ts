@@ -106,13 +106,25 @@ function insertionIndex(parent: Node, beforeId?: string, excludeId?: string): st
 // editor watchers. Spacing/balance match affine/gfx/mindmap/src/view/layout.ts.
 /** Persists native spacing while preserving the root anchor and collapsed subtrees. */
 function layoutTree(tree: Tree) {
-  /** Measures visible subtree height for native vertical spacing. */
-  const height = (node: Node, children = node.children): number => Math.max(bounds(node.element)[3], node.detail.collapsed || !children.length ? 0 : children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1));
+  const heights = new Map<Node, number>();
+  function span(children: Node[]): number {
+    if (children.length === 0) return 0;
+    return children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1);
+  }
+  // Positions change during layout but node heights do not. Measure each
+  // visible subtree once so deep branches do not repeatedly parse bounds.
+  function height(node: Node): number {
+    const cached = heights.get(node);
+    if (cached !== undefined) return cached;
+    const measured = Math.max(bounds(node.element)[3], node.detail.collapsed ? 0 : span(node.children));
+    heights.set(node, measured);
+    return measured;
+  }
   /** Positions one side of a branch recursively without moving its anchor. */
   const place = (node: Node, children: Node[], right: boolean, first: boolean) => {
     if (node.detail.collapsed) return;
     const [x, y, w, h] = bounds(node.element);
-    const treeHeight = height(node, children);
+    const treeHeight = first ? Math.max(h, span(children)) : height(node);
     let cursor = y + (h - treeHeight) / 2;
     if (h >= treeHeight && children.length) cursor += (h - bounds(children[0].element)[3]) / 2;
     for (const child of children) {
@@ -219,16 +231,43 @@ function addShape(values: Values, helpers: MindmapHelpers, label: string) {
   return built.elementId;
 }
 
-/** Returns a validated, serializable hierarchy with geometry and effective locks. */
-export function readNativeMindmap(values: Values, mindmapId: string) {
+/** Returns a validated hierarchy, optionally limiting output to one depth-first page. */
+export function readNativeMindmap(values: Values, mindmapId: string, page?: { offset?: number; limit?: number }) {
   const tree = readTree(values, mindmapId);
   const lock = mapLock(values, mindmapId);
+  const lockedNodes = new Set<string>();
+  for (const node of tree.nodes.values()) {
+    if (selfLocked(node.element)) lockedNodes.add(node.id);
+  }
+
+  let selected: Iterable<Node> = tree.nodes.values();
+  let pagination: { offset: number; limit: number; hasMore: boolean; nextOffset: number | null } | undefined;
+  if (page) {
+    const { offset = 0, limit = 100 } = page;
+    const ordered: Node[] = [];
+    function visit(node: Node) {
+      ordered.push(node);
+      node.children.forEach(visit);
+    }
+    visit(tree.root);
+    const nodes = ordered.slice(offset, offset + limit);
+    selected = nodes;
+    const hasMore = offset + nodes.length < tree.nodes.size;
+    pagination = { offset, limit, hasMore, nextOffset: hasMore ? offset + nodes.length : null };
+  }
+
   return {
     mindmapId, rootId: tree.root.id, layout: Object.keys(MINDMAP_LAYOUTS).find(k => MINDMAP_LAYOUTS[k as keyof typeof MINDMAP_LAYOUTS] === tree.map.get("layoutType")),
     layoutType: tree.map.get("layoutType"), style: tree.map.get("style") ?? 1, nodeCount: tree.nodes.size,
     ...lock,
-    nodes: [...tree.nodes.values()].map(n => ({ nodeId: n.id, parentId: n.detail.parent ?? null, index: n.detail.index, collapsed: n.detail.collapsed ?? false, text: n.element.get("text").toString(), lockedBySelf: selfLocked(n.element), locked: selfLocked(n.element) || lock.locked, xywh: n.element.get("xywh"), children: n.children.map(c => c.id) })),
+    nodes: Array.from(selected, node => ({
+      nodeId: node.id, parentId: node.detail.parent ?? null, index: node.detail.index,
+      collapsed: node.detail.collapsed ?? false, text: node.element.get("text").toString(),
+      lockedBySelf: lockedNodes.has(node.id), locked: lockedNodes.has(node.id) || lock.locked,
+      xywh: node.element.get("xywh"), children: node.children.map(child => child.id),
+    })),
     supportedLayouts: Object.keys(MINDMAP_LAYOUTS),
+    ...pagination,
   };
 }
 
@@ -377,8 +416,10 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
       const ctx = helpers.getSurfaceElementsValueMap(blocks, { create: operation === "create" });
       if (!ctx) fail("Document has no native surface");
       let result: ReturnType<typeof readNativeMindmap> & { nodeId?: string };
-      if (operation === "get") result = readNativeMindmap(ctx.value, p.mindmapId);
-      else {
+      if (operation === "get") {
+        const page = p.offset === undefined && p.limit === undefined ? undefined : { offset: p.offset, limit: p.limit };
+        result = readNativeMindmap(ctx.value, p.mindmapId, page);
+      } else {
         result = mutateNativeMindmap(ctx.value, operation, p, helpers);
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(socket, workspaceId, p.docId, Buffer.from(delta).toString("base64"));
@@ -395,8 +436,12 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
   }, run("create"));
   server.registerTool("get_mindmap", {
     title: "Get Native Mindmap",
-    description: "Read and validate native mindmap hierarchy, ordered child IDs, text, collapsed state, geometry, and supported directions. Discover mindmapId via get_edgeless_canvas.",
-    inputSchema: target,
+    description: "Read native mindmap hierarchy, labels, collapsed state and bounds. Pass offset or limit to page through nodes in depth-first order starting at the root; nextOffset continues the page. Discover mindmapId via get_edgeless_canvas.",
+    inputSchema: {
+      ...target,
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe("Zero-based node offset. Defaults to 0 for paged reads."),
+      limit: z.number().int().min(1).max(MAX_NODES).optional().describe("Maximum nodes to return. Defaults to 100 when offset is provided. Omit both arguments for the full legacy response."),
+    },
   }, run("get"));
   server.registerTool("add_mindmap_node", {
     title: "Add Native Mindmap Node",

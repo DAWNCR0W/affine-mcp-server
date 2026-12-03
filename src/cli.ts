@@ -624,7 +624,7 @@ async function inspectConnection(graphqlEndpoint: string, auth: CliAuth): Promis
 
 function printHelp(command?: string) {
   if (command) {
-    const definition = COMMANDS[command];
+    const definition = getCommand(command);
     if (!definition) {
       throw new CliError(`Unknown command '${command}'.`);
     }
@@ -1818,12 +1818,20 @@ const COMMANDS: Record<string, CliCommandDefinition> = {
   },
 };
 
+function getCommand(name: string): CliCommandDefinition | undefined {
+  return Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
+}
+
 export async function runCli(command: string, args: string[] = []): Promise<boolean> {
   const normalizedCommand = command.trim().toLowerCase();
-  const definition = COMMANDS[normalizedCommand];
+  const definition = getCommand(normalizedCommand);
   if (!definition) return false;
   try {
-    await definition.handler(args);
+    if (args.length === 1 && parseFlag(args, "-h", "--help")) {
+      printHelp(normalizedCommand);
+    } else {
+      await definition.handler(args);
+    }
   } catch (err: any) {
     if (err instanceof Error) {
       console.error(`✗ ${err.message}`);

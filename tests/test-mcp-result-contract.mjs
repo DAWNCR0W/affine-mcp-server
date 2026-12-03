@@ -18,6 +18,22 @@ const success = text({ value: 42 });
 assert.equal(success.isError, undefined);
 assert.deepEqual(parsed(success), { value: 42 });
 
+let getterCalls = 0;
+const original = {
+  date: new Date("2026-12-01T00:00:00Z"),
+  absent: undefined,
+  values: [NaN, undefined, 42],
+  get dynamic() { return ++getterCalls; },
+};
+const normalized = text(original);
+original.values.push(99);
+assert.equal(normalized.content[0].text, '{"date":"2026-12-01T00:00:00.000Z","values":[null,null,42],"dynamic":1}');
+assert.deepEqual(normalized.structuredContent, JSON.parse(normalized.content[0].text));
+assert.equal(getterCalls, 1);
+const array = text([undefined, { answer: 42 }]);
+assert.equal(array.content[0].text, '[null,{"answer":42}]');
+assert.deepEqual(array.structuredContent.items, JSON.parse(array.content[0].text));
+
 const failure = toolError(new Error("backend unavailable"), {
   code: "backend_unavailable",
   retryable: true,

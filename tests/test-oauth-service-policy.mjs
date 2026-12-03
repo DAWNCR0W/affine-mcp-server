@@ -16,6 +16,8 @@ assert.equal(oauthDefaultEnvironment.AFFINE_TOOL_PROFILE, "read_only");
 const oauthDefaultFilter = createToolFilter(oauthDefaultEnvironment);
 assert.equal(oauthDefaultFilter.profile, "read_only");
 assert.deepEqual(oauthDefaultFilter.enabledWriteTools, []);
+assert.equal(oauthDefaultFilter.isEnabled("sign_in"), false);
+assert(!oauthDefaultFilter.enabledTools.includes("sign_in"));
 assert.doesNotThrow(() => assertOAuthServiceWritePolicy({
   authMode: "oauth",
   allowServiceWrites: false,
@@ -26,6 +28,7 @@ const bearerDefaultEnvironment = createToolFilterEnvironment("bearer", {});
 assert.equal(bearerDefaultEnvironment.AFFINE_TOOL_PROFILE, undefined);
 const bearerDefaultFilter = createToolFilter(bearerDefaultEnvironment);
 assert.equal(bearerDefaultFilter.profile, "full");
+assert(bearerDefaultFilter.enabledTools.includes("sign_in"));
 assert(bearerDefaultFilter.enabledWriteTools.length > 0);
 assert.doesNotThrow(() => assertOAuthServiceWritePolicy({
   authMode: "bearer",
@@ -33,11 +36,12 @@ assert.doesNotThrow(() => assertOAuthServiceWritePolicy({
   enabledWriteTools: bearerDefaultFilter.enabledWriteTools,
 }));
 
-for (const profile of ["full", "core", "authoring"]) {
+for (const profile of ["full", "compact", "core", "authoring"]) {
   const filter = createToolFilter(createToolFilterEnvironment("oauth", {
     AFFINE_TOOL_PROFILE: profile,
   }));
   assert(filter.enabledWriteTools.length > 0, `${profile} must expose write tools`);
+  assert(!filter.enabledTools.includes("sign_in"), `${profile} must exclude OAuth sign_in`);
   assert.throws(
     () => assertOAuthServiceWritePolicy({
       authMode: "oauth",
@@ -77,6 +81,8 @@ const inputEnvironment = { AFFINE_DISABLED_TOOLS: "delete_doc" };
 const resolvedEnvironment = createToolFilterEnvironment("oauth", inputEnvironment);
 assert.notEqual(resolvedEnvironment, inputEnvironment);
 assert.equal(inputEnvironment.AFFINE_TOOL_PROFILE, undefined, "input environment must not be mutated");
+assert.equal(inputEnvironment.AFFINE_DISABLED_TOOLS, "delete_doc");
+assert.deepEqual([...createToolFilter(resolvedEnvironment).disabledTools], ["delete_doc", "sign_in"]);
 
 const projectDirectory = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const isolatedEnvironment = {

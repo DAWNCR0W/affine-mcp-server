@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFile } from "node:child_process";
@@ -60,10 +61,21 @@ async function inspectAdvertisedSurface(env = {}) {
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    const capabilitiesResult = await client.callTool({ name: "get_capabilities", arguments: {} });
-    const capabilities = capabilitiesResult?.structuredContent ?? JSON.parse(
-      capabilitiesResult?.content?.[0]?.text || "{}",
-    );
+    const capabilitiesResult = await client.callTool({ name: "get_capabilities" });
+    assert.ok(!capabilitiesResult.isError, capabilitiesResult.content?.[0]?.text);
+    const explicitFull = await client.callTool({ name: "get_capabilities", arguments: { view: "full" } });
+    assert.deepEqual(explicitFull, capabilitiesResult, "explicit full must match the argument-free result");
+
+    const capabilities = capabilitiesResult.structuredContent;
+    const expectedSummary = { server: {
+      profile: capabilities.server.effective.profile,
+      enabledCount: tools.tools.length,
+      supportedCount: MANIFEST_TOOLS.length,
+    } };
+    const summary = await client.callTool({ name: "get_capabilities", arguments: { view: "summary" } });
+    assert.ok(!summary.isError, summary.content?.[0]?.text);
+    assert.deepEqual(summary.structuredContent, expectedSummary);
+    assert.deepEqual(JSON.parse(summary.content[0].text), expectedSummary);
     return { toolNames: tools.tools.map(tool => tool.name), capabilities };
   } finally {
     await transport.close();
@@ -217,8 +229,9 @@ async function run() {
     console.log("\nCase 0c: Capabilities effective tools match tools/list");
     const capabilityCases = [
       ["full", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
+      ["compact", { AFFINE_TOOL_PROFILE: "compact", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
       ["read_only", { AFFINE_TOOL_PROFILE: "read_only", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
-      ["disabled", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "create_doc" }],
+      ["disabled", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "history", AFFINE_DISABLED_TOOLS: "create_doc" }],
     ];
     const capabilityFailures = [];
     for (const [label, env] of capabilityCases) {
@@ -228,23 +241,59 @@ async function run() {
       const supportedMatchesManifest = sameToolNames(server?.supportedTools || [], MANIFEST_TOOLS);
       const effectiveMatchesToolsList = sameToolNames(effective?.enabledTools || [], surface.toolNames);
       const profileMatches = effective?.profile === (label === "disabled" ? "full" : label);
-      if (!supportedMatchesManifest || !effectiveMatchesToolsList || !profileMatches) {
+      const compactMatches = label !== "compact" || sameToolNames(
+        surface.toolNames,
+        MANIFEST_TOOLS.filter(name => ![
+          "add_database_row",
+          "add_surface_element",
+          "update_block",
+          "update_database_row",
+          "update_surface_element",
+        ].includes(name)),
+      );
+      if (!supportedMatchesManifest || !effectiveMatchesToolsList || !profileMatches || !compactMatches) {
         capabilityFailures.push({
           label,
           supportedMatchesManifest,
           effectiveMatchesToolsList,
           profile: effective?.profile,
+          compactMatches,
           toolCount: surface.toolNames.length,
           enabledCount: effective?.enabledTools?.length,
         });
       }
     }
     if (capabilityFailures.length === 0) {
-      console.log("✅ Success: Full, read-only, and disabled surfaces report effective tools/list accurately.");
+      console.log("✅ Success: Full details and summary counts match tools/list for each tested surface.");
     } else {
       console.error("❌ Failed: Capability effective surface diverged from tools/list.");
       console.error(JSON.stringify(capabilityFailures, null, 2));
       hasFailures = true;
+    }
+
+    // 0d. The actual server advertises host file output only when writes are enabled.
+    console.log("\nCase 0d: Blob output annotations follow effective write policy");
+    const blobSurfaceCases = [
+      ["full", "", false],
+      ["compact", "", false],
+      ["compact", "destructive", true],
+      ["authoring", "", true],
+      ["full", "destructive", true],
+    ];
+    for (const [profile, disabledGroups, readOnly] of blobSurfaceCases) {
+      const entries = await listToolEntries({
+        MCP_TRANSPORT: "stdio",
+        AFFINE_MCP_AUTH_MODE: "bearer",
+        AFFINE_TOOL_PROFILE: profile,
+        AFFINE_DISABLED_GROUPS: disabledGroups,
+        AFFINE_DISABLED_TOOLS: "",
+        AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: __dirname,
+      });
+      const annotations = entries.find(tool => tool.name === "get_blob")?.annotations;
+      if (annotations?.readOnlyHint !== readOnly || annotations?.destructiveHint !== !readOnly) {
+        console.error(`Blob output annotations did not match ${profile} with disabled groups "${disabledGroups}".`);
+        hasFailures = true;
+      }
     }
 
     // 1. Test "users" group consolidation
@@ -315,6 +364,29 @@ async function run() {
       console.log("✅ Success: Database tools are hidden without disabling all docs tools.");
     } else {
       console.error("❌ Failed: Fine-grained database filtering failed: " + visibleDatabaseTools.join(", "));
+      hasFailures = true;
+    }
+
+    console.log("\nCase 5a: Table group filtering includes all dedicated table tools");
+    const noTables = await testFiltering({ AFFINE_DISABLED_GROUPS: "docs.table" });
+    const tableTools = [
+      "add_table_rows",
+      "delete_table_column",
+      "delete_table_row",
+      "insert_table_column",
+      "update_table_cell",
+      "update_table_column_widths",
+    ];
+    const visibleTableTools = tableTools.filter(tool => noTables.includes(tool));
+    if (visibleTableTools.length > 0 || !noTables.includes("update_block")) {
+      console.error("❌ Failed: Unexpected surface with docs.table disabled:", visibleTableTools);
+      hasFailures = true;
+    }
+
+    console.log("\nCase 5b: Edgeless group filtering preserves generic block deletion");
+    const noEdgeless = await testFiltering({ AFFINE_DISABLED_GROUPS: "docs.edgeless" });
+    if (noEdgeless.includes("delete_surface_element") || !noEdgeless.includes("delete_block")) {
+      console.error("❌ Failed: Unexpected deletion tools with docs.edgeless disabled.");
       hasFailures = true;
     }
 

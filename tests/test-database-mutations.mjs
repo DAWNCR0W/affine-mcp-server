@@ -74,7 +74,7 @@ async function unchanged(action) {
   const snapshots = [...docs.values()].map(doc => Y.encodeStateAsUpdate(doc));
   const before = blockPushes.length;
   await action();
-  assert.equal(blockPushes.length, before, "rejected mutation must not push content or metadata");
+  assert.equal(blockPushes.length, before, "unchanged calls must not push content or metadata");
   assert.deepEqual([...docs.values()].map(doc => Y.encodeStateAsUpdate(doc)), snapshots);
 }
 const rejects = (name, args, pattern) => unchanged(() => assert.rejects(invoke(name, args), pattern));
@@ -120,7 +120,7 @@ try {
   const plainView = { id: "board", name: "Board", mode: "kanban", columns: [
     { id: "title" }, { id: "status" }, { id: "estimate", hide: true, width: 360 },
   ], groupBy: { type: "groupBy", columnId: "status", name: "select" } };
-  const views = Y.Array.from([tableView, plainView]);
+  const views = Y.Array.from([tableView, plainView, { id: "implicit-table", mode: "table", columns: [] }]);
   const rich = new Y.Text();
   const formatted = [{ insert: "Keep", attributes: { bold: true, link: "https://example.com" } }];
   rich.applyDelta(formatted);
@@ -145,6 +145,14 @@ try {
   const read = () => call("read_database_columns", { databaseBlockId });
   const readCells = () => call("read_database_cells", { databaseBlockId });
   const revision = async () => (await call("get_doc_revision")).revision;
+
+  const [, initialBoard, implicitTable] = (await read()).views;
+  assert.deepEqual(initialBoard.columnIds, ["title", "status", "estimate", "tags", "notes"]);
+  assert.deepEqual(initialBoard.columns[4], { id: "notes", name: "Notes", hidden: false, width: null });
+  assert.deepEqual(views.get(1).columns.map(entry => entry.id), ["title", "status", "estimate"],
+    "reading implicit columns must not persist view changes");
+  assert.deepEqual(implicitTable.columns.map(({ id, width }) => [id, width]),
+    viewIds.map(id => [id, id === "title" ? 260 : 180]));
   const mutate = async (name, args) => {
     const before = blockPushes.filter(id => id === docId).length;
     const result = await call(name, { databaseBlockId, expectedRevision: await revision(), ...args });
@@ -195,6 +203,24 @@ try {
   assert.ok(!rowA.has("estimate") && !rowB.has("estimate"));
   assert.ok(!(await read()).views.some(view => view.columnIds.includes("estimate")));
 
+  // Mixed Y.Map/plain column data and entirely plain columns must persist new options.
+  columns.get(1).set("data", { options: [option("active", "Active")], custom: true });
+  await call("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Stage: "Blocked", Tags: ["Keep", "New tag", "Other tag"] },
+  });
+  const newSchema = await read();
+  assert.deepEqual(newSchema.columns[1].options.map(entry => entry.value), ["Active", "Blocked"]);
+  assert.deepEqual(newSchema.columns[2].options.map(entry => entry.value), ["Keep", "New tag", "Other tag"]);
+  assert.equal(columns.get(1).get("data").custom, true);
+  const newCells = (await readCells()).rows[0].cells;
+  assert.equal(newCells.Stage.value, "Blocked");
+  assert.deepEqual(newCells.Tags.value, ["Keep", "New tag", "Other tag"]);
+  const statusData = yMap(columns.get(1).get("data"));
+  columns.get(1).set("data", statusData);
+  await call("update_database_row", { databaseBlockId, rowBlockId: "row-a", cells: { Stage: "Review" } });
+  assert.deepEqual(statusData.get("options").map(entry => entry.value), ["Active", "Blocked", "Review"]);
+  assert.equal(statusData.get("custom"), true);
+
   const args = { databaseBlockId, viewId: "table-view" };
   await rejects("update_database_view", { ...args, columnOrder: ["title", "status"] }, /exactly once/);
   await rejects("update_database_view", { ...args, hiddenColumnIds: ["missing"] }, /distinct view column IDs/);
@@ -211,13 +237,30 @@ try {
   await mutate("update_database_view", { ...args, hiddenColumnIds: [] });
   assert.ok((await read()).views[0].columns.every(column => !column.hidden));
   const unchangedRevision = await revision();
-  assert.equal((await mutate("update_database_view", { ...args, hiddenColumnIds: [] })).revision, unchangedRevision);
+  await unchanged(async () => {
+    assert.equal((await call("update_database_view", { ...args, hiddenColumnIds: [] })).revision, unchangedRevision);
+    const noOpRename = await call("update_database_column", {
+      databaseBlockId, columnId: "tags",
+      optionChanges: [{ action: "rename", optionId: "keep", name: "Keep" }],
+    });
+    assert.equal(noOpRename.revision, unchangedRevision);
+  });
   await mutate("update_database_view", { viewId: "board", columnOrder: reordered, hiddenColumnIds: ["notes"] });
   const board = (await read()).views[1];
   assert.deepEqual(board.columnIds, reordered);
   assert.equal(board.columns[1].hidden, true);
   assert.deepEqual(views.get(1).groupBy, plainView.groupBy);
   assert.deepEqual((await readCells()).rows[0].cells.Notes.deltas, formatted);
+  // Older snapshots can store a row as a plain record instead of a Y.Map.
+  const cellsMap = db.get("prop:cells");
+  const storedStage = { columnId: "status", value: "active" };
+  cellsMap.set("row-b", { status: storedStage, tags: { columnId: "tags", value: ["keep"] } });
+  assert.equal((await readCells()).rows[1].cells.Stage.value, "Active");
+  assert.deepEqual((await readCells()).rows[1].cells.Tags.value, ["Keep"]);
+  await call("update_database_row", { databaseBlockId, rowBlockId: "row-b", cells: { Tags: [] } });
+  assert.deepEqual(cellsMap.get("row-b").get("status"), storedStage);
+  assert.equal((await readCells()).rows[1].cells.Stage.value, "Active");
+  assert.deepEqual((await readCells()).rows[1].cells.Tags.value, []);
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {
   for (const socket of wss.clients) socket.terminate();

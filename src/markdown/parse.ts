@@ -356,7 +356,10 @@ function extractSingleLink(children: TokenLike[]): { href: string; text: string 
     return null;
   }
 
-  if (filtered[0].type !== "link_open" || filtered[filtered.length - 1].type !== "link_close") {
+  if (
+    filtered[0].type !== "link_open" ||
+    findMatchingInline(filtered, 0, "link_open", "link_close") !== filtered.length - 1
+  ) {
     return null;
   }
 
@@ -505,13 +508,14 @@ function collectQuoteText(
   return { text: lines.join("\n"), deltas: allDeltas };
 }
 
-function parseCalloutAdmonition(text: string): string | null {
-  const lines = text.split("\n");
-  const marker = lines[0]?.trim() ?? "";
-  if (!/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(marker)) {
-    return null;
+function hasCalloutAdmonition(tokens: TokenLike[], start: number): boolean {
+  const inline = tokens[start + 1];
+  if (tokens[start]?.type !== "paragraph_open" || inline?.type !== "inline") {
+    return false;
   }
-  return lines.slice(1).join("\n").trim();
+  // Read the source before inline formatting or escapes turn it into a marker.
+  const marker = inline.content.split("\n", 1)[0].trim();
+  return /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(marker);
 }
 
 function parseList(
@@ -534,7 +538,6 @@ function parseList(
         break;
       }
 
-      let itemText = "";
       let itemDeltas: TextDelta[] = [];
       const nestedOperations: MarkdownOperation[] = [];
       let hasNestedList = false;
@@ -551,7 +554,6 @@ function parseList(
             itemDeltas.push({ insert: "\n" });
           }
           itemDeltas.push(...renderInline(current.children ?? []));
-          itemText = deltaToText(itemDeltas);
         }
 
         if (current.type === "math_block" && appendContainedDisplayMath(itemDeltas, current, state)) {
@@ -559,7 +561,6 @@ function parseList(
             state.unsupportedCount += 1;
             addWarning(state, "List item text after a nested list was moved before its child items.");
           }
-          itemText = deltaToText(itemDeltas);
         }
 
         if (current.type === "fence" || current.type === "code_block") {
@@ -604,6 +605,8 @@ function parseList(
       let style: MarkdownListStyle = defaultStyle;
       let checked: boolean | undefined;
       const containsInlineEmbed = hasInlineEmbed(itemDeltas);
+      const itemRawText = deltaToString(itemDeltas);
+      let itemText = containsInlineEmbed ? itemRawText : itemRawText.trim();
       const embedTask = containsInlineEmbed
         ? getInlineEmbedTaskPrefix(itemDeltas)
         : null;
@@ -613,7 +616,7 @@ function parseList(
       const task = embedTask ?? (taskMatch
         ? {
             checked: taskMatch[1].toLowerCase() === "x",
-            prefixLength: deltaToString(itemDeltas).length - taskMatch[2].length,
+            prefixLength: itemRawText.length - taskMatch[2].length,
             text: taskMatch[2],
           }
         : null);
@@ -766,12 +769,14 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           break;
         }
         const quoteResult = collectQuoteText(tokens, i + 1, close, state);
-        const quoteText = deltaToText(quoteResult.deltas);
-        const calloutText = parseCalloutAdmonition(quoteText);
-        if (calloutText !== null) {
-          state.operations.push({ type: "callout", text: calloutText, deltas: stripFirstDeltaLine(quoteResult.deltas) });
-        } else if (quoteText.length > 0) {
-          state.operations.push({ type: "quote", text: quoteText, deltas: quoteResult.deltas });
+        if (hasCalloutAdmonition(tokens, i + 1)) {
+          const deltas = stripFirstDeltaLine(quoteResult.deltas);
+          state.operations.push({ type: "callout", text: deltaToText(deltas), deltas });
+        } else {
+          const text = deltaToText(quoteResult.deltas);
+          if (text.length > 0) {
+            state.operations.push({ type: "quote", text, deltas: quoteResult.deltas });
+          }
         }
         i = close + 1;
         break;

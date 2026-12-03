@@ -3,7 +3,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { writeFile, rm } from 'node:fs/promises';
+import { readFile, realpath, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -17,6 +17,7 @@ const password = process.env.AFFINE_ADMIN_PASSWORD || process.env.AFFINE_PASSWOR
 if (!password) throw new Error('AFFINE_ADMIN_PASSWORD is required');
 const uploadRoot = testTempPath('blob-live-upload');
 const filePath = path.join(uploadRoot, 'binary-fixture.bin');
+const downloadRoot = testTempPath('blob-live-download');
 const auth = await acquireCredentials(baseUrl, email, password);
 const transport = new StdioClientTransport({
   command: 'node', args: [path.join(projectRoot, 'dist', 'index.js')], cwd: projectRoot,
@@ -24,6 +25,7 @@ const transport = new StdioClientTransport({
     AFFINE_BASE_URL: baseUrl, AFFINE_COOKIE: auth.cookie,
     XDG_CONFIG_HOME: testTempPath('blob-live-config'),
     AFFINE_BLOB_UPLOAD_FILE_ROOTS: uploadRoot,
+    AFFINE_BLOB_DOWNLOAD_FILE_ROOTS: downloadRoot,
   },
   stderr: 'pipe',
 });
@@ -44,6 +46,8 @@ try {
   await client.connect(transport);
   workspaceId = (await call('create_workspace', { name: testResourceName('blob-live') })).receipt.id;
   assert.ok(workspaceId, 'create_workspace returns an isolated workspace id');
+  const { docId } = (await call('create_doc', { workspaceId, title: testResourceName('blob-live-source') })).receipt;
+  assert.ok(docId, 'create_doc returns the source document id');
   const fixtures = [
     { name: 'text', bytes: Buffer.from('Blob live roundtrip: \uD55C\uAE00 ✓\n'), filename: 'fixture.txt', contentType: 'text/plain', type: 'resource' },
     { name: 'image', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP1sAAAAASUVORK5CYII=', 'base64'), filename: 'fixture.png', contentType: 'image/png', type: 'image' },
@@ -62,8 +66,13 @@ try {
     assert.equal(uploaded.source, fixture.file ? 'file' : 'content');
     assert.equal(uploaded.size, fixture.bytes.length);
     assert.equal(uploaded.filename, fixture.filename);
+    await call('append_block', {
+      workspaceId, docId, sourceId: key, name: fixture.filename,
+      type: fixture.type === 'image' ? 'image' : 'attachment',
+      mimeType: fixture.contentType, size: fixture.bytes.length,
+    });
     const { result, receipt } = await call('get_blob', {
-      workspaceId, key: fixture.file ? `affine://blob/${encodeURIComponent(key)}` : key,
+      workspaceId, docId, key: fixture.file ? `affine://blob/${encodeURIComponent(key)}` : key,
     });
     assert.equal(receipt.size, fixture.bytes.length);
     assert.equal(receipt.sha256, createHash('sha256').update(fixture.bytes).digest('hex'));
@@ -73,7 +82,16 @@ try {
     assert.equal(fixture.type === 'image' ? payload.mimeType : payload.resource.mimeType, fixture.contentType);
     assert.deepEqual(Buffer.from(fixture.type === 'image' ? payload.data : payload.resource.blob, 'base64'), fixture.bytes);
     if (fixture.type === 'resource') assert.equal(payload.resource.uri, `affine://blob/${encodeURIComponent(key)}`);
-    console.log(`PASS blob live ${fixture.name}: upload/download bytes, MIME, size and SHA-256`);
+    const outputPath = path.join(downloadRoot, fixture.name, fixture.filename);
+    const saved = await call('get_blob', { workspaceId, docId, key, outputPath });
+    assert.deepEqual(saved.receipt, {
+      workspaceId, key, contentType: fixture.contentType,
+      path: path.join(await realpath(downloadRoot), fixture.name, fixture.filename),
+      size: fixture.bytes.length, sha256: receipt.sha256,
+    });
+    assert.equal(saved.result.content.length, 1, `${fixture.name} outputPath returns metadata only`);
+    assert.deepEqual(await readFile(outputPath), fixture.bytes);
+    console.log(`PASS blob live ${fixture.name}: upload/download bytes, MIME, size, SHA-256 and outputPath file`);
   }
 } catch (error) {
   errors.push(error);
@@ -87,6 +105,7 @@ try {
     catch (error) { errors.push(error); }
   }
   try { await rm(filePath, { force: true }); } catch (error) { errors.push(error); }
+  try { await rm(downloadRoot, { recursive: true, force: true }); } catch (error) { errors.push(error); }
   try { await transport.close(); } catch (error) { errors.push(error); }
 }
 if (errors.length) throw new AggregateError(errors, 'Live blob verification or cleanup failed');

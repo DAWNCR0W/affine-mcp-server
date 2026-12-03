@@ -20,6 +20,7 @@ import {
   parentLinkWarningOrThrow,
   requestListDocsWithPublicFallback,
   removeEmbeddedLinkedDocumentBlocks,
+  removeInlineLinkedDocumentReferences,
   registerDocTools,
 } from "../dist/tools/docs.js";
 
@@ -1013,6 +1014,7 @@ for (const permanentError of [
 
 function dependencies(overrides = {}) {
   const events = [];
+  let destinationLinked = false;
   return {
     events,
     value: {
@@ -1023,9 +1025,12 @@ function dependencies(overrides = {}) {
       },
       isLinkedToNewParent: async () => {
         events.push("inspect-destination");
-        return false;
+        return destinationLinked;
       },
-      addToNewParent: async () => events.push("add-destination"),
+      addToNewParent: async () => {
+        events.push("add-destination");
+        destinationLinked = true;
+      },
       removeFromOldParent: async () => {
         events.push("remove-source");
         return true;
@@ -1073,16 +1078,27 @@ function dependencies(overrides = {}) {
   const childrenA = new Y.Array();
   const childrenB = new Y.Array();
   childrenA.push(["embed-1", "keep", "embed-1"]);
-  childrenB.push(["embed-2"]);
+  childrenB.push(["embed-2", "unrelated-embed"]);
   parentA.set("sys:children", childrenA);
   parentB.set("sys:children", childrenB);
   blocks.set("parent-a", parentA);
   blocks.set("parent-b", parentB);
 
-  for (const blockId of ["embed-1", "embed-2"]) {
+  const frame = new Y.Map();
+  frame.set("sys:flavour", "affine:frame");
+  frame.set("prop:xywh", "[10,20,300,400]");
+  const frameMembers = new Y.Map([["embed-1", true], ["embed-2", true], ["unrelated-embed", true]]);
+  frame.set("prop:childElementIds", frameMembers);
+  blocks.set("frame", frame);
+
+  for (const [blockId, flavour, pageId] of [
+    ["embed-1", "affine:embed-linked-doc", "doc-1"],
+    ["embed-2", "affine:embed-synced-doc", "doc-1"],
+    ["unrelated-embed", "affine:embed-synced-doc", "doc-2"],
+  ]) {
     const embed = new Y.Map();
-    embed.set("sys:flavour", "affine:embed-linked-doc");
-    embed.set("prop:pageId", "doc-1");
+    embed.set("sys:flavour", flavour);
+    embed.set("prop:pageId", pageId);
     blocks.set(blockId, embed);
   }
 
@@ -1091,8 +1107,57 @@ function dependencies(overrides = {}) {
   assert.equal(blocks.has("embed-1"), false);
   assert.equal(blocks.has("embed-2"), false);
   assert.deepEqual(childrenA.toArray(), ["keep"]);
-  assert.deepEqual(childrenB.toArray(), []);
+  assert.deepEqual(childrenB.toArray(), ["unrelated-embed"]);
+  assert.deepEqual([...frameMembers.keys()], ["unrelated-embed"]);
+  assert.equal(frame.get("prop:xywh"), "[10,20,300,400]");
+  assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
   assert.equal(removeEmbeddedLinkedDocumentBlocks(blocks, "doc-1"), 0);
+}
+
+{
+  const doc = new Y.Doc();
+  const blocks = doc.getMap("blocks");
+  const makeTextBlock = (id) => {
+    const block = new Y.Map();
+    const text = new Y.Text();
+    block.set("sys:flavour", "affine:paragraph");
+    block.set("prop:text", text);
+    blocks.set(id, block);
+    return text;
+  };
+
+  const target = { reference: { type: "LinkedPage", pageId: "doc-1" } };
+  const other = { reference: { type: "LinkedPage", pageId: "doc-2" } };
+  const paragraph = makeTextBlock("paragraph");
+  paragraph.applyDelta([
+    { insert: "Before ", attributes: { bold: true } },
+    { insert: "  ", attributes: target },
+    { insert: "Keep label", attributes: { ...target, italic: true } },
+    { insert: "\u200b", attributes: target },
+    { insert: " ", attributes: other },
+    { insert: " after", attributes: { strike: true } },
+  ]);
+
+  const rowTitle = makeTextBlock("row-title");
+  rowTitle.insert(0, " ", target);
+  const database = new Y.Map();
+  database.set("sys:flavour", "affine:database");
+  const rows = new Y.Array();
+  rows.push([["row-title"]]);
+  database.set("sys:children", rows);
+  blocks.set("database", database);
+
+  assert.equal(removeInlineLinkedDocumentReferences(blocks, "doc-1"), 3);
+  assert.deepEqual(paragraph.toDelta(), [
+    { insert: "Before ", attributes: { bold: true } },
+    { insert: "Keep label", attributes: { italic: true } },
+    { insert: " ", attributes: other },
+    { insert: " after", attributes: { strike: true } },
+  ]);
+  assert.deepEqual(rowTitle.toDelta(), [{ insert: " ", attributes: target }]);
+  assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
+  assert.equal(removeInlineLinkedDocumentReferences(blocks, "doc-1"), 0);
+  doc.destroy();
 }
 
 {
@@ -1122,6 +1187,7 @@ function dependencies(overrides = {}) {
     "cycle",
     "inspect-destination",
     "add-destination",
+    "inspect-destination",
     "remove-source",
   ]);
 }
@@ -1146,6 +1212,70 @@ function dependencies(overrides = {}) {
     /destination unavailable/,
   );
   assert.deepEqual(events, ["add-destination"], "source removal must not run when destination addition fails");
+}
+
+for (const readDestinationAfterWrite of [
+  async () => false,
+  async () => { throw new Error("destination read timed out"); },
+]) {
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const events = [];
+  let destinationWritten = false;
+  const deps = dependencies({
+    isLinkedToNewParent: async () => {
+      events.push("inspect-destination");
+      return destinationWritten ? readDestinationAfterWrite() : false;
+    },
+    addToNewParent: async () => {
+      events.push("add-destination");
+      destinationWritten = true;
+    },
+    removeFromOldParent: async () => {
+      assert.fail("source removal must wait for a verified destination");
+    },
+  });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.deepEqual(events, ["inspect-destination", "add-destination", "inspect-destination"]);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, false);
+  assert.equal(response.structuredContent.addedToNewParent, false);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link may have been saved.*Source cleanup did not run.*Inspect the destination parent/,
+  );
+}
+
+{
+  const context = {
+    workspaceId: "workspace-1",
+    docId: "doc-1",
+    toParentDocId: "new-parent",
+    fromParentDocId: "old-parent",
+  };
+  const deps = dependencies({ removeFromOldParent: async () => "unverified" });
+  const outcome = await executeSafeDocumentMove(context, deps.value);
+  const response = documentMoveToolResult(context, outcome);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.code, "DOCUMENT_MOVE_PARTIAL");
+  assert.equal(response.structuredContent.status, "partial");
+  assert.equal(response.structuredContent.linkedToNewParent, true);
+  assert.equal(response.structuredContent.addedToNewParent, true);
+  assert.equal(response.structuredContent.removedFromParent, false);
+  assert.equal(response.structuredContent.retryable, false);
+  assert.match(
+    response.structuredContent.error,
+    /destination link was confirmed.*Source cleanup may have been saved.*Inspect the source parent/,
+  );
 }
 
 {

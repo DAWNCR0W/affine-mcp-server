@@ -86,6 +86,17 @@ try {
   const map = await call("create_mindmap", { text: "Root" });
   const child = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: map.rootId, text: "Child" });
   const grandchild = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: child.nodeId, text: "Grandchild" });
+  const writesBeforeReads = pushes;
+  const firstPage = await call("get_mindmap", { mindmapId: map.mindmapId, limit: 2 });
+  assert.deepEqual(firstPage.nodes.map(node => node.nodeId), [map.rootId, child.nodeId]);
+  assert.equal(firstPage.nextOffset, 2);
+  const lastPage = await call("get_mindmap", { mindmapId: map.mindmapId, offset: firstPage.nextOffset, limit: 2 });
+  assert.deepEqual(lastPage.nodes.map(node => node.nodeId), [grandchild.nodeId]);
+  assert.equal(lastPage.nextOffset, null);
+  assert.equal(pushes, writesBeforeReads);
+  const pageSchema = toolOutputSchemaFor("get_mindmap");
+  assert.equal(pageSchema.safeParse(lastPage).success, true);
+  assert.equal(pageSchema.safeParse({ ...lastPage, nextOffset: "bad" }).success, false);
   const a = await call("add_surface_element", { type: "shape", text: "Outside A" });
   const b = await call("add_surface_element", { type: "shape", text: "Outside B" });
   const connector = (sourceId, targetId) => call("add_surface_element", { type: "connector", sourceId, targetId });

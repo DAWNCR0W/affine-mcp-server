@@ -30,6 +30,9 @@ const NotificationListInputShape = {
   unreadOnly: z.boolean()
     .optional()
     .describe("Return only unread notifications from the fetched server page; this is not a server-wide unread query."),
+  includeBody: z.boolean()
+    .optional()
+    .describe("Set false to omit notification bodies when only metadata or unread counts are needed. Defaults to true."),
 };
 
 const NotificationListInput = z.object(NotificationListInputShape)
@@ -243,7 +246,7 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
 
     try {
       const query = `
-        query GetNotifications($pagination: PaginationInput!) {
+        query GetNotifications($pagination: PaginationInput!, $includeBody: Boolean!) {
           currentUser {
             notifications(pagination: $pagination) {
               edges {
@@ -251,7 +254,7 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
                 node {
                   id
                   type
-                  body
+                  body @include(if: $includeBody)
                   read
                   level
                   createdAt
@@ -272,7 +275,10 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
         ...(parsed.offset !== undefined ? { offset: parsed.offset } : {}),
         ...(parsed.after !== undefined ? { after: parsed.after } : {}),
       };
-      const data = await gql.request<unknown>(query, { pagination });
+      const data = await gql.request<unknown>(query, {
+        pagination,
+        includeBody: parsed.includeBody ?? true,
+      });
       const connection = requireNotificationConnection(data);
 
       return text(normalizeNotificationConnection(connection, {

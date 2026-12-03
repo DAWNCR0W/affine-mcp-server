@@ -1,18 +1,19 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../graphqlClient.js";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, type Hash } from "node:crypto";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import FormData from "form-data";
 import fetch, { type Response } from "node-fetch";
 import { constants as fsConstants, realpathSync, statSync } from "node:fs";
-import { open, realpath, stat, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
-import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody } from "../util/httpResponse.js";
+import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody, consumeLimitedResponseBody } from "../util/httpResponse.js";
 import { normalizeBlobSourceId } from "../urlSafety.js";
 import { isLoopbackHostname } from "../networkSecurity.js";
+import type { ToolProfile } from "../toolSurface.js";
 
 export type BlobContentEncoding = "utf8" | "base64";
 
@@ -21,6 +22,13 @@ export type BlobUploadConfig = {
   timeoutMs: number;
   maxResponseBytes: number;
   fileRoots: string[];
+};
+
+export type BlobDownloadConfig = {
+  /** Directories get_blob may write outputPath files into; empty disables outputPath. */
+  fileRoots: string[];
+  /** Why outputPath is disabled although download roots are configured. */
+  disabledReason?: string;
 };
 
 const DEFAULT_MAX_DECODED_BYTES = 25 * 1024 * 1024;
@@ -55,7 +63,8 @@ const CONTENT_TYPES_BY_EXTENSION: Record<string, string> = {
   ".webp": "image/webp",
   ".zip": "application/zip",
 };
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const NON_BASE64_CHARACTER = /[^A-Za-z0-9+/]/;
 
 type BlobUploadGraphQLResponse = {
   data?: {
@@ -69,6 +78,8 @@ type BlobUploadGraphQLResponse = {
 const DEFAULT_GET_BLOB_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_GET_BLOB_MAX_BYTES = 25 * 1024 * 1024;
 const GET_BLOB_TIMEOUT_MS = 30_000;
+const BLOB_PROTOCOL_PROBE_TIMEOUT_MS = 2_000;
+const MAX_BLOB_PROTOCOL_ERROR_BYTES = 4096;
 const AFFINE_BLOB_PREFIX = "affine://blob/";
 // Image types MCP clients render inline; anything else is returned as an embedded resource.
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -135,7 +146,7 @@ function parsePositiveInteger(
   return parsed;
 }
 
-function parseFileRoots(raw: string | undefined): string[] {
+function parseFileRoots(name: string, raw: string | undefined): string[] {
   if (raw === undefined || raw.trim() === "") {
     return [];
   }
@@ -145,16 +156,16 @@ function parseFileRoots(raw: string | undefined): string[] {
     .filter(Boolean)
     .map((entry) => {
       if (!path.isAbsolute(entry)) {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entries must be absolute paths. Received: ${entry}`);
+        throw new Error(`${name} entries must be absolute paths. Received: ${entry}`);
       }
       let resolved: string;
       try {
         resolved = realpathSync(entry);
       } catch {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entry does not exist: ${entry}`);
+        throw new Error(`${name} entry does not exist: ${entry}`);
       }
       if (!statSync(resolved).isDirectory()) {
-        throw new Error(`AFFINE_BLOB_UPLOAD_FILE_ROOTS entry must be a directory: ${entry}`);
+        throw new Error(`${name} entry must be a directory: ${entry}`);
       }
       return resolved;
     });
@@ -178,8 +189,32 @@ export function loadBlobUploadConfig(env: NodeJS.ProcessEnv = process.env): Blob
       env.AFFINE_BLOB_UPLOAD_RESPONSE_MAX_BYTES,
       DEFAULT_MAX_RESPONSE_BYTES,
     ),
-    fileRoots: parseFileRoots(env.AFFINE_BLOB_UPLOAD_FILE_ROOTS),
+    fileRoots: parseFileRoots("AFFINE_BLOB_UPLOAD_FILE_ROOTS", env.AFFINE_BLOB_UPLOAD_FILE_ROOTS),
   };
+}
+
+/** Applies the server's write restrictions without disabling inline reads. */
+export function loadBlobDownloadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  {
+    profile = "full",
+    disabledGroups,
+    oauthServiceWritesAllowed = true,
+  }: { profile?: ToolProfile; disabledGroups?: ReadonlySet<string>; oauthServiceWritesAllowed?: boolean } = {},
+): BlobDownloadConfig {
+  const roots = env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS;
+  if (!roots?.trim()) return { fileRoots: [] };
+  if (profile !== "full" && profile !== "compact") {
+    return { fileRoots: [], disabledReason: `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the ${profile} tool profile.` };
+  }
+  const disabledWriteGroup = ["write", "destructive", "blobs.write"].find((group) => disabledGroups?.has(group));
+  if (disabledWriteGroup) {
+    return { fileRoots: [], disabledReason: `The ${disabledWriteGroup} tool group is disabled.` };
+  }
+  if (!oauthServiceWritesAllowed) {
+    return { fileRoots: [], disabledReason: "File output in OAuth mode requires AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true." };
+  }
+  return { fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", roots) };
 }
 
 function assertWithinDecodedLimit(size: number, maxDecodedBytes: number): void {
@@ -200,19 +235,23 @@ export function decodeBlobContent(
   }
 
   const normalized = content.replace(/[ \t\r\n\f]/g, "");
-  if (!CANONICAL_BASE64.test(normalized)) {
+  const paddingBytes = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+  const dataEnd = normalized.length - paddingBytes;
+  if (normalized.length % 4 !== 0 || NON_BASE64_CHARACTER.test(normalized.slice(0, dataEnd))) {
     throw new Error("Blob content is not valid canonical Base64.");
   }
 
-  const paddingBytes = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0;
+  if (paddingBytes > 0) {
+    // Each padding byte represents two unused low bits in the final Base64 digit.
+    const lastDigit = BASE64_ALPHABET.indexOf(normalized.charAt(dataEnd - 1));
+    if (lastDigit % (1 << (paddingBytes * 2)) !== 0) {
+      throw new Error("Blob content is not valid canonical Base64.");
+    }
+  }
   const decodedSize = (normalized.length / 4) * 3 - paddingBytes;
   assertWithinDecodedLimit(decodedSize, maxDecodedBytes);
 
-  const decoded = Buffer.from(normalized, "base64");
-  if (decoded.toString("base64") !== normalized) {
-    throw new Error("Blob content is not valid canonical Base64.");
-  }
-  return decoded;
+  return Buffer.from(normalized, "base64");
 }
 
 export function guessContentType(filePath: string): string {
@@ -242,16 +281,17 @@ async function assertOpenedWithinRoots(
   handle: FileHandle,
   resolvedPath: string,
   fileRoots: string[],
+  outsideError: string = FILE_OUTSIDE_ROOTS_ERROR,
 ): Promise<void> {
   if (process.platform === "linux") {
     try {
       const openedPath = await realpath(`/proc/self/fd/${handle.fd}`);
       if (!fileRoots.some((root) => isWithinRoot(openedPath, root))) {
-        throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+        throw new Error(outsideError);
       }
       return;
     } catch (error) {
-      if (error instanceof Error && error.message === FILE_OUTSIDE_ROOTS_ERROR) {
+      if (error instanceof Error && error.message === outsideError) {
         throw error;
       }
       // procfs unavailable: fall through to the inode comparison.
@@ -262,11 +302,11 @@ async function assertOpenedWithinRoots(
   // repeated local directory swaps cannot be excluded by pathname checks.
   const currentPath = await realpath(resolvedPath).catch(() => null);
   if (!currentPath || !fileRoots.some((root) => isWithinRoot(currentPath, root))) {
-    throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+    throw new Error(outsideError);
   }
   const [opened, current] = await Promise.all([handle.stat(), stat(currentPath).catch(() => null)]);
   if (!current || opened.dev !== current.dev || opened.ino !== current.ino) {
-    throw new Error(FILE_OUTSIDE_ROOTS_ERROR);
+    throw new Error(outsideError);
   }
 }
 
@@ -325,7 +365,7 @@ export async function openUploadFile(
 
 /** Read exactly the checked length, rejecting truncation instead of hanging a
  * length-delimited multipart request. Growth is intentionally excluded. */
-export function createUploadFileStream(file: { handle: FileHandle; size: number }): Readable {
+export function createUploadFileStream(file: { handle: FileHandle; size: number }, hash?: Hash): Readable {
   return Readable.from((async function* () {
     let position = 0;
     while (position < file.size) {
@@ -335,9 +375,301 @@ export function createUploadFileStream(file: { handle: FileHandle; size: number 
         throw new Error("Upload file was truncated while being read. Keep upload files unchanged until the request finishes.");
       }
       position += bytesRead;
-      yield buffer.subarray(0, bytesRead);
+      const chunk = buffer.subarray(0, bytesRead);
+      hash?.update(chunk);
+      yield chunk;
     }
   })(), { objectMode: false });
+}
+
+const OUTPUT_OUTSIDE_ROOTS_ERROR = "outputPath is not a writable location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS.";
+
+function isAtOrWithinRoot(candidate: string, root: string): boolean {
+  return candidate === root || isWithinRoot(candidate, root);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+}
+
+export type BlobOutputTarget = {
+  /** Real path of the deepest existing directory, the root itself or inside it. */
+  baseDirectory: string;
+  /** Directory names to create below baseDirectory, outermost first. */
+  missingDirectories: string[];
+  filename: string;
+  /** Final file path: baseDirectory, missingDirectories and filename joined. */
+  path: string;
+  /** Whether something already exists at path (a regular file or a symlink). */
+  exists: boolean;
+};
+
+function validateOutputFilename(filename: string, fromKey: boolean): string {
+  if (!filename || filename === "." || filename === ".." || /[\/\\\0]/.test(filename)) {
+    throw new Error(fromKey
+      ? "The blob key cannot be used as a filename. Pass a file path, not a directory, as outputPath."
+      : "outputPath must end in a valid file name.");
+  }
+  return filename;
+}
+
+async function statBlobOutputSymlink(location: string, fileRoots: string[]) {
+  const resolved = await realpath(location).catch(() => null);
+  if (!resolved || !fileRoots.some((root) => isAtOrWithinRoot(resolved, root))) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+  const target = await stat(resolved).catch(() => null);
+  if (!target) throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  return target;
+}
+
+/**
+ * Resolves where get_blob may write outputPath without touching the disk.
+ * Only existing ancestors are resolved with realpath, so a symlinked
+ * directory cannot lead outside the roots; missing levels are created later,
+ * one at a time, by createBlobOutputDirectories. Errors for locations outside
+ * the roots are identical, so callers cannot probe the rest of the disk.
+ */
+export async function resolveBlobOutputTarget(
+  outputPath: string,
+  key: string,
+  fileRoots: string[],
+  disabledReason?: string,
+): Promise<BlobOutputTarget> {
+  if (fileRoots.length === 0) {
+    throw new Error(`outputPath downloads are disabled. ${disabledReason
+      ?? "Set AFFINE_BLOB_DOWNLOAD_FILE_ROOTS to the directories the server may write to."}`);
+  }
+  if (!path.isAbsolute(outputPath)) {
+    throw new Error("outputPath must be an absolute path.");
+  }
+  if (outputPath.split(/[\\/]+/).includes("..") || outputPath.includes("\0")) {
+    throw new Error("outputPath must not contain '..' segments or null bytes.");
+  }
+  const normalized = path.resolve(outputPath);
+  const directoryHint = /[\\/]$/.test(outputPath);
+  const leaf = await lstat(normalized).catch(() => null);
+  const existing = leaf?.isSymbolicLink() ? await statBlobOutputSymlink(normalized, fileRoots) : leaf;
+
+  let directory: string;
+  let filename: string;
+  const directoryTarget = existing?.isDirectory() || (directoryHint && !existing);
+  if (directoryTarget) {
+    directory = normalized;
+    filename = key;
+  } else if (directoryHint) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  } else {
+    directory = path.dirname(normalized);
+    filename = path.basename(normalized);
+  }
+
+  const missingDirectories: string[] = [];
+  let baseDirectory = directory;
+  let resolvedBase: string | null = null;
+  for (;;) {
+    try {
+      resolvedBase = await realpath(baseDirectory);
+      break;
+    } catch (error) {
+      const parent = path.dirname(baseDirectory);
+      if (errorCode(error) !== "ENOENT" || parent === baseDirectory) break;
+      missingDirectories.unshift(path.basename(baseDirectory));
+      baseDirectory = parent;
+    }
+  }
+  if (
+    !resolvedBase
+    || !fileRoots.some((root) => isAtOrWithinRoot(resolvedBase!, root))
+    || !(await stat(resolvedBase).catch(() => null))?.isDirectory()
+  ) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+  // Validate the name only after containment, so the error cannot reveal directories outside the roots.
+  validateOutputFilename(filename, Boolean(directoryTarget));
+
+  const finalPath = path.join(resolvedBase, ...missingDirectories, filename);
+  let exists = false;
+  if (missingDirectories.length === 0) {
+    const current = await lstat(finalPath).catch(() => null);
+    if (current) {
+      if (!current.isFile() && !current.isSymbolicLink()) {
+        throw new Error("outputPath exists and is not a regular file.");
+      }
+      if (current.isSymbolicLink() && directoryTarget) await statBlobOutputSymlink(finalPath, fileRoots);
+      exists = true;
+    }
+  }
+  return { baseDirectory: resolvedBase, missingDirectories, filename, path: finalPath, exists };
+}
+
+/** Creates the missing directories inside the root and returns the real target directory. */
+async function createBlobOutputDirectories(target: BlobOutputTarget, fileRoots: string[]): Promise<string> {
+  let directory = target.baseDirectory;
+  for (const name of target.missingDirectories) {
+    const next = path.join(directory, name);
+    try {
+      await mkdir(next, { mode: 0o700 });
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+    // Re-resolve each level: a directory swapped for a symlink must not lead outside.
+    const resolved = await realpath(next).catch(() => null);
+    if (!resolved || !fileRoots.some((root) => isAtOrWithinRoot(resolved, root))
+      || !(await stat(resolved).catch(() => null))?.isDirectory()) {
+      throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+    }
+    directory = resolved;
+  }
+  return directory;
+}
+
+function blobOutputQueueKey(destination: string): string {
+  // Keep equivalent names in one queue on case-insensitive and Unicode-normalizing volumes.
+  return destination.normalize("NFC").toLowerCase();
+}
+
+function blobOutputExists(destination: string): ToolFailure {
+  return new ToolFailure(
+    `outputPath already exists: ${destination}`,
+    "blob_output_exists",
+    "Pass overwrite: true to replace the file, or choose another outputPath.",
+  );
+}
+
+// Tail of the pending writes for each destination file in this process.
+const outputWrites = new Map<string, Promise<unknown>>();
+
+/** Runs writes to the same destination one after another, so publication and cleanup never overlap. */
+async function serializeOutputWrite<T>(
+  destination: string,
+  write: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const previous = outputWrites.get(destination) ?? Promise.resolve();
+  let abortWait: (() => void) | undefined;
+  const current = previous.then(() => {
+    if (abortWait) signal?.removeEventListener("abort", abortWait);
+    signal?.throwIfAborted();
+    return write();
+  });
+  // A timed-out caller leaves the queue in place until its predecessor and
+  // any in-flight file I/O have settled.
+  const tail: Promise<unknown> = current.catch(() => undefined).finally(() => {
+    if (outputWrites.get(destination) === tail) outputWrites.delete(destination);
+  });
+  outputWrites.set(destination, tail);
+  if (!signal) return current;
+  return Promise.race([
+    current,
+    new Promise<never>((_resolve, reject) => {
+      abortWait = () => reject(new Error("Blob download timed out."));
+      if (signal.aborted) abortWait();
+      else signal.addEventListener("abort", abortWait, { once: true });
+    }),
+  ]);
+}
+
+type BlobOutputOptions = { maxBytes: number; overwrite: boolean; fileRoots: string[]; signal?: AbortSignal };
+
+/**
+ * Streams a blob response into outputPath, enforcing maxBytes while reading
+ * and hashing the bytes that were written. Without overwrite the target is
+ * created exclusively; with overwrite the body goes to a sibling temporary file
+ * that replaces the target only once the download is complete. Any failure
+ * removes the file this call created and leaves an existing target untouched.
+ * Writes to one destination are serialized within the process, and cleanup
+ * removes a path only while it still names the file this call created.
+ */
+export async function writeBlobOutput(
+  response: { body: unknown; headers: { get(name: string): string | null } },
+  target: BlobOutputTarget,
+  options: BlobOutputOptions,
+): Promise<{ path: string; size: number; sha256: string }> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (Number.isFinite(declaredLength) && declaredLength > options.maxBytes) {
+      throw new Error(`Blob declared ${declaredLength} bytes; the configured limit is ${options.maxBytes} bytes.`);
+    }
+  }
+
+  const directory = await createBlobOutputDirectories(target, options.fileRoots);
+  const finalPath = path.join(directory, target.filename);
+  return serializeOutputWrite(
+    blobOutputQueueKey(finalPath),
+    () => streamBlobOutput(response, directory, finalPath, options),
+    options.signal,
+  );
+}
+
+async function streamBlobOutput(
+  response: { body: unknown },
+  directory: string,
+  finalPath: string,
+  options: BlobOutputOptions,
+): Promise<{ path: string; size: number; sha256: string }> {
+  options.signal?.throwIfAborted();
+  const writePath = options.overwrite
+    ? path.join(directory, `.affine-blob-${randomBytes(8).toString("hex")}.partial`)
+    : finalPath;
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      writePath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+  } catch (error) {
+    if (errorCode(error) === "EEXIST" && !options.overwrite) {
+      throw blobOutputExists(finalPath);
+    }
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+
+  let created = true;
+  // bigint keeps large device and inode numbers exact for the ownership check.
+  let owned: { dev: bigint; ino: bigint } | null = null;
+  try {
+    owned = await handle.stat({ bigint: true });
+    await assertOpenedWithinRoots(handle, writePath, options.fileRoots, OUTPUT_OUTSIDE_ROOTS_ERROR);
+    const hash = createHash("sha256");
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+        const buffer = Buffer.from(chunk);
+        size += buffer.length;
+        if (size > options.maxBytes) {
+          throw new Error(`Blob exceeded the configured limit of ${options.maxBytes} bytes.`);
+        }
+        hash.update(buffer);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset);
+          offset += bytesWritten;
+        }
+      }
+    }
+    await handle.close();
+    // The deadline may expire while the last write or close is pending; never publish after it.
+    if (options.signal?.aborted) {
+      throw new Error("Blob download timed out.");
+    }
+    if (writePath !== finalPath) {
+      await rename(writePath, finalPath);
+    }
+    created = false;
+    return { path: finalPath, size, sha256: hash.digest("hex") };
+  } finally {
+    await handle.close().catch(() => undefined);
+    if (created) {
+      // Remove the path only while it is still the file this call created.
+      const current = await lstat(writePath, { bigint: true }).catch(() => null);
+      if (current && owned && current.dev === owned.dev && current.ino === owned.ino) {
+        await unlink(writePath).catch(() => undefined);
+      }
+    }
+  }
 }
 
 function parseUploadResponse(body: string): BlobUploadGraphQLResponse {
@@ -386,21 +718,56 @@ function buildMultipartHeaders(
   };
 }
 
+async function requiresBlobSource(response: Response): Promise<boolean> {
+  if (response.status !== 403 || !response.headers.get("content-type")?.startsWith("application/json")) {
+    return false;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const body = await Promise.race([
+      readLimitedResponseBody(response, MAX_BLOB_PROTOCOL_ERROR_BYTES, "Blob error"),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), BLOB_PROTOCOL_PROBE_TIMEOUT_MS);
+      }),
+    ]);
+    if (body === null) {
+      cancelResponseBody(response);
+      return false;
+    }
+    const error = JSON.parse(body);
+    return error?.name === "UNSUPPORTED_CLIENT_VERSION"
+      && error.data?.requiredVersion === ">=0.27.0 (source-scoped blob protocol)";
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function registerBlobTools(
   server: McpServer,
   gql: GraphQLClient,
   uploadConfig: BlobUploadConfig = loadBlobUploadConfig(),
   defaults: { workspaceId?: string } = {},
+  downloadConfig: BlobDownloadConfig = loadBlobDownloadConfig(),
 ) {
   // GET BLOB
   const getBlobHandler = async ({
     workspaceId: requestedWorkspaceId,
     key: rawKey,
+    docId,
     maxBytes = DEFAULT_GET_BLOB_MAX_BYTES,
+    metadataOnly = false,
+    outputPath,
+    overwrite = false,
   }: {
     workspaceId?: string;
     key: string;
+    docId?: string;
     maxBytes?: number;
+    metadataOnly?: boolean;
+    outputPath?: string;
+    overwrite?: boolean;
   }) => {
     const workspaceId = requestedWorkspaceId || defaults.workspaceId;
     try {
@@ -413,7 +780,17 @@ export function registerBlobTools(
       if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_GET_BLOB_MAX_BYTES) {
         throw new Error(`maxBytes must be a positive integer no greater than ${MAX_GET_BLOB_MAX_BYTES}.`);
       }
-      const url = new URL(
+      if (overwrite && outputPath === undefined) {
+        throw new Error("overwrite requires outputPath.");
+      }
+      if (metadataOnly && outputPath !== undefined) {
+        throw new Error("metadataOnly cannot be used with outputPath.");
+      }
+      // Check the destination before downloading; it is created only after a successful response.
+      const target = outputPath === undefined
+        ? undefined
+        : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
+      let url = new URL(
         `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`,
       );
 
@@ -421,6 +798,12 @@ export function registerBlobTools(
       const timeout = setTimeout(() => controller.abort(), GET_BLOB_TIMEOUT_MS);
       let response: Response | undefined;
       try {
+        if (target?.exists && !overwrite) {
+          // Recheck under the write queue: an unfinished exclusive write may still be removed.
+          await serializeOutputWrite(blobOutputQueueKey(target.path), async () => {
+            if (await lstat(target.path).catch(() => null)) throw blobOutputExists(target.path);
+          }, controller.signal);
+        }
         // Bound authentication too. A late auth resolution must not start a request.
         const { headers } = await Promise.race([
           gql.getConnectionAuth(),
@@ -429,6 +812,21 @@ export function registerBlobTools(
           }),
         ]);
         response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
+        if (await requiresBlobSource(response)) {
+          if (!docId) {
+            throw new ToolFailure(
+              "This AFFiNE server requires the document that references the blob.",
+              "blob_source_required",
+              "Pass docId for a document you can read that contains the image or attachment.",
+            );
+          }
+          url = new URL(
+            `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/v1/${encodeURIComponent(key)}`,
+          );
+          url.searchParams.set("sourceType", "currentDoc");
+          url.searchParams.set("docId", docId);
+          response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
+        }
         // AFFiNE Cloud redirects to a pre-signed storage URL. Follow one hop and
         // send credentials only when the redirect stays on the AFFiNE origin.
         const location = response.status >= 300 && response.status < 400
@@ -457,13 +855,26 @@ export function registerBlobTools(
           throw new Error(`Blob download failed with HTTP ${response.status}.`);
         }
 
-        const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
         const contentType = (response.headers.get("content-type") || "application/octet-stream")
           .split(";")[0].trim().toLowerCase();
+        const metadata = { workspaceId, key, contentType };
+        if (target) {
+          const written = await writeBlobOutput(response, target, {
+            maxBytes,
+            overwrite,
+            fileRoots: downloadConfig.fileRoots,
+            signal: controller.signal,
+          });
+          return text({ ...metadata, ...written });
+        }
+        if (metadataOnly) {
+          const hash = createHash("sha256");
+          const size = await consumeLimitedResponseBody(response, maxBytes, "Blob", (chunk) => hash.update(chunk));
+          return text({ ...metadata, size, sha256: hash.digest("hex") });
+        }
+        const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
         const result = text({
-          workspaceId,
-          key,
-          contentType,
+          ...metadata,
           size: payload.length,
           sha256: createHash("sha256").update(payload).digest("hex"),
         });
@@ -492,7 +903,13 @@ export function registerBlobTools(
     } catch (error: any) {
       return toolError(error, {
         code: error instanceof ToolFailure ? error.code : "blob_read_failed",
-        data: { kind: "blob.read", status: "failed", workspaceId, key: rawKey },
+        data: {
+          kind: "blob.read",
+          status: "failed",
+          workspaceId,
+          key: rawKey,
+          ...(outputPath === undefined ? {} : { outputPath }),
+        },
       });
     }
   };
@@ -500,12 +917,21 @@ export function registerBlobTools(
     "get_blob",
     {
       title: "Get Blob",
-      description: "Download a blob from AFFiNE workspace storage, such as the file behind an image or attachment block. Images are returned as MCP image content; other files as an embedded base64 resource. Read-only.",
+      description: "Download a blob from AFFiNE workspace storage. Returns an MCP image or embedded base64 resource by default. Use metadataOnly to skip binary output, or outputPath to save it to a local file. Never changes AFFiNE.",
+      // Saving files changes the server host, and overwrite can replace a file, so
+      // the tool is advertised as read-only only while outputPath is disabled.
+      ...(downloadConfig.fileRoots.length > 0
+        ? { annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } }
+        : {}),
       inputSchema: {
         workspaceId: z.string().optional().describe("AFFiNE workspace id that owns the blob. Omit only when AFFINE_WORKSPACE_ID is configured."),
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
+        docId: z.string().min(1).optional().describe("Document containing the actual blob reference. Required by source-scoped AFFiNE downloads."),
         maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
           .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
+        metadataOnly: z.boolean().optional().describe("Return only type, size, and checksum. Streams the blob without returning binary content. Cannot be combined with outputPath."),
+        outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Requires file output to be allowed by the server and a location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
+        overwrite: z.boolean().optional().describe("Replace an existing file at outputPath. Defaults to false, which refuses to overwrite."),
       },
     },
     getBlobHandler as any
@@ -528,7 +954,6 @@ export function registerBlobTools(
     contentType?: string;
   }) => {
     let file: Awaited<ReturnType<typeof openUploadFile>> | undefined;
-    let fileBody: Readable | undefined;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), uploadConfig.timeoutMs);
     try {
@@ -557,84 +982,91 @@ export function registerBlobTools(
         }),
       ]);
 
-      const form = new FormData();
-      form.append("operations", JSON.stringify({
-        query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
-          setBlob(workspaceId: $workspaceId, blob: $blob)
-        }`,
-        variables: {
-          workspaceId,
-          blob: null
-        }
-      }));
-      form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
-      if (file) {
-        // knownLength keeps the request length-delimited instead of chunked, and
-        // the stream is bounded so a file growing after fstat cannot exceed it.
-        fileBody = file.size === 0 ? undefined : createUploadFileStream(file);
-        form.append("0", fileBody ?? Buffer.alloc(0), {
-          filename: safeFilename,
+      const upload = async (filename: string, firstFileHash?: Hash): Promise<string | null> => {
+        controller.signal.throwIfAborted();
+        const form = new FormData();
+        form.append("operations", JSON.stringify({
+          query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
+            setBlob(workspaceId: $workspaceId, blob: $blob)
+          }`,
+          variables: { workspaceId, blob: null },
+        }));
+        form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
+        // Bound file reads to the length checked on the open descriptor.
+        const fileBody = file?.size ? createUploadFileStream(file, firstFileHash) : undefined;
+        form.append("0", fileBody ?? payload ?? Buffer.alloc(0), {
+          filename,
           contentType: mime,
-          knownLength: file.size,
+          knownLength: file?.size,
         });
-      } else {
-        form.append("0", payload!, { filename: safeFilename, contentType: mime });
-      }
 
-      const requestHeaders = buildMultipartHeaders(headers, form.getHeaders());
-
-      try {
-        const response = await fetch(endpoint, {
-          method: "POST",
-          headers: requestHeaders,
-          body: form as any,
-          signal: controller.signal,
-        });
-        const responseBody = await readLimitedResponseBody(
-          response,
-          uploadConfig.maxResponseBytes,
-          "Blob upload response",
-        );
-        let result: BlobUploadGraphQLResponse;
         try {
-          result = parseUploadResponse(responseBody);
-        } catch (error) {
-          if (!response.ok) {
-            throw new Error(`Blob upload failed with HTTP ${response.status}.`);
+          const response = await fetch(endpoint, {
+            method: "POST",
+            headers: buildMultipartHeaders(headers, form.getHeaders()),
+            body: form as any,
+            signal: controller.signal,
+          });
+          const responseBody = await readLimitedResponseBody(
+            response,
+            uploadConfig.maxResponseBytes,
+            "Blob upload response",
+          );
+          let result: BlobUploadGraphQLResponse;
+          try {
+            result = parseUploadResponse(responseBody);
+          } catch (error) {
+            if (!response.ok) {
+              throw new Error(`Blob upload failed with HTTP ${response.status}.`);
+            }
+            throw error;
           }
-          throw error;
-        }
 
-        const graphQLError = firstGraphQLError(result);
-        if (!response.ok) {
-          const detail = graphQLError ? `: ${graphQLError}` : "";
-          throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
+          const graphQLError = firstGraphQLError(result);
+          if (!response.ok) {
+            const detail = graphQLError ? `: ${graphQLError}` : "";
+            throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
+          }
+          const blobKey = result.data?.setBlob;
+          if (graphQLError) {
+            if (graphQLError === "Blob key mismatch" && result.errors?.length === 1
+              && blobKey == null && (!fileBody || fileBody.readableEnded)) {
+              return null;
+            }
+            throw new Error(graphQLError);
+          }
+          if (typeof blobKey !== "string" || !blobKey.trim()) {
+            throw new Error("Upload succeeded but no blob key was returned.");
+          }
+          return blobKey;
+        } finally {
+          fileBody?.destroy();
         }
-        if (graphQLError) {
-          throw new Error(graphQLError);
-        }
-        const blobKey = result.data?.setBlob;
-        if (typeof blobKey !== "string" || !blobKey.trim()) {
-          throw new Error("Upload succeeded but no blob key was returned.");
-        }
+      };
 
-        return text({
-          id: blobKey,
-          key: blobKey,
-          workspaceId,
-          filename: safeFilename,
-          contentType: mime,
-          source: file ? "file" : "content",
-          ...(file ? {} : { encoding }),
-          size: file ? file.size : payload!.length,
-          uploadedAt: new Date().toISOString()
-        });
-      } catch (error: any) {
-        if (controller.signal.aborted) {
-          throw new BlobUploadTimeoutError(uploadConfig.timeoutMs);
+      const hash = file ? createHash("sha256") : undefined;
+      let blobKey = await upload(safeFilename, hash);
+      if (blobKey === null) {
+        // Newer AFFiNE uses the multipart filename as a content-addressed key.
+        // Retry only its explicit rejection, keeping legacy server keys intact.
+        const key = (hash ?? createHash("sha256").update(payload!)).digest("base64url");
+        if (key === safeFilename) throw new Error("Blob key mismatch");
+        blobKey = await upload(key);
+        if (blobKey !== key) {
+          throw new Error("Blob key mismatch");
         }
-        throw error;
       }
+      return text({
+        id: blobKey,
+        key: blobKey,
+        workspaceId,
+        filename: safeFilename,
+        contentType: mime,
+        source: file ? "file" : "content",
+        ...(file ? {} : { encoding }),
+        size: file ? file.size : payload!.length,
+        uploadedAt: new Date().toISOString(),
+      });
     } catch (error: any) {
       if (controller.signal.aborted) error = new BlobUploadTimeoutError(uploadConfig.timeoutMs);
       return toolError(error, {
@@ -651,7 +1083,6 @@ export function registerBlobTools(
       });
     } finally {
       clearTimeout(timeout);
-      fileBody?.destroy();
       await file?.handle.close();
     }
   };

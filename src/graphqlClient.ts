@@ -81,6 +81,10 @@ function sanitizeErrorBody(s: string, max = 200): string {
   return stripped.length > max ? stripped.slice(0, max) + "..." : stripped;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export class GraphQLClient {
   private readonly baseHeaders: Record<string, string>;
   private readonly authProvider?: () => Promise<AuthSnapshot>;
@@ -263,15 +267,26 @@ export class GraphQLClient {
       );
     }
 
-    let json: any;
+    let json: unknown;
     try {
       json = JSON.parse(body);
     } catch {
       throw new Error("GraphQL endpoint returned invalid JSON.");
     }
-    if (json.errors) {
-      const msg = json.errors.map((e: any) => e.message).join("; ");
-      const codes = json.errors.map((e: any) => e.extensions?.code || e.extensions?.name || e.name || "").join(" ");
+    if (!isRecord(json)) {
+      throw new Error("GraphQL endpoint returned an invalid response object.");
+    }
+    const errors: unknown = json.errors ?? [];
+    if (!Array.isArray(errors) || !errors.every(error => isRecord(error) && typeof error.message === "string")) {
+      throw new Error("GraphQL endpoint returned invalid errors.");
+    }
+    if (errors.length > 0) {
+      const msg = errors.map(error => error.message).join("; ");
+      const codes = errors.map(error => {
+        const extensions = isRecord(error.extensions) ? error.extensions : {};
+        return [extensions.code, extensions.name, error.name]
+          .find(value => typeof value === "string" && value !== "");
+      }).join(" ");
       const message = `GraphQL error: ${sanitizeErrorBody(msg)}`;
       if (/UNAUTHENTICATED|AUTHENTICATION_REQUIRED|SESSION_EXPIRED|INVALID_TOKEN/i.test(codes)) {
         throw new ToolFailure(message, "auth_required");
@@ -280,6 +295,9 @@ export class GraphQLClient {
         throw new ToolFailure(message, "access_denied");
       }
       throw new Error(message);
+    }
+    if (json.data !== null && !isRecord(json.data)) {
+      throw new Error("GraphQL endpoint returned missing or invalid data.");
     }
     return json.data as T;
   }

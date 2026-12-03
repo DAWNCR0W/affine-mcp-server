@@ -37,6 +37,7 @@ type QueueEntry = {
   operation: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
+  deadline: number;
   signal?: AbortSignal;
   timer?: ReturnType<typeof setTimeout>;
   abortListener?: () => void;
@@ -110,6 +111,7 @@ export class WriteCoordinator {
         operation,
         resolve: value => resolve(value as T),
         reject,
+        deadline: performance.now() + this.maxWaitMs,
         signal,
       };
       scopeState.queue.push(entry);
@@ -142,9 +144,13 @@ export class WriteCoordinator {
   }
 
   private startNext(scope: string, state: ScopeState): void {
-    const entry = state.queue.shift();
-    if (entry) {
+    for (let entry = state.queue.shift(); entry; entry = state.queue.shift()) {
       this.clearWait(entry);
+      // The previous operation can settle before an overdue timer callback runs.
+      if (performance.now() >= entry.deadline) {
+        entry.reject(this.queueError("WRITE_QUEUE_TIMEOUT", scope));
+        continue;
+      }
       void this.executeQueued(scope, state, entry);
       return;
     }

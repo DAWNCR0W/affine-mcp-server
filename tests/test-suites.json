@@ -212,6 +212,9 @@
       "test-database-view-live.mjs"
     ],
     "comprehensive": [
+      "test-database-batch-safety.mjs",
+      "test-database-mutations.mjs",
+      "test-table-structure.mjs",
       "test-blob-live.mjs",
       "test-concurrent-writes.mjs",
       "test-surface-batch.mjs",

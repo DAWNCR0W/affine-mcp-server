@@ -1,11 +1,13 @@
 import './require-destructive-test-safety.mjs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { z } from 'zod/v3';
 import * as Y from 'yjs';
 import { coordinateTool, staleDocumentRevision } from '../dist/toolCoordination.js';
-import { documentRevision, isDocumentRegistered } from '../dist/util/documentRevision.js';
+import { documentMutationRevision, documentRevision, isDocumentRegistered } from '../dist/util/documentRevision.js';
+import { DocumentMutation } from '../dist/util/documentMutation.js';
 import { withToolErrors } from '../dist/util/mcp.js';
 import { loadDoc, pushPageDocUpdate } from '../dist/ws.js';
 import { toolOutputSchemaFor } from '../dist/toolOutputSchemas.js';
@@ -89,6 +91,40 @@ function trackedRevisionSocket(snapshots, rootErrors = []) {
   };
 }
 
+test('revision ignores nested object key order while accepting matching legacy hashes', () => {
+  const fixture = revisionSnapshots();
+  const original = new Y.Doc();
+  const reordered = new Y.Doc();
+  original.clientID = reordered.clientID = 42;
+  const originalLink = { type: 'LinkedPage', pageId: 'target' };
+  const reorderedLink = { pageId: 'target', type: 'LinkedPage' };
+  for (const [doc, link] of [[original, originalLink], [reordered, reorderedLink]]) {
+    doc.getText('rich').insert(0, ' ', { reference: link });
+    doc.getMap('metadata').set('references', [link]);
+  }
+
+  const snapshot = Y.encodeStateAsUpdate(original);
+  assert.notDeepEqual(Y.encodeStateAsUpdate(reordered), snapshot);
+  assert.equal(documentRevision(reordered), documentRevision(original));
+  assert.equal(documentMutationRevision(reordered), documentRevision(original));
+  assert.deepEqual(Object.keys(originalLink), ['type', 'pageId'], 'fingerprinting must not mutate rich-text objects');
+
+  const legacy = createHash('sha256').update('registered\0').update(snapshot).digest('hex');
+  const mutation = new DocumentMutation('workspace', 'doc', legacy);
+  try {
+    mutation.observeRegistration(fixture.workspaceSnapshot);
+    mutation.observeSnapshot(Buffer.from(snapshot).toString('base64'));
+    assert.equal(mutation.revision, documentRevision(original));
+    original.getText('rich').delete(0, 1);
+    assert.throws(() => mutation.observeSnapshot(Buffer.from(Y.encodeStateAsUpdate(original)).toString('base64')), /changed/);
+  } finally {
+    mutation.destroy();
+    fixture.dispose();
+    original.destroy();
+    reordered.destroy();
+  }
+});
+
 test('revision is stable across snapshot reloads and detects deletion-only changes', () => {
   const doc = new Y.Doc();
   doc.getText('text').insert(0, 'original');
@@ -105,6 +141,39 @@ test('revision is stable across snapshot reloads and detects deletion-only chang
   Y.applyUpdate(deletedCopy, Y.encodeStateAsUpdate(copy));
   assert.equal(documentRevision(deletedCopy), documentRevision(copy));
   for (const d of [doc, copy, deletedCopy]) d.destroy();
+});
+
+test('revisions include inserts and deletes awaiting earlier updates', t => {
+  const source = new Y.Doc();
+  const pendingInsert = new Y.Doc();
+  const pendingDelete = new Y.Doc();
+  t.after(() => {
+    for (const doc of [source, pendingInsert, pendingDelete]) doc.destroy();
+  });
+
+  const body = source.getText('body');
+  body.insert(0, 'First');
+  const initialUpdate = Y.encodeStateAsUpdate(source);
+  const initialVector = Y.encodeStateVector(source);
+  body.insert(5, ' later');
+  const laterInsert = Y.encodeStateAsUpdate(source, initialVector);
+  const beforeDelete = Y.encodeStateVector(source);
+  body.delete(0, 5);
+  const laterDelete = Y.encodeStateAsUpdate(source, beforeDelete);
+
+  const emptyRevision = documentRevision(pendingInsert);
+  Y.applyUpdate(pendingInsert, laterInsert);
+  Y.applyUpdate(pendingDelete, laterDelete);
+  assert.notEqual(documentRevision(pendingInsert), emptyRevision, 'pending insert changes the revision');
+  assert.notEqual(documentRevision(pendingDelete), emptyRevision, 'pending delete changes the revision');
+  for (const doc of [pendingInsert, pendingDelete]) {
+    assert.equal(documentMutationRevision(doc), documentRevision(doc), 'reloading preserves the pending revision');
+  }
+
+  Y.applyUpdate(pendingInsert, initialUpdate);
+  Y.applyUpdate(pendingDelete, initialUpdate);
+  assert.equal(pendingInsert.getText('body').toString(), 'First later');
+  assert.equal(pendingDelete.getText('body').toString(), '');
 });
 
 test('registration detection follows the workspace page entry through deletion', () => {

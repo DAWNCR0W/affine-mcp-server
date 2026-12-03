@@ -246,6 +246,33 @@ test('production creator and icon subdocument writes omit unrelated historical d
   properties.destroy(); icons.destroy();
 });
 
+test('setting the same explorer icon or clearing an absent icon skips the write', async () => {
+  const icons = new Y.Doc();
+  try {
+    const workspaceId = 'workspace';
+    const key = 'doc:page';
+    const { socket, updates } = singleDocSocket(icons, explorerIconDocId(workspaceId));
+    const icon = { type: 'affine-icon', name: 'FlagPanel', color: 'red' };
+
+    assert.deepEqual(await setExplorerIcon(socket, workspaceId, key, null), { key, icon: null });
+    assert.equal(icons.share.has(key), false);
+    assert.equal(updates.length, 0);
+
+    await setExplorerIcon(socket, workspaceId, key, icon);
+    await setExplorerIcon(socket, workspaceId, key, { color: 'red', name: 'FlagPanel', type: 'affine-icon' });
+    assert.equal(updates.length, 1);
+    assert.deepEqual(icons.getMap(key).get('icon'), icon);
+
+    await setExplorerIcon(socket, workspaceId, key, null);
+    await setExplorerIcon(socket, workspaceId, key, null);
+    assert.equal(updates.length, 2);
+    assert.equal(icons.getMap(key).get('id'), key);
+    assert.equal(icons.getMap(key).has('icon'), false);
+  } finally {
+    icons.destroy();
+  }
+});
+
 test('production trash and restore retain canonical metadata without resending root history', async () => {
   const root = copy(historical);
   const { socket, updates } = singleDocSocket(root, 'workspace');
@@ -271,4 +298,27 @@ test('production organize link writes use deltas rather than full folder snapsho
   assert(updates[0].length < 500);
   assert.equal(folders.getMap('history').get('value'), 1200);
   folders.destroy();
+});
+
+test('organize links append after the largest fractional index in ASCII order', async () => {
+  const folders = new Y.Doc();
+  try {
+    const records = [
+      { id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' },
+      { id: 'uppercase', type: 'doc', data: 'docA', parentId: 'folder', index: 'aZ' },
+      { id: 'lowercase', type: 'doc', data: 'docB', parentId: 'folder', index: 'aa' },
+      { id: 'other-root', type: 'folder', data: 'Other', parentId: null, index: 'az' },
+    ];
+    for (const record of records) {
+      for (const [key, value] of Object.entries(record)) folders.getMap(record.id).set(key, value);
+    }
+    const { socket } = singleDocSocket(folders, 'db$workspace$folders');
+    const added = await addOrganizeLinkToFolder(socket, 'workspace', {
+      folderId: 'folder', type: 'doc', targetId: 'docC',
+    });
+    assert.match(added.index, /^ab0/, 'append after aa, even though aZ sorts later in locale order');
+    assert.equal(folders.getMap(added.id).get('index'), added.index);
+  } finally {
+    folders.destroy();
+  }
 });

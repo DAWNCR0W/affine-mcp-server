@@ -126,7 +126,7 @@ export const ALL_TOOLS = [
 ] as const;
 
 export type ToolName = typeof ALL_TOOLS[number];
-type ToolProfile = "full" | "read_only" | "core" | "authoring";
+export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring";
 type ToolAnnotations = {
   readOnlyHint: boolean;
   destructiveHint: boolean;
@@ -175,7 +175,7 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
   create_workspace_blueprint: ["organize", "organize.folders", "organize.write", "experimental", "write"],
   current_user: ["users", "users.read", "read"],
   delete_blob: ["blobs", "blobs.write", "destructive", "write"],
-  delete_block: ["docs", "docs.edgeless", "docs.write", "destructive", "write"],
+  delete_block: ["docs", "docs.write", "destructive", "write"],
   delete_collection: ["organize", "organize.collections", "organize.write", "destructive", "write"],
   delete_comment: ["comments", "comments.write", "destructive", "write"],
   delete_custom_property: ["docs", "docs.properties", "docs.write", "destructive", "write"],
@@ -254,8 +254,8 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
   delete_table_row: ["docs", "docs.table", "docs.write", "destructive", "write"],
   insert_table_column: ["docs", "docs.table", "docs.write", "write"],
   add_table_rows: ["docs", "docs.table", "docs.write", "write"],
-  update_table_cell: ["docs", "docs.write", "write"],
-  update_table_column_widths: ["docs", "docs.write", "write"],
+  update_table_cell: ["docs", "docs.table", "docs.write", "write"],
+  update_table_column_widths: ["docs", "docs.table", "docs.write", "write"],
   update_workspace: ["workspaces", "workspaces.write", "admin", "write"],
   upload_blob: ["blobs", "blobs.write", "write"],
   get_blob: ["blobs", "blobs.read", "read"],
@@ -351,13 +351,21 @@ const AUTHORING_EXCLUDED_GROUPS = new Set([
   "experimental",
 ]);
 
+const COMPACT_EXCLUDED_TOOLS = new Set<ToolName>([
+  "add_database_row",
+  "add_surface_element",
+  "update_block",
+  "update_database_row",
+  "update_surface_element",
+]);
+
 const IDEMPOTENT_WRITE_TOOLS = new Set<ToolName>([
   "restore_doc",
   "set_doc_journal",
   "trash_doc",
 ]);
 
-const KNOWN_PROFILES = new Set<ToolProfile>(["full", "read_only", "core", "authoring"]);
+const KNOWN_PROFILES = new Set<ToolProfile>(["full", "compact", "read_only", "core", "authoring"]);
 const KNOWN_TOOLS = new Set<string>(ALL_TOOLS);
 const KNOWN_GROUPS = new Set<string>(Object.values(TOOL_GROUPS).flat());
 
@@ -400,6 +408,9 @@ function normalizeProfile(raw: string | undefined): ToolProfile | null {
 function profileAllowsTool(profile: ToolProfile, toolName: ToolName): boolean {
   if (profile === "full") {
     return true;
+  }
+  if (profile === "compact") {
+    return !COMPACT_EXCLUDED_TOOLS.has(toolName);
   }
   if (profile === "read_only") {
     return READ_ONLY_TOOLS.has(toolName);

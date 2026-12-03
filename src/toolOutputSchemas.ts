@@ -1,7 +1,7 @@
 import { z, type ZodType } from "zod/v4";
 
 import { type ToolName } from "./toolSurface.js";
-import { WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
+import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
 type FieldKind =
   | "string"
@@ -59,7 +59,7 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
 const OUTPUT_SPECS = {
   add_mindmap_node: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   create_mindmap: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
-  get_mindmap: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" })),
+  get_mindmap: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" }), { offset: "number", limit: "number", hasMore: "boolean", nextOffset: "nullableNumber" }),
   reparent_mindmap_node: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   set_mindmap_layout: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   set_mindmap_lock: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
@@ -124,7 +124,7 @@ const OUTPUT_SPECS = {
   list_children: spec({ docId: "string", count: "number", children: "unknownArray" }, true),
   list_collections: spec({ items: "unknownArray" }),
   list_comments: spec({ totalCount: "number", pageInfo: "object", edges: "unknownArray" }),
-  list_doc_properties: { ...spec({ workspaceId: "string", docId: "string", definitions: "unknownArray", properties: "unknownArray", orphanValues: "unknownArray" }), optionalFields: { legacy: "object" } },
+  list_doc_properties: { ...spec({ workspaceId: "string", docId: "string", definitions: "unknownArray", properties: "unknownArray", orphanValues: "unknownArray" }), optionalFields: { legacy: "object", legacyUnavailable: "boolean" } },
   list_docs: spec({ totalCount: "number", pageInfo: "object", edges: "unknownArray" }),
   list_docs_by_tag: spec({ workspaceId: "string", tag: "string", ignoreCase: "boolean", totalDocs: "number", docs: "unknownArray" }),
   list_histories: spec({ items: "unknownArray" }),
@@ -179,7 +179,7 @@ const OUTPUT_SPECS = {
   update_table_cell: spec({ updated: "boolean", blockId: "string", row: "number", column: "number", rowId: "string", columnId: "string", previous: "object", cell: "object", revision: "string" }),
   update_table_column_widths: spec({ updated: "boolean", blockId: "string", rowCount: "number", columnCount: "number", columnIds: "stringArray", changedColumns: "unknownArray", previous: "object", table: "object", revision: "string" }),
   update_workspace: fallible(spec({ kind: "string", ok: "boolean", workspaceId: "string", id: "string", error: "string" }, true, ["kind", "ok"])),
-  get_blob: fallible(spec({ workspaceId: "string", key: "string", contentType: "string", size: "number", sha256: "string", error: "string" }, true, ["key"])),
+  get_blob: fallible(spec({ workspaceId: "string", key: "string", contentType: "string", size: "number", sha256: "string", path: "string", error: "string" }, true, ["key"])),
   upload_blob: fallible(spec({ id: "string", key: "string", workspaceId: "string", filename: "string", contentType: "string", source: "string", encoding: "string", size: "number", uploadedAt: "string", error: "string" }, true, ["id", "key"])),
 } satisfies Record<ToolName, OutputSpec>;
 
@@ -210,7 +210,7 @@ function fieldSchema(kind: FieldKind): ZodType {
       blockId: z.string(),
       updated: z.boolean(),
       changed: z.array(z.string()),
-      previous: z.record(z.string(), z.unknown()),
+      previous: z.record(z.string(), z.unknown()).optional(),
       block: z.record(z.string(), z.unknown()),
     }).passthrough());
     case "workspaceArray": return z.array(z.object({
@@ -286,7 +286,17 @@ function createToolOutputSchema(name: string) {
   }).passthrough();
   let alternatives;
   let advertisedBranches;
-  if (name === "delete_doc") {
+  if (name === "get_capabilities") {
+    const summary = z.object({
+      server: z.object({
+        profile: z.string(),
+        enabledCount: z.number().int().nonnegative(),
+        supportedCount: z.number().int().nonnegative(),
+      }).strict(),
+    }).strict();
+    advertisedBranches = [success, summary, error];
+    alternatives = z.union(advertisedBranches);
+  } else if (name === "delete_doc") {
     const verifiedDeletion = success.extend({
       status: z.enum(["deleted", "already_absent"]),
       contentAbsenceVerified: z.literal(true),
@@ -301,7 +311,7 @@ function createToolOutputSchema(name: string) {
     advertisedBranches = [verifiedDeletion, partialDeletion, deletionError];
     alternatives = z.union(advertisedBranches);
   } else if (WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])) {
-    const idField = name === "delete_block" ? "deletedIds" : name === "append_markdown" ? "blockIds" : "blockId";
+    const idField = minimalWriteResponseIdField(name);
     const minimal = z.object({
       ok: z.literal(true),
       [idField]: idField === "blockId" ? z.string() : z.array(z.string()),
@@ -314,7 +324,7 @@ function createToolOutputSchema(name: string) {
       delete afterShape.fromIndex;
     }
     const after = z.object(afterShape).passthrough();
-    advertisedBranches = [success, after, minimal, error];
+    advertisedBranches = name === "update_blocks" ? [success, minimal, error] : [success, after, minimal, error];
     alternatives = z.union(advertisedBranches);
   } else {
     advertisedBranches = [success, error];
@@ -324,7 +334,7 @@ function createToolOutputSchema(name: string) {
   // advertises the same branches to clients. Root properties already type every field.
   const anyOf = advertisedBranches.map(branch => {
     const json = z.toJSONSchema(branch);
-    return name === "delete_doc" || WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])
+    return name === "get_capabilities" || name === "delete_doc" || WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])
       ? { required: json.required, properties: json.properties, additionalProperties: json.additionalProperties }
       : { required: json.required, properties: { ok: json.properties?.ok } };
   });

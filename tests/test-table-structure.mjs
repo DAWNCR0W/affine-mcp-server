@@ -191,7 +191,7 @@ try {
 
   const objectId = "object-table";
   const objectTable = seedBlock(objectId, "affine:table");
-  objectTable.set("prop:rows", { header: { rowId: "header", order: "r0000" } });
+  objectTable.set("prop:rows", { header: { rowId: "header", order: "r0000", legacyMetadata: "preserved" } });
   objectTable.set("prop:columns", { column: { columnId: "column", order: "c0000", width: 240 } });
   objectTable.set("prop:cells", { "header:column": { text: "Heading" } });
   const batch = await call("add_table_rows", { blockId: objectId, rows: [["First"], ["Second"]] });
@@ -199,6 +199,7 @@ try {
   const objectSnapshot = (await call("read_doc", { blockIds: [objectId] })).blocks[0];
   assert.deepEqual(objectSnapshot.tableData, [["Heading"], ["First"], ["Second"]]);
   assert.deepEqual(objectSnapshot.tableColumnWidths, [240]);
+  assert.equal(objectTable.get("prop:rows").header.legacyMetadata, "preserved");
   const blank = await call("add_table_rows", { blockId: objectId, index: 1 });
   assert.equal(blank.added, 1);
   assert.equal(blank.index, 1);

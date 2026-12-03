@@ -97,11 +97,13 @@ export function encloseBounds(
     maxX = Math.max(maxX, c.x + c.w);
     maxY = Math.max(maxY, c.y + c.h);
   }
+  const x = Math.floor(minX - padding);
+  const y = Math.floor(minY - padding - titleBand);
   return {
-    x: Math.floor(minX - padding),
-    y: Math.floor(minY - padding - titleBand),
-    w: Math.max(1, Math.ceil(maxX - minX + padding * 2)),
-    h: Math.max(1, Math.ceil(maxY - minY + padding * 2 + titleBand)),
+    x,
+    y,
+    w: Math.max(1, Math.ceil(maxX + padding) - x),
+    h: Math.max(1, Math.ceil(maxY + padding) - y),
   };
 }
 
@@ -127,11 +129,13 @@ export function parseXywhString(
   value: unknown
 ): { x: number; y: number; width: number; height: number } | null {
   if (typeof value !== "string") return null;
-  const m = value.match(
-    /^\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*$/
-  );
-  if (!m) return null;
-  return { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) };
+  const tuple = value.trim();
+  if (!tuple.startsWith("[") || !tuple.endsWith("]")) return null;
+  const parts = tuple.slice(1, -1).split(",").map(part => part.trim());
+  if (parts.length !== 4 || parts.some(part => !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(part))) return null;
+  const [x, y, width, height] = parts.map(Number);
+  if (![x, y, width, height].every(Number.isFinite)) return null;
+  return { x, y, width, height };
 }
 
 /** Inverse of `parseXywhString`. */

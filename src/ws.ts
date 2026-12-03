@@ -4,6 +4,7 @@ import { io, Socket } from "socket.io-client";
 import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
 import { ToolFailure } from "./util/mcp.js";
+import { readLimitedResponseBody } from "./util/httpResponse.js";
 import { activeDocumentMutation } from "./util/documentMutation.js";
 
 export type WorkspaceSocket = Socket<any, any>;
@@ -35,6 +36,7 @@ function joinSettings(mode: JoinMode, hint?: string): JoinSettings {
 // Discovery is optional and must not consume the socket's connection budget.
 // The default allows a fresh TLS round trip through a CDN or reverse proxy.
 const DEFAULT_INFO_TIMEOUT_MS = 2000;
+const MAX_INFO_RESPONSE_BYTES = 64 * 1024;
 function infoTimeoutMs(): number {
   const configured = Number(process.env.AFFINE_WS_INFO_TIMEOUT_MS);
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_INFO_TIMEOUT_MS;
@@ -86,8 +88,12 @@ async function detectJoinMode(wsUrl: string, headers: Record<string, string>): P
     let compatibility: unknown;
     try {
       const response = await fetch(url, { headers, signal: AbortSignal.timeout(infoTimeoutMs()), redirect: 'error' });
-      if (response.ok) compatibility = (await response.json() as { compatibility?: unknown }).compatibility;
-      else await response.body?.cancel();
+      if (response.ok) {
+        const body = await readLimitedResponseBody(response, MAX_INFO_RESPONSE_BYTES, 'AFFiNE /info response');
+        compatibility = (JSON.parse(body) as { compatibility?: unknown }).compatibility;
+      } else {
+        await response.body?.cancel();
+      }
     } catch {
       // Older servers and proxies may not expose /info. Never follow redirects.
     }

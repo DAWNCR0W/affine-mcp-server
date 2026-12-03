@@ -14,18 +14,18 @@ export function text(data: unknown) {
   }
 
   if (data !== null && typeof data === "object" && !Array.isArray(data)) {
-    const structuredContent = cloneJsonValue(data);
+    const serialized = JSON.stringify(data);
     return {
-      content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }],
-      structuredContent,
+      content: [{ type: "text" as const, text: serialized }],
+      structuredContent: JSON.parse(serialized) as object,
     };
   }
 
   if (Array.isArray(data)) {
-    const items = cloneJsonValue(data);
+    const serialized = JSON.stringify(data);
     return {
-      content: [{ type: "text" as const, text: JSON.stringify(items) }],
-      structuredContent: { items },
+      content: [{ type: "text" as const, text: serialized }],
+      structuredContent: { items: JSON.parse(serialized) as unknown[] },
     };
   }
 

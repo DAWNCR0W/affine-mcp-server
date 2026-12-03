@@ -21,6 +21,9 @@ import { requireMatchingConfirmation } from "../util/inputSchemas.js";
 
 type WorkspaceRecord = Record<string, unknown> & { id: string };
 type WorkspaceProfileStatus = "available" | "unavailable" | "skipped";
+const includeWorkspaceProfile = z.boolean().optional().default(true).describe(
+  "Load the workspace name and avatar reference from realtime metadata. Set false for a faster GraphQL-only response.",
+);
 
 type WorkspaceSummary = WorkspaceRecord & {
   name: string | null;
@@ -254,16 +257,14 @@ export function registerWorkspaceTools(
       title: "List Workspaces",
       description: "List available AFFiNE workspaces with best-effort profile metadata and direct URLs",
       inputSchema: {
-        includeProfile: z.boolean().optional().default(true).describe(
-          "Load workspace names and avatar references from realtime metadata. Set false for a faster GraphQL-only response.",
-        ),
+        includeProfile: includeWorkspaceProfile,
       },
     },
     listWorkspacesHandler as any
   );
 
   // GET WORKSPACE
-  const getWorkspaceHandler = async ({ id }: { id: string }) => {
+  const getWorkspaceHandler = async ({ id, includeProfile = true }: { id: string; includeProfile?: boolean }) => {
     try {
       const query = `query GetWorkspace($id: String!) { 
         workspace(id: $id) { 
@@ -281,7 +282,7 @@ export function registerWorkspaceTools(
       if (!data.workspace || typeof data.workspace !== "object") {
         return text(data.workspace);
       }
-      const [workspace] = await enrichWorkspaceProfiles(gql, [data.workspace], true, dependencies);
+      const [workspace] = await enrichWorkspaceProfiles(gql, [data.workspace], includeProfile, dependencies);
       return text(workspace);
     } catch (error: any) {
       return toolError(error, { code: "workspace_get_failed" });
@@ -293,9 +294,10 @@ export function registerWorkspaceTools(
     {
       title: "Get Workspace",
       description: "Get workspace details with best-effort profile metadata and a direct URL",
-      inputSchema: { 
-        id: z.string().describe("Workspace ID") 
-      }
+      inputSchema: {
+        id: z.string().describe("Workspace ID"),
+        includeProfile: includeWorkspaceProfile,
+      },
     },
     getWorkspaceHandler as any
   );

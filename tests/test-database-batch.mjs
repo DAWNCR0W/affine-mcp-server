@@ -2,7 +2,7 @@
 import { testResourceName, testTempPath } from './require-destructive-test-safety.mjs';
 
 /**
- * Integration test for compose_database_from_intent "table" and add_database_rows.
+ * Integration test for composing a database and adding or updating rows.
  * add_database_rows is atomic, so the rejection case also checks that no row was added.
  */
 import path from "node:path";
@@ -104,6 +104,30 @@ async function main() {
     }, "invalid row rejects the batch");
     const columns = await call("read_database_columns", { workspaceId, docId: dbDoc.docId, databaseBlockId: db.databaseBlockId });
     expectEqual(columns.rowCount, 3, "rejected batch added no rows")
+
+    const target = await call("create_doc", { workspaceId, title: "Linked from a batch row" });
+    const dbArgs = { workspaceId, docId: dbDoc.docId, databaseBlockId: db.databaseBlockId };
+    const singleton = await call("add_database_rows", {
+      ...dbArgs, rows: [{ cells: { Status: "Todo" }, linkedDocId: target.docId }],
+    });
+    expectEqual(singleton.added, 1, "one-item batch reports one added row");
+    const [rowBlockId] = singleton.rowBlockIds;
+    expect(rowBlockId, "one-item batch returns the new row ID");
+
+    const title = [{ insert: "Formatted title", attributes: { bold: true } }];
+    const changed = await call("update_database_rows", {
+      ...dbArgs, rows: [{ rowBlockId, cells: { title, Status: "Done" } }],
+      createOption: false, expectedRevision: singleton.revision, return: "minimal",
+    });
+    const { revision } = await call("get_doc_revision", { workspaceId, docId: dbDoc.docId });
+    expectEqual(Object.keys(changed).sort(), ["ok", "revision", "rowBlockIds"], "minimal update returns only the receipt fields");
+    expectEqual(changed.ok, true, "minimal update success flag");
+    expectEqual(changed.rowBlockIds, [rowBlockId], "minimal update preserves the row ID");
+    expectEqual(changed.revision, revision, "minimal update revision matches readback");
+    const { rows: [editedRow] } = await call("read_database_cells", { ...dbArgs, rowBlockIds: changed.rowBlockIds });
+    expectEqual(editedRow.title, "Formatted title", "batch update replaces the linked title");
+    expectEqual(editedRow.titleDeltas[0].attributes.bold, true, "title formatting is preserved");
+    expectEqual(editedRow.cells.Status.value, "Done", "batch update selected the existing option");
 
     console.log("\nDatabase Batch Integration Test passed");
   } finally {

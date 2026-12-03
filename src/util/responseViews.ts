@@ -3,9 +3,20 @@ import type { TextDelta } from "../markdown/types.js";
 import { text } from "./mcp.js";
 
 export const WRITE_RESPONSE_TOOLS = [
-  "update_block", "delete_block", "append_block", "append_markdown", "move_block", "update_database_row",
+  "update_block", "update_blocks", "delete_block", "append_block", "append_markdown",
+  "move_block", "update_database_row", "update_database_rows",
 ] as const;
 export type WriteResponseMode = "full" | "after" | "minimal";
+
+export function minimalWriteResponseIdField(name: string) {
+  switch (name) {
+    case "update_blocks":
+    case "append_markdown": return "blockIds";
+    case "delete_block": return "deletedIds";
+    case "update_database_rows": return "rowBlockIds";
+    default: return "blockId";
+  }
+}
 
 /** Shape only successful receipts. Errors and partial-write recovery details stay intact. */
 export function writeResponse(name: string, mode: WriteResponseMode | undefined, result: any) {
@@ -15,12 +26,17 @@ export function writeResponse(name: string, mode: WriteResponseMode | undefined,
     (Array.isArray(payload.missing) && payload.missing.length > 0) ||
     ["partial", "failed", "not_applied"].includes(payload.status)) return result;
   if (mode === "minimal") {
-    const ids = name === "delete_block" ? { deletedIds: payload.deletedIds }
-      : name === "append_markdown" ? { blockIds: payload.blockIds }
-      : { blockId: payload.blockId ?? payload.rowBlockId };
-    return { ...result, ...text({ ok: true, ...ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
+    const idField = minimalWriteResponseIdField(name);
+    let ids = idField === "blockId" ? payload.blockId ?? payload.rowBlockId : payload[idField];
+    if (name === "update_blocks") {
+      ids = payload.results.map((entry: { blockId: string }) => entry.blockId);
+    }
+    return { ...result, ...text({ ok: true, [idField]: ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
   }
   const after = { ...payload };
+  if (name === "update_blocks") {
+    after.results = after.results.map(({ previous, ...entry }: Record<string, unknown>) => entry);
+  }
   for (const key of ["previous", "deletedBlock", "deletedBlocks", "fromParentId", "fromIndex"]) delete after[key];
   return { ...result, ...text(after) };
 }
@@ -97,7 +113,7 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
   return {
     id: block.id, flavour: block.flavour, type: block.type, parentId: block.parentId,
     text: view === "outline" && headingLevel(block) === null && block.text !== null
-      ? Array.from(block.text).slice(0, 80).join("") : block.text,
+      ? block.text.slice(0, codePointPrefixEnd(block.text, 80)) : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
     ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
     ...(view === "compact" && block.deltas.some(delta => Object.keys(delta.attributes ?? {}).length > 0)
@@ -108,6 +124,15 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
 export type MarkdownReadOptions = { tailSections?: number; fromHeading?: string; maxChars?: number };
 const markdownParser = new MarkdownIt();
 export const TRUNCATION_MARKER = "\n\n[... truncated ...]";
+
+function codePointPrefixEnd(value: string, limit: number): number {
+  let end = 0;
+  for (const character of value) {
+    if (limit-- === 0) break;
+    end += character.length;
+  }
+  return end;
+}
 
 /** Parse Markdown headings so fenced code and Setext headings are handled correctly. */
 export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
@@ -132,12 +157,14 @@ export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
     if (line !== undefined) selected = markdown.split("\n").slice(line).join("\n");
   }
   if (options.maxChars === undefined) return { markdown: selected };
-  const chars = Array.from(selected);
-  const truncated = chars.length > options.maxChars;
-  const marker = options.maxChars >= Array.from(TRUNCATION_MARKER).length ? TRUNCATION_MARKER : "…";
+  const { maxChars } = options;
+  if (selected.length <= maxChars || codePointPrefixEnd(selected, maxChars) === selected.length) {
+    return { markdown: selected, truncated: false };
+  }
+  const marker = maxChars >= TRUNCATION_MARKER.length ? TRUNCATION_MARKER : "…";
   return {
-    markdown: truncated ? chars.slice(0, options.maxChars - Array.from(marker).length).join("") + marker : selected,
-    truncated,
+    markdown: selected.slice(0, codePointPrefixEnd(selected, maxChars - marker.length)) + marker,
+    truncated: true,
   };
 }
 

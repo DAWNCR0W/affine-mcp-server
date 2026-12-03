@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.0] - 2026-12-03
+
+### Changed
+- Keep `tools/list` and capability discovery aligned with OAuth and profile filters. The `docs.table` group covers table cell and width edits. The `docs.edgeless` group leaves generic `delete_block` available. To keep it hidden, add it to `AFFINE_DISABLED_TOOLS` (#534).
+- Use canonical document revisions across equivalent AFFiNE snapshots and apply pending updates consistently between the Yjs and native engines (#535).
+- Refresh the README with a shorter quick start, compatibility guidance, and a canvas example (#537).
+- Bound Unicode processing for outline previews and length-limited Markdown exports.
+- Skip remote database maintenance writes when the stored state is already current.
+- Reuse visible subtree measurements when laying out native mindmaps.
+- Avoid repeated rich-text flattening when importing multiline Markdown list items.
+- Serialize JSON objects and arrays once when preparing MCP text and structured responses.
+- Batch native table axis writes when inserting into legacy tables.
+- Avoid writing explorer icons that are already present or already cleared.
+
+### Added
+- Add the opt-in `compact` profile, which uses the batch canvas, database, and block tools in place of five single-item entries (#535).
+- Add an opt-in `get_capabilities` summary with the active profile and tool counts (#536).
+- Add `return: "minimal"` to `update_database_rows` and `return: "after" | "minimal"` to `update_blocks` (#535).
+- Accept a readable source `docId` in `get_blob` for deployments that require document-scoped blob access (#535).
+- Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
+- `get_blob` accepts `outputPath` to save a blob to the server host and return its metadata (`path`, `contentType`, `size`, `sha256`). This requires `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` and a server configuration that allows file writes. Files are created with mode `0600` on POSIX and replaced only with `overwrite: true`. Calls without `outputPath` remain inline.
+- Let `list_comments` skip comment and reply snapshots for metadata-only reads.
+- Add opt-in node pagination to `get_mindmap` for large native mindmaps.
+- Add opt-in compact title search results with IDs, titles, and trash status.
+- Add a metadata-only mode to `list_notifications` that skips notification bodies.
+- Add metadata-only blob reads for size and checksum checks without returning the binary payload.
+
+### Fixed
+- Rewrite inline document references when moving a page and remove source canvas frame membership when moving blocks (#534).
+- Report which parts of a move were confirmed when a verification read fails.
+- Restore blob uploads, native document creation and template use, and app-property handling on AFFiNE 0.27.5-beta.4. Report partial document deletion while AFFiNE still serves its content (#535).
+- Serialize competing blob downloads to the same file and bound waits for a busy destination and for blob protocol detection.
+- Preserve every destination when importing Markdown paragraphs that contain multiple links.
+- Support `--help` and `-h` on CLI subcommands.
+- Validate upstream GraphQL response envelopes so malformed responses produce actionable errors.
+- Limit WebSocket compatibility discovery responses to 64 KiB.
+- Preserve and read cells in older databases that store rows as plain records.
+- Persist automatically created select options without losing metadata or existing choices in older databases.
+- Include implicit table and kanban columns in the schema used to update view order.
+- Preserve finite edgeless bounds stored in exponent notation.
+- Keep fractional child bounds fully inside automatically sized frames.
+- Export inline Markdown code with many backtick runs without exceeding the JavaScript argument limit.
+- Preserve inline code formatting and literal pipes in exported Markdown table cells.
+- Preserve formatted and escaped admonition markers as quote text during Markdown import.
+- Preserve escaped closing dollar pairs in multiline Markdown math.
+- Include focused database, table, and block regressions in the comprehensive suite so all registered tools receive coverage.
+- Enforce the queued-write timeout even when the event loop is busy.
+- Allow `edit_block_text` to preserve formatting and references in legacy rich-text blocks.
+- Sort and append organize nodes using AFFiNE fractional index ordering.
+- Accept valid multi-megabyte Base64 uploads and avoid re-encoding the uploaded bytes.
+
 ## [3.16.0] - 2026-11-30
 
 ### Added
@@ -1126,4 +1177,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.14.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.14.0
 [3.15.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.15.0
 [3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.16.0...HEAD
+[3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.0...HEAD

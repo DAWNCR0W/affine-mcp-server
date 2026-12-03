@@ -3,6 +3,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
 
 /**
  * Integration test for sidebar-oriented tooling:
+ * - document moves from linked embeds and inline page references
  * - collection CRUD / allow-list updates
  * - experimental organize folder/link CRUD
  */
@@ -75,6 +76,30 @@ async function seedLegacyDocumentMetadata(workspaceId, docId) {
     const update = Y.encodeStateAsUpdate(doc, previousStateVector);
     await pushDocUpdate(socket, workspaceId, docId, Buffer.from(update).toString('base64'));
   } finally {
+    socket.disconnect();
+  }
+}
+
+async function readPersistedDocumentEmbedTargets(workspaceId, docId) {
+  const { cookie } = await acquireCredentials(BASE_URL, EMAIL, PASSWORD);
+  const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(`${BASE_URL}/graphql`), cookie, undefined);
+  const doc = new Y.Doc();
+  try {
+    await joinWorkspace(socket, workspaceId);
+    const snapshot = await loadDoc(socket, workspaceId, docId);
+    expectTruthy(snapshot.missing, 'embedded links snapshot');
+    Y.applyUpdate(doc, Buffer.from(snapshot.missing, 'base64'));
+    const targets = [];
+    for (const block of doc.getMap('blocks').values()) {
+      if (!(block instanceof Y.Map)) continue;
+      const flavour = block.get('sys:flavour');
+      if (flavour === 'affine:embed-linked-doc' || flavour === 'affine:embed-synced-doc') {
+        targets.push(block.get('prop:pageId'));
+      }
+    }
+    return targets;
+  } finally {
+    doc.destroy();
     socket.disconnect();
   }
 }
@@ -157,6 +182,102 @@ async function main() {
     });
     const childDocId = childDoc?.docId;
     expectTruthy(childDocId, 'create_doc child docId');
+
+    const destinationDoc = await call('create_doc', {
+      workspaceId,
+      title: 'Move Destination',
+    });
+    const reference = { type: 'LinkedPage', pageId: childDocId };
+    const linkParagraph = await call('append_block', {
+      workspaceId,
+      docId: parentDocId,
+      type: 'paragraph',
+      text: [
+        { insert: 'Before', attributes: { bold: true } },
+        { insert: ' ', attributes: { reference } },
+        { insert: 'After', attributes: { italic: true } },
+      ],
+    });
+    const move = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      fromParentDocId: parentDocId,
+      toParentDocId: destinationDoc.docId,
+    });
+    expectEqual(move?.status, 'moved', 'move_doc result');
+    expectEqual(move?.removedFromParent, true, 'move_doc verified source removal');
+    const sourceChildren = await call('list_children', { workspaceId, docId: parentDocId });
+    expectEqual(sourceChildren.children.some(child => child.docId === childDocId), false, 'source link absent');
+    const sourceText = await call('read_doc', { workspaceId, docId: parentDocId, blockIds: [linkParagraph.blockId] });
+    const deltas = sourceText.blocks.find(block => block.id === linkParagraph.blockId)?.deltas;
+    expectEqual(deltas?.length, 2, 'only surrounding text remains');
+    expectEqual(deltas[0].insert, 'Before', 'source text before moved link');
+    expectEqual(deltas[0].attributes?.bold, true, 'source bold format preserved');
+    expectEqual(deltas[1].insert, 'After', 'source text after moved link');
+    expectEqual(deltas[1].attributes?.italic, true, 'source italic format preserved');
+
+    const repeatedMove = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      toParentDocId: destinationDoc.docId,
+    });
+    expectEqual(repeatedMove?.addedToNewParent, false, 'existing destination link reused');
+    const destinationEmbeds = await readPersistedDocumentEmbedTargets(workspaceId, destinationDoc.docId);
+    expectEqual(destinationEmbeds.filter(pageId => pageId === childDocId).length, 1, 'one persisted destination embed after retry');
+
+    const movedSyncedEmbed = await call('append_block', {
+      workspaceId,
+      docId: destinationDoc.docId,
+      type: 'embed_synced_doc',
+      pageId: childDocId,
+    });
+    await call('append_block', {
+      workspaceId,
+      docId: destinationDoc.docId,
+      type: 'paragraph',
+      text: [{ insert: ' ', attributes: { reference } }],
+    });
+    const keptSyncedEmbed = await call('append_block', {
+      workspaceId,
+      docId: destinationDoc.docId,
+      type: 'embed_synced_doc',
+      pageId: parentDocId,
+    });
+    const frame = await call('append_block', {
+      workspaceId,
+      docId: destinationDoc.docId,
+      type: 'frame',
+      title: 'Embed ownership',
+      childElementIds: [movedSyncedEmbed.blockId, keptSyncedEmbed.blockId],
+      x: 100,
+      y: 150,
+      width: 500,
+      height: 300,
+    });
+    const readFrame = async () => {
+      const canvas = await call('get_edgeless_canvas', { workspaceId, docId: destinationDoc.docId });
+      return canvas.edgelessBlocks.find(block => block.id === frame.blockId);
+    };
+    const frameBeforeMove = await readFrame();
+    expectEqual(frameBeforeMove?.childElementIds?.sort().join(','), [movedSyncedEmbed.blockId, keptSyncedEmbed.blockId].sort().join(','), 'both synced embeds persisted in frame');
+
+    const movedBack = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      fromParentDocId: destinationDoc.docId,
+      toParentDocId: parentDocId,
+    });
+    expectEqual(movedBack?.status, 'moved', 'move_doc moves mixed linked and synced embeds and inline references');
+    const afterMoveBack = await call('list_children', { workspaceId, docId: destinationDoc.docId });
+    expectEqual(afterMoveBack.children.some(child => child.docId === childDocId), false, 'source link absent after mixed move');
+    const remainingEmbeds = await readPersistedDocumentEmbedTargets(workspaceId, destinationDoc.docId);
+    expectEqual(remainingEmbeds.filter(pageId => pageId === childDocId).length, 0, 'source embeds removed');
+    expectEqual(remainingEmbeds.filter(pageId => pageId === parentDocId).length, 1, 'unrelated synced embed unchanged');
+    const frameAfterMove = await readFrame();
+    expectEqual(frameAfterMove?.childElementIds?.join(','), keptSyncedEmbed.blockId, 'persisted frame retains only the unrelated embed');
+    expectEqual(frameAfterMove?.xywh, frameBeforeMove.xywh, 'frame geometry unchanged');
+    const childAfterMove = await call('read_doc', { workspaceId, docId: childDocId, view: 'compact' });
+    expectTruthy(JSON.stringify(childAfterMove).includes('organize child body'), 'moved document content preserved');
 
     const collection = await call('create_collection', {
       workspaceId,

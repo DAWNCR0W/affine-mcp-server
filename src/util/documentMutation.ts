@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as Y from "yjs";
-import { documentMutationRevision, documentRevision, isDocumentRegistered } from "./documentRevision.js";
+import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "./documentRevision.js";
 import { ToolFailure } from "./mcp.js";
 
 // Capture the snapshot used by this MCP call and only replay updates acknowledged
@@ -44,7 +44,8 @@ export class DocumentMutation {
     if (this.#doc && snapshot) Y.applyUpdate(this.#doc, Buffer.from(snapshot, "base64"));
     if (this.expectedRevision === undefined) return;
     const currentRevision = this.revision ?? null;
-    if (currentRevision !== this.expectedRevision) {
+    if (currentRevision !== this.expectedRevision &&
+        !(this.#doc && matchesLegacyDocumentRevision(this.#doc, this.#registered, this.expectedRevision))) {
       this.conflict = { currentRevision };
       throw new Error("Document content changed before writing.");
     }
