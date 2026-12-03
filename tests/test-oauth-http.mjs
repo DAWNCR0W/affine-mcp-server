@@ -10,8 +10,9 @@ import { testTempPath } from './require-destructive-test-safety.mjs';
  * - rejection of query-string tokens in oauth mode
  * - required-scope enforcement
  * - valid JWT access token acceptance
- * - sign_in tool disabled in oauth mode
+ * - OAuth tools and reported capabilities agree
  */
+import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -302,6 +303,14 @@ async function main() {
       if (toolNames.includes("sign_in")) {
         throw new Error("sign_in should not be exposed in oauth mode");
       }
+
+      const capabilities = parseContent(await client.callTool({ name: "get_capabilities", arguments: {} }));
+      assert(capabilities?.server?.supportedTools?.includes("sign_in"), "static support includes sign_in");
+      assert.deepEqual(
+        capabilities?.server?.effective?.enabledTools.slice().sort(),
+        [...toolNames].sort(),
+        "get_capabilities effective tools match the OAuth tool list",
+      );
 
       const currentUser = parseContent(await client.callTool({ name: "current_user", arguments: {} }));
       expectEqual(currentUser?.email, EMAIL, "current_user via oauth mode");
