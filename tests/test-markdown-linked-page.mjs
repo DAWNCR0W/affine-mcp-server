@@ -125,6 +125,17 @@ function referenceDeltas(operation) {
 
   const standalone = parseMarkdownToOperations("[docs](https://example.com)");
   expect(standalone.operations[0].type === "bookmark", "standalone regular link must stay a bookmark");
+
+  const adjacent = parseMarkdownToOperations("[docs](https://example.com) [support](https://example.org)");
+  expect(adjacent.operations[0].type === "paragraph", "multiple links must stay in a paragraph");
+  const links = adjacent.operations[0].deltas.filter(delta => delta.attributes?.link);
+  expect(links.length === 2, "multiple links must each keep a link delta");
+  expect(links[0].attributes.link === "https://example.com", "first link must retain its own destination");
+  expect(links[1].attributes.link === "https://example.org", "second link must retain its own destination");
+
+  const mixed = parseMarkdownToOperations("[docs](https://example.com) [reference](LinkedPage:abc123)");
+  expect(mixed.operations[0].type === "paragraph", "a regular link beside a reference must stay in a paragraph");
+  expect(referenceDeltas(mixed.operations[0])[0]?.attributes.reference.pageId === "abc123", "the native reference must survive");
 }
 
 // 4. Empty page id falls back to regular link handling.

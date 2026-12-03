@@ -356,7 +356,10 @@ function extractSingleLink(children: TokenLike[]): { href: string; text: string 
     return null;
   }
 
-  if (filtered[0].type !== "link_open" || filtered[filtered.length - 1].type !== "link_close") {
+  if (
+    filtered[0].type !== "link_open" ||
+    findMatchingInline(filtered, 0, "link_open", "link_close") !== filtered.length - 1
+  ) {
     return null;
   }
 
