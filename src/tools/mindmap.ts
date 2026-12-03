@@ -106,13 +106,25 @@ function insertionIndex(parent: Node, beforeId?: string, excludeId?: string): st
 // editor watchers. Spacing/balance match affine/gfx/mindmap/src/view/layout.ts.
 /** Persists native spacing while preserving the root anchor and collapsed subtrees. */
 function layoutTree(tree: Tree) {
-  /** Measures visible subtree height for native vertical spacing. */
-  const height = (node: Node, children = node.children): number => Math.max(bounds(node.element)[3], node.detail.collapsed || !children.length ? 0 : children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1));
+  const heights = new Map<Node, number>();
+  function span(children: Node[]): number {
+    if (children.length === 0) return 0;
+    return children.reduce((sum, child) => sum + height(child), 0) + 45 * (children.length - 1);
+  }
+  // Positions change during layout but node heights do not. Measure each
+  // visible subtree once so deep branches do not repeatedly parse bounds.
+  function height(node: Node): number {
+    const cached = heights.get(node);
+    if (cached !== undefined) return cached;
+    const measured = Math.max(bounds(node.element)[3], node.detail.collapsed ? 0 : span(node.children));
+    heights.set(node, measured);
+    return measured;
+  }
   /** Positions one side of a branch recursively without moving its anchor. */
   const place = (node: Node, children: Node[], right: boolean, first: boolean) => {
     if (node.detail.collapsed) return;
     const [x, y, w, h] = bounds(node.element);
-    const treeHeight = height(node, children);
+    const treeHeight = first ? Math.max(h, span(children)) : height(node);
     let cursor = y + (h - treeHeight) / 2;
     if (h >= treeHeight && children.length) cursor += (h - bounds(children[0].element)[3]) / 2;
     for (const child of children) {
