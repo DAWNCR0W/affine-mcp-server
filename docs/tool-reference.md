@@ -219,6 +219,8 @@ For example, a compact daily query can use:
 }
 ```
 
+`get_mindmap` also accepts `offset` and `limit` to keep each [node page](#native-mindmaps) small.
+
 Discover support via `get_capabilities.responses`, `readDoc`, `database` and
 `export`. These controls reduce MCP output, not the AFFiNE snapshot downloaded
 by the server. Reproduce synthetic payload measurements with
@@ -587,7 +589,7 @@ an executable workflow example, validation behavior, and deployment links.
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `create_mindmap` | Create a native mindmap root in an existing document | Returns `mindmapId` and `rootId`; default style ONE. Optional `children` outline `[{text, children?}]` builds the whole map in one call (max 500 nodes); `compact: true` returns an empty `nodes` list and is also supported by node edits, reparenting, layout and style tools. |
-| `get_mindmap` | Read validated topology, child order, labels, collapsed state and geometry | Discover IDs with `get_edgeless_canvas` |
+| `get_mindmap` | Read validated topology, child order, labels, collapsed state and geometry | Discover IDs with `get_edgeless_canvas`. Supply `offset` or `limit` to paginate in root-first depth-first order. Offset defaults to 0 and page size to 100 (range 1–500). The response reports `hasMore`, `nextOffset`, and the entire map’s `nodeCount`. Parent and child IDs can refer across pages |
 | `add_mindmap_node` | Append or insert a child of `parentId` | `beforeId` must be a sibling; returns `nodeId` |
 | `update_mindmap_node` | Replace text or change collapsed state | Keeps IDs and parent links |
 | `reparent_mindmap_node` | Move a node and its descendants within the same map | Rejects root moves, cycles and foreign IDs |
