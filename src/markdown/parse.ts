@@ -538,7 +538,6 @@ function parseList(
         break;
       }
 
-      let itemText = "";
       let itemDeltas: TextDelta[] = [];
       const nestedOperations: MarkdownOperation[] = [];
       let hasNestedList = false;
@@ -555,7 +554,6 @@ function parseList(
             itemDeltas.push({ insert: "\n" });
           }
           itemDeltas.push(...renderInline(current.children ?? []));
-          itemText = deltaToText(itemDeltas);
         }
 
         if (current.type === "math_block" && appendContainedDisplayMath(itemDeltas, current, state)) {
@@ -563,7 +561,6 @@ function parseList(
             state.unsupportedCount += 1;
             addWarning(state, "List item text after a nested list was moved before its child items.");
           }
-          itemText = deltaToText(itemDeltas);
         }
 
         if (current.type === "fence" || current.type === "code_block") {
@@ -608,6 +605,8 @@ function parseList(
       let style: MarkdownListStyle = defaultStyle;
       let checked: boolean | undefined;
       const containsInlineEmbed = hasInlineEmbed(itemDeltas);
+      const itemRawText = deltaToString(itemDeltas);
+      let itemText = containsInlineEmbed ? itemRawText : itemRawText.trim();
       const embedTask = containsInlineEmbed
         ? getInlineEmbedTaskPrefix(itemDeltas)
         : null;
@@ -617,7 +616,7 @@ function parseList(
       const task = embedTask ?? (taskMatch
         ? {
             checked: taskMatch[1].toLowerCase() === "x",
-            prefixLength: deltaToString(itemDeltas).length - taskMatch[2].length,
+            prefixLength: itemRawText.length - taskMatch[2].length,
             text: taskMatch[2],
           }
         : null);

@@ -180,6 +180,17 @@ async function rejectedWithoutWrite(name, args, pattern) {
   assert.deepEqual(new Map([...docs].map(([id, doc]) => [id, Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64")])), snapshots);
 }
 
+{
+  const paragraphs = Array.from({ length: 512 }, (_, index) => `Line **${index}**`);
+  const markdown = '- [x] ' + paragraphs.join('\n\n  ');
+  const parsed = parseMarkdownToOperations(markdown);
+  const task = parsed.operations[0];
+  assert.equal(parsed.stats.blockCount, 1);
+  assert.deepEqual([task.style, task.checked], ['todo', true]);
+  assert.equal(task.text, paragraphs.map((_, index) => `Line ${index}`).join('\n'));
+  assert.equal(task.deltas.filter(delta => delta.attributes?.bold).length, paragraphs.length);
+}
+
 try {
   const created = await call("create_doc_from_markdown", { title: "Nested creation", markdown });
   assert.equal(created.status, "created");
