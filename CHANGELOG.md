@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
 - `get_blob` accepts `outputPath` to save a blob to the server host and return its metadata (`path`, `contentType`, `size`, `sha256`). This requires `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` and a server configuration that allows file writes. Files are created with mode `0600` on POSIX and replaced only with `overwrite: true`. Calls without `outputPath` remain inline.
 - Let `list_comments` skip comment and reply snapshots for metadata-only reads.
+- Add opt-in node pagination to `get_mindmap` for large native mindmaps.
 
 ### Fixed
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
