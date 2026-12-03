@@ -96,6 +96,17 @@ async function startUploadServer() {
       return;
     }
 
+    if (req.url.startsWith("/content-addressed")) {
+      const name = body.toString("latin1").match(/name="0"; filename="([^"]+)"/);
+      const contents = body.subarray(body.indexOf("\r\n\r\n", name.index) + 4, body.lastIndexOf("\r\n--"));
+      const key = createHash("sha256").update(contents).digest("base64url");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(name[1] === key
+        ? { data: { setBlob: req.url.endsWith("-wrong-key") ? "wrong-key" : key } }
+        : { errors: [{ message: "Blob key mismatch" }], data: null }));
+      return;
+    }
+
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       data: {
@@ -287,6 +298,31 @@ async function testToolContract() {
     assert.notEqual(uploadServer.requests[0].headers["transfer-encoding"], "identity");
     assert.match(uploadServer.requests[0].body.toString("utf8"), /plain\.txt/);
 
+    gql.endpoint = uploadServer.baseUrl + "/content-addressed";
+    const beforeContentAddressed = uploadServer.requests.length;
+    const addressedArgs = {
+      workspaceId: "workspace-1",
+      content: "AAECAw==",
+      encoding: "base64",
+      filename: "binary.bin",
+      contentType: "application/octet-stream",
+    };
+    const addressed = parseToolResult(await uploadBlob(addressedArgs));
+    const expectedKey = createHash("sha256").update(Buffer.from(addressedArgs.content, "base64")).digest("base64url");
+    assert.equal(addressed.id, expectedKey);
+    assert.equal(addressed.key, expectedKey);
+    assert.equal(addressed.filename, addressedArgs.filename);
+    assert.equal(addressed.contentType, addressedArgs.contentType);
+    assert.equal(uploadServer.requests.length, beforeContentAddressed + 2);
+    gql.endpoint = uploadServer.baseUrl + "/content-addressed-wrong-key";
+    expectToolFailure(await uploadBlob(addressedArgs), {
+      code: "blob_upload_failed",
+      retryable: false,
+      status: "failed",
+      error: /Blob key mismatch/,
+    }, "incorrect key returned after the content-addressed retry");
+    gql.endpoint = uploadServer.baseUrl;
+
     const tooLarge = expectToolFailure(await uploadBlob({
       workspaceId: "workspace-1",
       content: "x".repeat(17),
@@ -473,6 +509,18 @@ async function testGetBlobContract() {
     } else if (req.url === `${blobs}private.png`) {
       res.writeHead(401);
       res.end();
+    } else if (req.url === `${blobs}scoped.png`) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        name: "UNSUPPORTED_CLIENT_VERSION",
+        data: { requiredVersion: ">=0.27.0 (source-scoped blob protocol)" },
+      }));
+    } else if (req.url === `${blobs}v1/scoped.png?sourceType=currentDoc&docId=doc%2F1`) {
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(png);
+    } else if (req.url === `${blobs}denied.png` || req.url.startsWith(`${blobs}v1/scoped.png?`)) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ name: "DOC_ACTION_DENIED" }));
     } else if (req.url === "/api/workspaces/workspace-default/blobs/card.png") {
       res.writeHead(200, { "content-type": "image/png" });
       res.end(png);
@@ -506,6 +554,27 @@ async function testGetBlobContract() {
     });
     assert.deepEqual(image.content[1], { type: "image", data: png.toString("base64"), mimeType: "image/png" });
     assert.equal(affine.requests.at(-1).headers.cookie, "session=test-cookie");
+
+    let beforeScoped = affine.requests.length;
+    expectToolFailure(await getBlob({ workspaceId: "workspace-1", key: "scoped.png" }), {
+      code: "blob_source_required", retryable: false, status: "failed", error: /requires the document/,
+    }, "newer AFFiNE requires an explicit document source");
+    assert.equal(affine.requests.length, beforeScoped + 1);
+    beforeScoped = affine.requests.length;
+    const scoped = await getBlob({ workspaceId: "workspace-1", key: "scoped.png", docId: "doc/1" });
+    assert.deepEqual(scoped.content[1], image.content[1]);
+    assert.equal(affine.requests.length, beforeScoped + 2);
+    assert.equal(affine.requests.at(-1).headers.cookie, "session=test-cookie");
+    beforeScoped = affine.requests.length;
+    expectToolFailure(await getBlob({ workspaceId: "workspace-1", key: "scoped.png", docId: "other" }), {
+      code: "blob_read_failed", retryable: false, status: "failed", error: /HTTP 403/,
+    }, "the source still enforces document access");
+    assert.equal(affine.requests.length, beforeScoped + 2);
+    beforeScoped = affine.requests.length;
+    expectToolFailure(await getBlob({ workspaceId: "workspace-1", key: "denied.png", docId: "doc/1" }), {
+      code: "blob_read_failed", retryable: false, status: "failed", error: /HTTP 403/,
+    }, "a generic access denial never triggers a source-scoped request");
+    assert.equal(affine.requests.length, beforeScoped + 1);
 
     // Block references (affine://blob/<url-encoded key>) resolve to the exact opaque key.
     const referenced = parseToolResult(await getBlob({
@@ -933,8 +1002,9 @@ async function testFilePathContract() {
     assert.throws(() => loadBlobUploadConfig({ AFFINE_BLOB_UPLOAD_FILE_ROOTS: path.join(root, "empty.txt") }), /must be a directory/);
 
     const gql = {
+      endpoint: uploadServer.baseUrl,
       async getConnectionAuth() {
-        return { endpoint: uploadServer.baseUrl, headers: { Cookie: "session=test-cookie" } };
+        return { endpoint: this.endpoint, headers: { Cookie: "session=test-cookie" } };
       },
     };
     const register = (fileRoots) => {
@@ -965,6 +1035,23 @@ async function testFilePathContract() {
     assert.equal(request.headers["transfer-encoding"], undefined);
     assert.ok(request.body.includes(imageBytes), "multipart body carries the exact file bytes");
     assert.match(request.body.toString("latin1"), /filename="frame\.png"\r\nContent-Type: image\/png/);
+
+    gql.endpoint += "/content-addressed";
+    const beforeAddressedFile = uploadServer.requests.length;
+    const addressed = parseToolResult(await uploadBlob({
+      workspaceId: "workspace-1",
+      filePath: path.join(root, "sub", "frame.png"),
+    }));
+    assert.equal(addressed.key, createHash("sha256").update(imageBytes).digest("base64url"));
+    assert.equal(addressed.filename, "frame.png");
+    assert.equal(addressed.contentType, "image/png");
+    const addressedRequests = uploadServer.requests.slice(beforeAddressedFile);
+    assert.equal(addressedRequests.length, 2);
+    for (const request of addressedRequests) {
+      assert.ok(request.body.includes(imageBytes));
+      assert.equal(Number(request.headers["content-length"]), request.body.length);
+    }
+    gql.endpoint = uploadServer.baseUrl;
 
     const overridden = parseToolResult(await uploadBlob({
       workspaceId: "workspace-1",

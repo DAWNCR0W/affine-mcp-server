@@ -46,6 +46,8 @@ try {
   await client.connect(transport);
   workspaceId = (await call('create_workspace', { name: testResourceName('blob-live') })).receipt.id;
   assert.ok(workspaceId, 'create_workspace returns an isolated workspace id');
+  const { docId } = (await call('create_doc', { workspaceId, title: testResourceName('blob-live-source') })).receipt;
+  assert.ok(docId, 'create_doc returns the source document id');
   const fixtures = [
     { name: 'text', bytes: Buffer.from('Blob live roundtrip: \uD55C\uAE00 ✓\n'), filename: 'fixture.txt', contentType: 'text/plain', type: 'resource' },
     { name: 'image', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP1sAAAAASUVORK5CYII=', 'base64'), filename: 'fixture.png', contentType: 'image/png', type: 'image' },
@@ -64,8 +66,13 @@ try {
     assert.equal(uploaded.source, fixture.file ? 'file' : 'content');
     assert.equal(uploaded.size, fixture.bytes.length);
     assert.equal(uploaded.filename, fixture.filename);
+    await call('append_block', {
+      workspaceId, docId, sourceId: key, name: fixture.filename,
+      type: fixture.type === 'image' ? 'image' : 'attachment',
+      mimeType: fixture.contentType, size: fixture.bytes.length,
+    });
     const { result, receipt } = await call('get_blob', {
-      workspaceId, key: fixture.file ? `affine://blob/${encodeURIComponent(key)}` : key,
+      workspaceId, docId, key: fixture.file ? `affine://blob/${encodeURIComponent(key)}` : key,
     });
     assert.equal(receipt.size, fixture.bytes.length);
     assert.equal(receipt.sha256, createHash('sha256').update(fixture.bytes).digest('hex'));
@@ -76,7 +83,7 @@ try {
     assert.deepEqual(Buffer.from(fixture.type === 'image' ? payload.data : payload.resource.blob, 'base64'), fixture.bytes);
     if (fixture.type === 'resource') assert.equal(payload.resource.uri, `affine://blob/${encodeURIComponent(key)}`);
     const outputPath = path.join(downloadRoot, fixture.name, fixture.filename);
-    const saved = await call('get_blob', { workspaceId, key, outputPath });
+    const saved = await call('get_blob', { workspaceId, docId, key, outputPath });
     assert.deepEqual(saved.receipt, {
       workspaceId, key, contentType: fixture.contentType,
       path: path.join(await realpath(downloadRoot), fixture.name, fixture.filename),

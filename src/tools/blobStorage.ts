@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../graphqlClient.js";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, type Hash } from "node:crypto";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import FormData from "form-data";
 import fetch, { type Response } from "node-fetch";
@@ -78,6 +78,7 @@ type BlobUploadGraphQLResponse = {
 const DEFAULT_GET_BLOB_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_GET_BLOB_MAX_BYTES = 25 * 1024 * 1024;
 const GET_BLOB_TIMEOUT_MS = 30_000;
+const MAX_BLOB_PROTOCOL_ERROR_BYTES = 4096;
 const AFFINE_BLOB_PREFIX = "affine://blob/";
 // Image types MCP clients render inline; anything else is returned as an embedded resource.
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -363,7 +364,7 @@ export async function openUploadFile(
 
 /** Read exactly the checked length, rejecting truncation instead of hanging a
  * length-delimited multipart request. Growth is intentionally excluded. */
-export function createUploadFileStream(file: { handle: FileHandle; size: number }): Readable {
+export function createUploadFileStream(file: { handle: FileHandle; size: number }, hash?: Hash): Readable {
   return Readable.from((async function* () {
     let position = 0;
     while (position < file.size) {
@@ -373,7 +374,9 @@ export function createUploadFileStream(file: { handle: FileHandle; size: number 
         throw new Error("Upload file was truncated while being read. Keep upload files unchanged until the request finishes.");
       }
       position += bytesRead;
-      yield buffer.subarray(0, bytesRead);
+      const chunk = buffer.subarray(0, bytesRead);
+      hash?.update(chunk);
+      yield chunk;
     }
   })(), { objectMode: false });
 }
@@ -672,6 +675,19 @@ function buildMultipartHeaders(
   };
 }
 
+async function requiresBlobSource(response: Response): Promise<boolean> {
+  if (response.status !== 403 || !response.headers.get("content-type")?.startsWith("application/json")) {
+    return false;
+  }
+  try {
+    const error = JSON.parse(await readLimitedResponseBody(response, MAX_BLOB_PROTOCOL_ERROR_BYTES, "Blob error"));
+    return error?.name === "UNSUPPORTED_CLIENT_VERSION"
+      && error.data?.requiredVersion === ">=0.27.0 (source-scoped blob protocol)";
+  } catch {
+    return false;
+  }
+}
+
 export function registerBlobTools(
   server: McpServer,
   gql: GraphQLClient,
@@ -683,6 +699,7 @@ export function registerBlobTools(
   const getBlobHandler = async ({
     workspaceId: requestedWorkspaceId,
     key: rawKey,
+    docId,
     maxBytes = DEFAULT_GET_BLOB_MAX_BYTES,
     metadataOnly = false,
     outputPath,
@@ -690,6 +707,7 @@ export function registerBlobTools(
   }: {
     workspaceId?: string;
     key: string;
+    docId?: string;
     maxBytes?: number;
     metadataOnly?: boolean;
     outputPath?: string;
@@ -723,7 +741,7 @@ export function registerBlobTools(
           "Pass overwrite: true to replace the file, or choose another outputPath.",
         );
       }
-      const url = new URL(
+      let url = new URL(
         `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`,
       );
 
@@ -739,6 +757,21 @@ export function registerBlobTools(
           }),
         ]);
         response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
+        if (await requiresBlobSource(response)) {
+          if (!docId) {
+            throw new ToolFailure(
+              "This AFFiNE server requires the document that references the blob.",
+              "blob_source_required",
+              "Pass docId for a document you can read that contains the image or attachment.",
+            );
+          }
+          url = new URL(
+            `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/v1/${encodeURIComponent(key)}`,
+          );
+          url.searchParams.set("sourceType", "currentDoc");
+          url.searchParams.set("docId", docId);
+          response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
+        }
         // AFFiNE Cloud redirects to a pre-signed storage URL. Follow one hop and
         // send credentials only when the redirect stays on the AFFiNE origin.
         const location = response.status >= 300 && response.status < 400
@@ -838,6 +871,7 @@ export function registerBlobTools(
       inputSchema: {
         workspaceId: z.string().optional().describe("AFFiNE workspace id that owns the blob. Omit only when AFFINE_WORKSPACE_ID is configured."),
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
+        docId: z.string().min(1).optional().describe("Document containing the actual blob reference. Required by source-scoped AFFiNE downloads."),
         maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
           .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
         metadataOnly: z.boolean().optional().describe("Return only type, size, and checksum. Streams the blob without returning binary content. Cannot be combined with outputPath."),
@@ -865,7 +899,6 @@ export function registerBlobTools(
     contentType?: string;
   }) => {
     let file: Awaited<ReturnType<typeof openUploadFile>> | undefined;
-    let fileBody: Readable | undefined;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), uploadConfig.timeoutMs);
     try {
@@ -894,84 +927,91 @@ export function registerBlobTools(
         }),
       ]);
 
-      const form = new FormData();
-      form.append("operations", JSON.stringify({
-        query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
-          setBlob(workspaceId: $workspaceId, blob: $blob)
-        }`,
-        variables: {
-          workspaceId,
-          blob: null
-        }
-      }));
-      form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
-      if (file) {
-        // knownLength keeps the request length-delimited instead of chunked, and
-        // the stream is bounded so a file growing after fstat cannot exceed it.
-        fileBody = file.size === 0 ? undefined : createUploadFileStream(file);
-        form.append("0", fileBody ?? Buffer.alloc(0), {
-          filename: safeFilename,
+      const upload = async (filename: string, firstFileHash?: Hash): Promise<string | null> => {
+        controller.signal.throwIfAborted();
+        const form = new FormData();
+        form.append("operations", JSON.stringify({
+          query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
+            setBlob(workspaceId: $workspaceId, blob: $blob)
+          }`,
+          variables: { workspaceId, blob: null },
+        }));
+        form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
+        // Bound file reads to the length checked on the open descriptor.
+        const fileBody = file?.size ? createUploadFileStream(file, firstFileHash) : undefined;
+        form.append("0", fileBody ?? payload ?? Buffer.alloc(0), {
+          filename,
           contentType: mime,
-          knownLength: file.size,
+          knownLength: file?.size,
         });
-      } else {
-        form.append("0", payload!, { filename: safeFilename, contentType: mime });
-      }
 
-      const requestHeaders = buildMultipartHeaders(headers, form.getHeaders());
-
-      try {
-        const response = await fetch(endpoint, {
-          method: "POST",
-          headers: requestHeaders,
-          body: form as any,
-          signal: controller.signal,
-        });
-        const responseBody = await readLimitedResponseBody(
-          response,
-          uploadConfig.maxResponseBytes,
-          "Blob upload response",
-        );
-        let result: BlobUploadGraphQLResponse;
         try {
-          result = parseUploadResponse(responseBody);
-        } catch (error) {
-          if (!response.ok) {
-            throw new Error(`Blob upload failed with HTTP ${response.status}.`);
+          const response = await fetch(endpoint, {
+            method: "POST",
+            headers: buildMultipartHeaders(headers, form.getHeaders()),
+            body: form as any,
+            signal: controller.signal,
+          });
+          const responseBody = await readLimitedResponseBody(
+            response,
+            uploadConfig.maxResponseBytes,
+            "Blob upload response",
+          );
+          let result: BlobUploadGraphQLResponse;
+          try {
+            result = parseUploadResponse(responseBody);
+          } catch (error) {
+            if (!response.ok) {
+              throw new Error(`Blob upload failed with HTTP ${response.status}.`);
+            }
+            throw error;
           }
-          throw error;
-        }
 
-        const graphQLError = firstGraphQLError(result);
-        if (!response.ok) {
-          const detail = graphQLError ? `: ${graphQLError}` : "";
-          throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
+          const graphQLError = firstGraphQLError(result);
+          if (!response.ok) {
+            const detail = graphQLError ? `: ${graphQLError}` : "";
+            throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
+          }
+          const blobKey = result.data?.setBlob;
+          if (graphQLError) {
+            if (graphQLError === "Blob key mismatch" && result.errors?.length === 1
+              && blobKey == null && (!fileBody || fileBody.readableEnded)) {
+              return null;
+            }
+            throw new Error(graphQLError);
+          }
+          if (typeof blobKey !== "string" || !blobKey.trim()) {
+            throw new Error("Upload succeeded but no blob key was returned.");
+          }
+          return blobKey;
+        } finally {
+          fileBody?.destroy();
         }
-        if (graphQLError) {
-          throw new Error(graphQLError);
-        }
-        const blobKey = result.data?.setBlob;
-        if (typeof blobKey !== "string" || !blobKey.trim()) {
-          throw new Error("Upload succeeded but no blob key was returned.");
-        }
+      };
 
-        return text({
-          id: blobKey,
-          key: blobKey,
-          workspaceId,
-          filename: safeFilename,
-          contentType: mime,
-          source: file ? "file" : "content",
-          ...(file ? {} : { encoding }),
-          size: file ? file.size : payload!.length,
-          uploadedAt: new Date().toISOString()
-        });
-      } catch (error: any) {
-        if (controller.signal.aborted) {
-          throw new BlobUploadTimeoutError(uploadConfig.timeoutMs);
+      const hash = file ? createHash("sha256") : undefined;
+      let blobKey = await upload(safeFilename, hash);
+      if (blobKey === null) {
+        // Newer AFFiNE uses the multipart filename as a content-addressed key.
+        // Retry only its explicit rejection, keeping legacy server keys intact.
+        const key = (hash ?? createHash("sha256").update(payload!)).digest("base64url");
+        if (key === safeFilename) throw new Error("Blob key mismatch");
+        blobKey = await upload(key);
+        if (blobKey !== key) {
+          throw new Error("Blob key mismatch");
         }
-        throw error;
       }
+      return text({
+        id: blobKey,
+        key: blobKey,
+        workspaceId,
+        filename: safeFilename,
+        contentType: mime,
+        source: file ? "file" : "content",
+        ...(file ? {} : { encoding }),
+        size: file ? file.size : payload!.length,
+        uploadedAt: new Date().toISOString(),
+      });
     } catch (error: any) {
       if (controller.signal.aborted) error = new BlobUploadTimeoutError(uploadConfig.timeoutMs);
       return toolError(error, {
@@ -988,7 +1028,6 @@ export function registerBlobTools(
       });
     } finally {
       clearTimeout(timeout);
-      fileBody?.destroy();
       await file?.handle.close();
     }
   };
