@@ -42,6 +42,17 @@ export async function readLimitedResponseBuffer(
   maxResponseBytes: number,
   label: string,
 ): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  const size = await consumeLimitedResponseBody(response, maxResponseBytes, label, (chunk) => chunks.push(chunk));
+  return Buffer.concat(chunks, size);
+}
+
+export async function consumeLimitedResponseBody(
+  response: ResponseLike,
+  maxResponseBytes: number,
+  label: string,
+  onChunk: (chunk: Buffer) => void,
+): Promise<number> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null) {
     const declaredLength = Number(contentLength);
@@ -54,10 +65,9 @@ export async function readLimitedResponseBuffer(
   }
 
   if (!response.body) {
-    return Buffer.alloc(0);
+    return 0;
   }
 
-  const chunks: Buffer[] = [];
   let receivedBytes = 0;
   for await (const chunk of response.body as ResponseBody) {
     const buffer = Buffer.from(chunk);
@@ -68,9 +78,9 @@ export async function readLimitedResponseBuffer(
         `${label} exceeded the configured limit of ${maxResponseBytes} bytes.`,
       );
     }
-    chunks.push(buffer);
+    onChunk(buffer);
   }
-  return Buffer.concat(chunks);
+  return receivedBytes;
 }
 
 export async function fetchResponseBody<T extends ResponseLike>(

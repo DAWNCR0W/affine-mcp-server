@@ -10,7 +10,7 @@ import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } f
 import path from "node:path";
 import { Readable } from "node:stream";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
-import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody } from "../util/httpResponse.js";
+import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody, consumeLimitedResponseBody } from "../util/httpResponse.js";
 import { normalizeBlobSourceId } from "../urlSafety.js";
 import { isLoopbackHostname } from "../networkSecurity.js";
 import type { ToolProfile } from "../toolSurface.js";
@@ -679,12 +679,14 @@ export function registerBlobTools(
     workspaceId: requestedWorkspaceId,
     key: rawKey,
     maxBytes = DEFAULT_GET_BLOB_MAX_BYTES,
+    metadataOnly = false,
     outputPath,
     overwrite = false,
   }: {
     workspaceId?: string;
     key: string;
     maxBytes?: number;
+    metadataOnly?: boolean;
     outputPath?: string;
     overwrite?: boolean;
   }) => {
@@ -701,6 +703,9 @@ export function registerBlobTools(
       }
       if (overwrite && outputPath === undefined) {
         throw new Error("overwrite requires outputPath.");
+      }
+      if (metadataOnly && outputPath !== undefined) {
+        throw new Error("metadataOnly cannot be used with outputPath.");
       }
       // Check the destination before downloading; it is created only after a successful response.
       const target = outputPath === undefined
@@ -759,6 +764,7 @@ export function registerBlobTools(
 
         const contentType = (response.headers.get("content-type") || "application/octet-stream")
           .split(";")[0].trim().toLowerCase();
+        const metadata = { workspaceId, key, contentType };
         if (target) {
           const written = await writeBlobOutput(response, target, {
             maxBytes,
@@ -766,13 +772,16 @@ export function registerBlobTools(
             fileRoots: downloadConfig.fileRoots,
             signal: controller.signal,
           });
-          return text({ workspaceId, key, contentType, ...written });
+          return text({ ...metadata, ...written });
+        }
+        if (metadataOnly) {
+          const hash = createHash("sha256");
+          const size = await consumeLimitedResponseBody(response, maxBytes, "Blob", (chunk) => hash.update(chunk));
+          return text({ ...metadata, size, sha256: hash.digest("hex") });
         }
         const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
         const result = text({
-          workspaceId,
-          key,
-          contentType,
+          ...metadata,
           size: payload.length,
           sha256: createHash("sha256").update(payload).digest("hex"),
         });
@@ -815,7 +824,7 @@ export function registerBlobTools(
     "get_blob",
     {
       title: "Get Blob",
-      description: "Download a blob from AFFiNE workspace storage, such as the file behind an image or attachment block. Images are returned as MCP image content; other files as an embedded base64 resource. With outputPath, the server saves the blob to a local file instead and returns only its metadata. Never changes AFFiNE.",
+      description: "Download a blob from AFFiNE workspace storage. Returns an MCP image or embedded base64 resource by default. Use metadataOnly to skip binary output, or outputPath to save it to a local file. Never changes AFFiNE.",
       // Saving files changes the server host, and overwrite can replace a file, so
       // the tool is advertised as read-only only while outputPath is disabled.
       ...(downloadConfig.fileRoots.length > 0
@@ -826,6 +835,7 @@ export function registerBlobTools(
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
         maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
           .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
+        metadataOnly: z.boolean().optional().describe("Return only type, size, and checksum. Streams the blob without returning binary content. Cannot be combined with outputPath."),
         outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Requires file output to be allowed by the server and a location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
         overwrite: z.boolean().optional().describe("Replace an existing file at outputPath. Defaults to false, which refuses to overwrite."),
       },
