@@ -47,6 +47,14 @@ async function fixture(version, run, options = {}) {
       if (options.cookie && req.headers.cookie !== options.cookie) return res.writeHead(401).end();
       if (options.bearer && req.headers.authorization !== `Bearer ${options.bearer}`) return res.writeHead(401).end();
       res.setHeader('Content-Type', 'application/json');
+      if (options.oversizedInfo) {
+        const body = JSON.stringify({ compatibility: version, padding: 'x'.repeat(64 * 1024) });
+        if (options.oversizedInfo === 'declared') {
+          return res.writeHead(200, { 'Content-Length': Buffer.byteLength(body) }).end(body);
+        }
+        res.write(body.slice(0, 32 * 1024));
+        return res.end(body.slice(32 * 1024));
+      }
       res.end(JSON.stringify((options.version || version) ? { compatibility: options.version || version } : {}));
     } else { res.writeHead(404).end(); }
   });
@@ -297,6 +305,14 @@ for (const failure of ['stallInfo', 'failInfo']) {
       assert.equal(events.at(-1).event, 'space:join-batch');
     }, options);
   });
+}
+
+for (const oversizedInfo of ['declared', 'streamed']) {
+  test(`oversized ${oversizedInfo} discovery falls back without blocking the socket`, () => fixture('0.27.5-beta.3', async ({ connect, events, infoRequests }) => {
+    await joinWorkspace(await connect(), 'workspace');
+    assert.equal(infoRequests(), 1);
+    assert.equal(events.at(-1).event, 'space:join');
+  }, { oversizedInfo }));
 }
 
 test('successful discovery expires and discovers server upgrades', () => {
