@@ -54,7 +54,7 @@ import {
 import * as Y from "yjs";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
-import { registerDatabaseMutationTools } from "./databaseMutation.js";
+import { implicitDatabaseViewColumnWidth, registerDatabaseMutationTools } from "./databaseMutation.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
 import { applyBlockTextEdit, type BlockTextEdit } from "./editBlockText.js";
 import {
@@ -8678,6 +8678,7 @@ export function registerDocTools(
         return;
       }
 
+      const mode = String((view instanceof Y.Map ? view.get("mode") : view?.mode) || "");
       const columnsRaw = view instanceof Y.Map ? view.get("columns") : view?.columns;
       const headerRaw = view instanceof Y.Map ? view.get("header") : view?.header;
       const groupByRaw = view instanceof Y.Map ? view.get("groupBy") : view?.groupBy;
@@ -8706,10 +8707,23 @@ export function registerDocTools(
         })
         .filter((entry): entry is DatabaseViewColumnDef => entry !== null);
 
+      if (mode === "table" || mode === "kanban") {
+        const storedIds = new Set(columns.map(column => column.id));
+        for (const column of lookup.colById.values()) {
+          if (storedIds.has(column.id)) continue;
+          columns.push({
+            id: column.id,
+            name: column.name || null,
+            hidden: false,
+            width: implicitDatabaseViewColumnWidth(mode, column.type),
+          });
+        }
+      }
+
       views.push({
         id: String(id),
         name: String((view instanceof Y.Map ? view.get("name") : view?.name) || ""),
-        mode: String((view instanceof Y.Map ? view.get("mode") : view?.mode) || ""),
+        mode,
         columns,
         columnIds: columns.map(column => column.id),
         groupBy: groupByRaw
