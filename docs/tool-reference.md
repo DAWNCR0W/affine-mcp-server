@@ -561,7 +561,7 @@ Plain strings and legacy `{ text: "..." }` comment objects are converted to Bloc
 | `list_notifications` | List one page of notifications for the current user | Returns a stable envelope with notification cursors, server page info, explicit counts, and filter scope |
 | `read_all_notifications` | Ask AFFiNE to mark notifications as read | Check `applied` and `status`; false or failed outcomes return MCP errors with stable codes |
 
-`list_notifications` accepts either zero-based `offset` pagination or an `after` cursor, never both. `first` is limited to 1-100, offsets must fit a GraphQL signed integer, and cursors must contain 1-2,048 characters. The response uses these fields:
+`list_notifications` accepts either zero-based `offset` pagination or an `after` cursor, never both. `first` is limited to 1-100, offsets must fit a GraphQL signed integer, and cursors must contain 1-2,048 characters. Set `includeBody: false` to omit notification bodies while keeping metadata, pagination, and counts. Bodies are included by default. The response uses these fields:
 
 - `notifications`: notification nodes from this page, each with its GraphQL edge `cursor`
 - `pagination.pageInfo`: unmodified server `hasNextPage` and `endCursor` values

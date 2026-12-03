@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Let `list_comments` skip comment and reply snapshots for metadata-only reads.
 - Add opt-in node pagination to `get_mindmap` for large native mindmaps.
 - Add opt-in compact title search results with IDs, titles, and trash status.
+- Add a metadata-only mode to `list_notifications` that skips notification bodies.
 
 ### Fixed
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
