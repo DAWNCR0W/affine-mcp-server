@@ -535,6 +535,7 @@ Current group names:
 - `docs.semantic`
 - `docs.template`
 - `docs.database`
+- `docs.table`
 - `docs.edgeless`
 - `docs.surface`
 - `docs.intent`

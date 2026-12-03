@@ -341,6 +341,29 @@ async function run() {
       hasFailures = true;
     }
 
+    console.log("\nCase 5a: Table group filtering includes all dedicated table tools");
+    const noTables = await testFiltering({ AFFINE_DISABLED_GROUPS: "docs.table" });
+    const tableTools = [
+      "add_table_rows",
+      "delete_table_column",
+      "delete_table_row",
+      "insert_table_column",
+      "update_table_cell",
+      "update_table_column_widths",
+    ];
+    const visibleTableTools = tableTools.filter(tool => noTables.includes(tool));
+    if (visibleTableTools.length > 0 || !noTables.includes("update_block")) {
+      console.error("❌ Failed: Unexpected surface with docs.table disabled:", visibleTableTools);
+      hasFailures = true;
+    }
+
+    console.log("\nCase 5b: Edgeless group filtering preserves generic block deletion");
+    const noEdgeless = await testFiltering({ AFFINE_DISABLED_GROUPS: "docs.edgeless" });
+    if (noEdgeless.includes("delete_surface_element") || !noEdgeless.includes("delete_block")) {
+      console.error("❌ Failed: Unexpected deletion tools with docs.edgeless disabled.");
+      hasFailures = true;
+    }
+
     // 6. Read-only profile
     console.log("\nCase 6: Read-only profile hides mutating tools");
     const tools6 = await testFiltering({

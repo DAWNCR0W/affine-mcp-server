@@ -3,8 +3,14 @@ export function createToolFilterEnvironment(
   environment: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
   const resolved = { ...environment };
-  if (authMode === "oauth" && !resolved.AFFINE_TOOL_PROFILE?.trim()) {
-    resolved.AFFINE_TOOL_PROFILE = "read_only";
+  if (authMode === "oauth") {
+    if (!resolved.AFFINE_TOOL_PROFILE?.trim()) {
+      resolved.AFFINE_TOOL_PROFILE = "read_only";
+    }
+    // OAuth sessions use the deployment's configured backend credentials.
+    resolved.AFFINE_DISABLED_TOOLS = [resolved.AFFINE_DISABLED_TOOLS, "sign_in"]
+      .filter(Boolean)
+      .join(",");
   }
   return resolved;
 }

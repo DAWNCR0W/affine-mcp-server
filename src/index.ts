@@ -206,9 +206,7 @@ async function buildServer() {
   registerIconTools(server, gql, { workspaceId: config.defaultWorkspaceId });
   registerUserTools(server, gql);
   registerUserCRUDTools(server, gql);
-  if (config.authMode !== "oauth") {
-    registerAuthTools(server, gql, config.baseUrl);
-  }
+  registerAuthTools(server, gql, config.baseUrl);
   registerBlobTools(
     server,
     gql,
