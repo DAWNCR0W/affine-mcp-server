@@ -187,10 +187,6 @@ function inlineCodeFence(text: string): string {
   return `${fence}${needsPadding ? ` ${text} ` : text}${fence}`;
 }
 
-function canRenderInlineCode(text: string, options: RenderInlineOptions): boolean {
-  return !/[\r\n\u2028\u2029]/.test(text) && !(options.tableCell && text.includes("|"));
-}
-
 function sameSupportedInlineAttributes(
   left: SupportedInlineAttributes,
   right: SupportedInlineAttributes,
@@ -271,13 +267,13 @@ function renderTextDelta(
     }
   }
 
-  const renderAsCode = attributes.code && canRenderInlineCode(text, options);
+  const renderAsCode = attributes.code && !/[\r\n\u2028\u2029]/.test(text);
   if (attributes.code && !renderAsCode) {
     recordInlineLoss(
       state,
       context,
       "code",
-      options.tableCell ? "table delimiters or line breaks are unsafe in inline code" : "line breaks are unsafe in inline code",
+      "line breaks are unsafe in inline code",
     );
   }
   const hasFormatting =
@@ -300,8 +296,9 @@ function renderTextDelta(
   }
 
   const escapeOptions = { escapeDollars: options.escapeDollars };
+  // The table parser removes the pipe escape before parsing inline code.
   const rendered = renderAsCode
-    ? inlineCodeFence(content)
+    ? inlineCodeFence(options.tableCell ? content.replace(/\|/g, "\\|") : content)
     : options.tableCell
       ? escapeMarkdownTableCell(content, escapeOptions)
       : escapeMarkdownPlainText(content, escapeOptions);

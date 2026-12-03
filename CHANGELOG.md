@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve finite edgeless bounds stored in exponent notation.
 - Keep fractional child bounds fully inside automatically sized frames.
 - Export inline Markdown code with many backtick runs without exceeding the JavaScript argument limit.
+- Preserve inline code formatting and literal pipes in exported Markdown table cells.
 
 ## [3.16.0] - 2026-11-30
 
