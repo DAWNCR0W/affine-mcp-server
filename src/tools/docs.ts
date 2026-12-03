@@ -11619,8 +11619,13 @@ export function registerDocTools(
       }
       const value = block.get("prop:text");
       const pendingUpdate = captureDocUpdate(doc);
-      const blockText = value instanceof Y.Text ? value : makeText(asText(value));
-      if (!(value instanceof Y.Text)) block.set("prop:text", blockText);
+      const blockText = value instanceof Y.Text ? value : new Y.Text();
+      if (!(value instanceof Y.Text)) {
+        doc.transact(() => {
+          block.set("prop:text", blockText);
+          blockText.applyDelta(richTextValueToDeltas(value) ?? []);
+        });
+      }
       let changed = false;
       for (const [index, edit] of params.edits.entries()) {
         const applied = doc.transact(() => applyBlockTextEdit(blockText, edit, index));
