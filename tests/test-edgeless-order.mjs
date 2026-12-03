@@ -151,6 +151,15 @@ try {
   const afterLegacy = await call('append_block', { type: 'frame', text: 'After legacy slides' });
   assert.ok(blocks.get(afterLegacy.blockId).get('prop:presentationIndex') > `a00${'z'.repeat(32)}`, 'new slides must follow even the greatest native legacy default');
   assert.equal(legacy.has('prop:presentationIndex'), false, 'do not migrate existing frames');
+  // JavaScript formats coordinates smaller than 1e-6 using exponent notation.
+  const tiny = await call('add_surface_element', { type: 'shape', x: 1e-7, y: -2e-7 });
+  const { elements } = await call('list_surface_elements', { elementId: tiny.elementId });
+  assert.equal(elements[0].bounds.x, 1e-7);
+  assert.equal(elements[0].bounds.y, -2e-7);
+  surface.get('prop:elements').get('value').get(tiny.elementId).set('xywh', '[1e309,0,100,100]');
+  const malformed = await call('list_surface_elements', { elementId: tiny.elementId });
+  assert.equal(malformed.elements[0].bounds, undefined, 'invalid stored bounds should still be excluded');
+
   console.log('PASS: ten-frame presentation order, native background layers, mixed canvas indexing, unchanged existing keys, page images and default-note allocation');
 } finally {
   for (const socket of wss.clients) socket.terminate();

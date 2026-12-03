@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve and read cells in older databases that store rows as plain records.
 - Persist automatically created select options without losing metadata or existing choices in older databases.
 - Include implicit table and kanban columns in the schema used to update view order.
+- Preserve finite edgeless bounds stored in exponent notation.
 
 ## [3.16.0] - 2026-11-30
 
