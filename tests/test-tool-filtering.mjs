@@ -234,6 +234,7 @@ async function run() {
         MANIFEST_TOOLS.filter(name => ![
           "add_database_row",
           "add_surface_element",
+          "update_block",
           "update_database_row",
           "update_surface_element",
         ].includes(name)),

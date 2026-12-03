@@ -466,10 +466,22 @@ async function main() {
     assert.equal(batchReadback.revision, batchEdit.revision, "one batch revision matches the persisted readback");
     assert.deepEqual(batchReadback.blocks.map(block => block.text), ["Live batch first target", "Live batch second target"]);
 
+    const singleBatchEdit = { blockId: secondParagraph.blockId, text: "Live single edit through batch tool" };
+    const batchAfter = await call(connections[1], "update_blocks", {
+      workspaceId, docId, expectedRevision: batchEdit.revision, updates: [singleBatchEdit], return: "after",
+    });
+    assert.equal(batchAfter.updated, 1);
+    assert.equal(batchAfter.results[0].block.text, singleBatchEdit.text);
+    assert.equal("previous" in batchAfter.results[0], false);
+    const batchMinimal = await call(connections[0], "update_blocks", {
+      workspaceId, docId, expectedRevision: batchAfter.revision, updates: [singleBatchEdit], return: "minimal",
+    });
+    assert.deepEqual(batchMinimal, { ok: true, blockIds: [secondParagraph.blockId], revision: batchAfter.revision });
+
     const invalidBatch = await rawCall(connections[0], "update_blocks", {
       workspaceId,
       docId,
-      expectedRevision: batchEdit.revision,
+      expectedRevision: batchAfter.revision,
       updates: [
         { blockId: editableBlock.id, text: "Must remain unchanged" },
         { blockId: "missing-later-batch-target", text: "Invalid later update" },
@@ -479,8 +491,8 @@ async function main() {
     const afterInvalidBatch = await call(connections[2], "read_doc", {
       workspaceId, docId, blockIds: [editableBlock.id, secondParagraph.blockId],
     });
-    assert.equal(afterInvalidBatch.revision, batchEdit.revision, "invalid batch leaves the persisted revision unchanged");
-    assert.deepEqual(afterInvalidBatch.blocks.map(block => block.text), ["Live batch first target", "Live batch second target"]);
+    assert.equal(afterInvalidBatch.revision, batchAfter.revision, "invalid batch leaves the persisted revision unchanged");
+    assert.deepEqual(afterInvalidBatch.blocks.map(block => block.text), ["Live batch first target", singleBatchEdit.text]);
 
     const staleBatch = await rawCall(connections[0], "update_blocks", {
       workspaceId,
@@ -489,7 +501,7 @@ async function main() {
       updates: [{ blockId: editableBlock.id, text: "Must remain unchanged" }],
     });
     assertStaleConflict(staleBatch, batchBase.revision, workspaceId, docId, "stale live batch update");
-    assert.equal((await call(connections[1], "get_doc_revision", { workspaceId, docId })).revision, batchEdit.revision,
+    assert.equal((await call(connections[1], "get_doc_revision", { workspaceId, docId })).revision, batchAfter.revision,
       "stale batch leaves the current revision unchanged");
 
     const deletedFixture = await call(connections[1], "create_doc", {

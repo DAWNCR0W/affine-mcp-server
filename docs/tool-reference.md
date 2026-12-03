@@ -151,14 +151,15 @@ before editing rich text or native content such as tables. A compact read does
 not mutate content; edits using deltas from a full read preserve references and
 formatting, with the same `expectedRevision` checks as any other edit.
 
-`update_block`, `delete_block`, `append_block`, `append_markdown`, `move_block`
-and `update_database_row`/`update_database_rows` accept `return: "full" | "after" | "minimal"`:
+`update_block`, `update_blocks`, `delete_block`, `append_block`,
+`append_markdown`, `move_block`, `update_database_row` and `update_database_rows` accept
+`return: "full" | "after" | "minimal"`.
 
 | Mode | Result |
 | --- | --- |
 | `full` (default) | Existing response, unchanged. |
-| `after` | Full response without `previous`, `deletedBlock`, `deletedBlocks` or the move's `fromParentId`/`fromIndex`. Append and database-update responses have no before snapshot and stay the same. |
-| `minimal` | `{ok: true, blockId, revision}`. The ID field is `blockIds` for `append_markdown`, `deletedIds` for `delete_block`, and `rowBlockIds` for `update_database_rows`. For `update_database_row`, `blockId` is the row block ID. |
+| `after` | Full response without `previous`, `deletedBlock`, `deletedBlocks` or the move's `fromParentId`/`fromIndex`. `update_blocks` omits `previous` from each result. Append and database-update responses have no before snapshot and stay the same. |
+| `minimal` | `{ok: true, blockId, revision}`. `append_markdown` and `update_blocks` use `blockIds`, `delete_block` uses `deletedIds`, and `update_database_rows` uses `rowBlockIds`. For `update_database_row`, `blockId` is the row block ID. |
 
 Minimal delete responses include only the deleted block IDs alongside `ok` and
 `revision`; they omit content snapshots and connector details. A missing block
@@ -304,7 +305,7 @@ imported as an inline equation in that block.
 | `append_block` | Append canonical block types with validation and placement control | Inline-rich-text block content accepts a plain string or formatting-preserving delta array. Also supports media, embeds, database, and edgeless blocks. `frame`/`edgeless_text`/`note`/`image` accept `x`/`y`/`width`/`height`; for `image` they set `prop:xywh` plus `prop:width`/`prop:height`, attach the block to the `affine:surface` block (edgeless, not inside a note), and make it a valid connector endpoint. When only a position is supplied, the omitted dimensions default to 100 so bounds and rendered size agree; surface-parented images that omit geometry reuse their stored `prop:width`/`prop:height` and default only a missing dimension to 100 (note images keep `[0,0,0,0]`). An explicit `placement` (a note `parentId` or a note sibling) overrides the automatic surface attachment: the image keeps its geometry but stays in the document flow and is not listed by `get_edgeless_canvas`. `note` with `text` auto-creates a child paragraph. `code` accepts `language`, `caption`, and an optional `preview` boolean, for example to open an `html` block in Preview. Bookmarks allow canonical web, mail, telephone, `affine://blob/<key>`, and `affine://doc/<id>` URLs; iframes require HTTP(S); provider embeds require HTTPS URLs on official hosts. URL validation does not make an outbound server fetch. Image and attachment `sourceId` values are exact opaque keys returned by `upload_blob`, including keys containing spaces or path separators. |
 | `edit_block_text` | Replace unique text spans in a paragraph, heading, quote, list, or code block | Applies 1–200 ordered edits and returns `{ updated: true, blockId, revision }`. |
 | `update_block` | Partially update an existing text block without changing its id | `text` accepts a plain string or formatting-preserving delta array. Also supports todo checked state, list style, code block `language` and `preview` state, and same-flavour paragraph/heading/quote conversions. Cross-flavour conversions are rejected because AFFiNE replaces the block id. |
-| `update_blocks` | Edit up to 200 existing blocks in one document | Pass `updates` with the fields accepted by `update_block` and a distinct `blockId` in each entry. A single optional `expectedRevision` covers the batch. An invalid entry prevents every edit from being saved. Returns the number of changed blocks, `results` in input order, and `revision`. |
+| `update_blocks` | Edit 1–200 existing blocks in one document | Pass `updates` with a distinct `blockId` in each edit. For a single edit, move the block ID and editable fields from `update_block` into `updates[0]`. Keep `expectedRevision` and `return` on the call. Full and after responses return the number of changed blocks, per-block receipts in `results`, and `revision`. Minimal responses return all requested `blockIds` in input order, including no-op edits. |
 | `add_table_rows` | Add rows to an existing native AFFiNE table | Supply a nonempty `rows` array of rich-text cells matching the column count, or omit `rows` to add one empty row. Omit `index` to append, or insert at a zero-based position from 1 through the current row count. Preserves the header, existing cells, and column widths. Returns the resulting document `revision`. |
 | `update_table_cell` | Replace one cell in an existing AFFiNE table | Uses zero-based row/column coordinates, preserves arbitrary inline attributes, and keeps the first row bold. Plain-text updates preserve existing cell formatting when the text is unchanged. Returns the resulting document `revision`. |
 | `update_table_column_widths` | Set every column width in an existing AFFiNE table | Widths follow current column order. Values are 60–4096 px; `null` restores AFFiNE's automatic width. `read_doc` returns `tableColumnWidths` for exact readback and rollback. Returns the resulting document `revision`. |

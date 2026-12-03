@@ -515,6 +515,7 @@ Existing profiles keep their tool names and response formats. Set `AFFINE_TOOL_P
 | `update_surface_element` | `update_surface_elements` with the element ID and changes in `updates[0]` | The ID, type, and changed or ignored fields are in `updates[0]`. `updated` is a count. |
 | `add_database_row` | `add_database_rows` with `cells` and optional `linkedDocId` in `rows[0]` | The new row ID is `rowBlockIds[0]`. |
 | `update_database_row` | `update_database_rows` with `rowBlockId`, `cells` and optional `linkedDocId` in `rows[0]`. Keep `createOption` at the top level. | The updated row ID is `rowBlockIds[0]`. `return: "minimal"` retains the row IDs and revision. |
+| `update_block` | `update_blocks` with the block ID and changes in `updates[0]` | The block and its previous snapshot are in `results[0]`. Use `return: "after"` to omit previous snapshots, or `"minimal"` for block IDs and revision. |
 
 `replace_doc_with_markdown` is available in `full` and `compact` with the `destructive` group enabled. It removes the existing main-note content. Use `append_markdown` or `update_blocks` for incremental edits.
 

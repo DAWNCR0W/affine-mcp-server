@@ -12507,16 +12507,17 @@ export function registerDocTools(
     "update_blocks",
     {
       title: "Update Blocks",
-      description: "Apply several update_block edits within one document using one content update. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. If any edit is invalid, no content update is sent. Returns per-block results in input order and the resulting document revision.",
+      description: "Edit one or more paragraph, heading, quote, list, code, or callout blocks in one document. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. Invalid edits reject the whole batch. Returns per-block results in input order and the resulting revision.",
       inputSchema: {
+        return: ReturnMode.describe("full (default), after omits previous block snapshots, minimal returns ok, blockIds, and revision."),
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         updates: z.array(z.object(BlockEditSchema).strict()).min(1).max(200).describe(
-          "One to 200 edits with the same fields as update_block, using a distinct block id for each edit."
+          "One to 200 partial edits. Omitted fields stay unchanged."
         ),
       },
     },
-    updateBlocksHandler as any
+    withWriteResponse("update_blocks", updateBlocksHandler) as any
   );
 
   server.registerTool(

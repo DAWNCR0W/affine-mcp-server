@@ -3,12 +3,14 @@ import type { TextDelta } from "../markdown/types.js";
 import { text } from "./mcp.js";
 
 export const WRITE_RESPONSE_TOOLS = [
-  "update_block", "delete_block", "append_block", "append_markdown", "move_block", "update_database_row", "update_database_rows",
+  "update_block", "update_blocks", "delete_block", "append_block", "append_markdown",
+  "move_block", "update_database_row", "update_database_rows",
 ] as const;
 export type WriteResponseMode = "full" | "after" | "minimal";
 
 export function minimalWriteResponseIdField(name: string) {
   switch (name) {
+    case "update_blocks":
     case "append_markdown": return "blockIds";
     case "delete_block": return "deletedIds";
     case "update_database_rows": return "rowBlockIds";
@@ -25,10 +27,16 @@ export function writeResponse(name: string, mode: WriteResponseMode | undefined,
     ["partial", "failed", "not_applied"].includes(payload.status)) return result;
   if (mode === "minimal") {
     const idField = minimalWriteResponseIdField(name);
-    const ids = idField === "blockId" ? payload.blockId ?? payload.rowBlockId : payload[idField];
+    let ids = idField === "blockId" ? payload.blockId ?? payload.rowBlockId : payload[idField];
+    if (name === "update_blocks") {
+      ids = payload.results.map((entry: { blockId: string }) => entry.blockId);
+    }
     return { ...result, ...text({ ok: true, [idField]: ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
   }
   const after = { ...payload };
+  if (name === "update_blocks") {
+    after.results = after.results.map(({ previous, ...entry }: Record<string, unknown>) => entry);
+  }
   for (const key of ["previous", "deletedBlock", "deletedBlocks", "fromParentId", "fromIndex"]) delete after[key];
   return { ...result, ...text(after) };
 }

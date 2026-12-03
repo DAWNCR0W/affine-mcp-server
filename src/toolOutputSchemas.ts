@@ -210,7 +210,7 @@ function fieldSchema(kind: FieldKind): ZodType {
       blockId: z.string(),
       updated: z.boolean(),
       changed: z.array(z.string()),
-      previous: z.record(z.string(), z.unknown()),
+      previous: z.record(z.string(), z.unknown()).optional(),
       block: z.record(z.string(), z.unknown()),
     }).passthrough());
     case "workspaceArray": return z.array(z.object({
@@ -314,7 +314,7 @@ function createToolOutputSchema(name: string) {
       delete afterShape.fromIndex;
     }
     const after = z.object(afterShape).passthrough();
-    advertisedBranches = [success, after, minimal, error];
+    advertisedBranches = name === "update_blocks" ? [success, minimal, error] : [success, after, minimal, error];
     alternatives = z.union(advertisedBranches);
   } else {
     advertisedBranches = [success, error];
