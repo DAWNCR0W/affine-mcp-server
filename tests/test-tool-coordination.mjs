@@ -143,6 +143,39 @@ test('revision is stable across snapshot reloads and detects deletion-only chang
   for (const d of [doc, copy, deletedCopy]) d.destroy();
 });
 
+test('revisions include inserts and deletes awaiting earlier updates', t => {
+  const source = new Y.Doc();
+  const pendingInsert = new Y.Doc();
+  const pendingDelete = new Y.Doc();
+  t.after(() => {
+    for (const doc of [source, pendingInsert, pendingDelete]) doc.destroy();
+  });
+
+  const body = source.getText('body');
+  body.insert(0, 'First');
+  const initialUpdate = Y.encodeStateAsUpdate(source);
+  const initialVector = Y.encodeStateVector(source);
+  body.insert(5, ' later');
+  const laterInsert = Y.encodeStateAsUpdate(source, initialVector);
+  const beforeDelete = Y.encodeStateVector(source);
+  body.delete(0, 5);
+  const laterDelete = Y.encodeStateAsUpdate(source, beforeDelete);
+
+  const emptyRevision = documentRevision(pendingInsert);
+  Y.applyUpdate(pendingInsert, laterInsert);
+  Y.applyUpdate(pendingDelete, laterDelete);
+  assert.notEqual(documentRevision(pendingInsert), emptyRevision, 'pending insert changes the revision');
+  assert.notEqual(documentRevision(pendingDelete), emptyRevision, 'pending delete changes the revision');
+  for (const doc of [pendingInsert, pendingDelete]) {
+    assert.equal(documentMutationRevision(doc), documentRevision(doc), 'reloading preserves the pending revision');
+  }
+
+  Y.applyUpdate(pendingInsert, initialUpdate);
+  Y.applyUpdate(pendingDelete, initialUpdate);
+  assert.equal(pendingInsert.getText('body').toString(), 'First later');
+  assert.equal(pendingDelete.getText('body').toString(), '');
+});
+
 test('registration detection follows the workspace page entry through deletion', () => {
   const workspace = new Y.Doc();
   const pages = new Y.Array();

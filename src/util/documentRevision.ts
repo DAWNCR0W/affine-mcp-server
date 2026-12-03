@@ -10,9 +10,14 @@ function orderPlainObjectKeys(value: unknown): unknown {
   return Object.fromEntries(Object.keys(record).sort().map(key => [key, orderPlainObjectKeys(record[key])]));
 }
 
-class RevisionEncoder extends Y.UpdateEncoderV1 {
-  override writeAny(value: unknown): void { super.writeAny(orderPlainObjectKeys(value)); }
-  override writeJSON(value: unknown): void { super.writeJSON(orderPlainObjectKeys(value)); }
+function createRevisionEncoder(): Y.UpdateEncoderV1 {
+  // Yjs checks the exact constructor when merging pending structs or deletes.
+  const encoder = new Y.UpdateEncoderV1();
+  const writeAny = encoder.writeAny.bind(encoder);
+  const writeJSON = encoder.writeJSON.bind(encoder);
+  encoder.writeAny = value => writeAny(orderPlainObjectKeys(value));
+  encoder.writeJSON = value => writeJSON(orderPlainObjectKeys(value));
+  return encoder;
 }
 
 function revisionHash(update: Uint8Array, registered: boolean): string {
@@ -23,7 +28,7 @@ function revisionHash(update: Uint8Array, registered: boolean): string {
 
 /** Keep causal structs, deletes and registration. Yrs may reorder JSON object keys on each read. */
 export function documentRevision(doc: Y.Doc, registered = true): string {
-  return revisionHash(Y.encodeStateAsUpdateV2(doc, undefined, new RevisionEncoder()), registered);
+  return revisionHash(Y.encodeStateAsUpdateV2(doc, undefined, createRevisionEncoder()), registered);
 }
 
 /** Accept revisions from older clients only when the current full snapshot matches. */
