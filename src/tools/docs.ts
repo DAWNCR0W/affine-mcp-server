@@ -5730,6 +5730,7 @@ export function registerDocTools(
     sortBy?: "relevance" | "updatedAt";
     sortDirection?: "asc" | "desc";
     offset?: number;
+    view?: "full" | "compact";
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
@@ -5753,32 +5754,18 @@ export function registerDocTools(
       Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
       const meta = wsDoc.getMap("meta");
       const pages = getWorkspacePageEntries(meta);
-      const { byId } = getWorkspaceTagOptionMaps(meta);
-
-      const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
-      const filtered = pages
-        .map((page) => {
-          const rank = getSearchMatchRank(page.title, q, matchMode);
-          if (rank === null) {
-            return null;
-          }
-          const tags = resolveTagLabels(getStringArray(page.tagsArray), byId);
-          if (normalizedTag && !tags.some((tag) => tag.toLocaleLowerCase().includes(normalizedTag))) {
-            return null;
-          }
-          const updatedTimestamp = page.updatedDate ?? page.createDate ?? 0;
-          return {
-            docId: page.id,
-            title: page.title,
-            tags,
-            updatedAt: updatedTimestamp > 0 ? new Date(updatedTimestamp).toISOString() : null,
-            updatedTimestamp,
-            url: `${baseUrl}/workspace/${workspaceId}/${page.id}`,
-            inTrash: page.inTrash,
-            rank,
-          };
-        })
-        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      const compact = parsed.view === "compact";
+      const tagOptions = !compact || normalizedTag ? getWorkspaceTagOptionMaps(meta).byId : undefined;
+      const pageTags = (page: WorkspacePageEntry) =>
+        tagOptions ? resolveTagLabels(getStringArray(page.tagsArray), tagOptions) : [];
+      const filtered: Array<{ page: WorkspacePageEntry; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
+      for (const page of pages) {
+        const rank = getSearchMatchRank(page.title, q, matchMode);
+        if (rank === null) continue;
+        const tags = normalizedTag ? pageTags(page) : undefined;
+        if (tags && !tags.some(tag => tag.toLocaleLowerCase().includes(normalizedTag))) continue;
+        filtered.push({ page, rank, updatedTimestamp: page.updatedDate ?? page.createDate ?? 0, tags });
+      }
 
       filtered.sort((a, b) => {
         if (sortBy === "updatedAt") {
@@ -5791,21 +5778,24 @@ export function registerDocTools(
         } else if (a.updatedTimestamp !== b.updatedTimestamp) {
           return b.updatedTimestamp - a.updatedTimestamp;
         }
-        const titleOrder = (a.title ?? "").localeCompare(b.title ?? "");
-        return titleOrder !== 0 ? titleOrder : a.docId.localeCompare(b.docId);
+        const titleOrder = (a.page.title ?? "").localeCompare(b.page.title ?? "");
+        return titleOrder !== 0 ? titleOrder : a.page.id.localeCompare(b.page.id);
       });
 
       const totalCount = filtered.length;
-      const matches = filtered
-        .slice(offset, offset + limit)
-        .map((entry) => ({
-          docId: entry.docId,
-          title: entry.title,
-          tags: entry.tags,
-          updatedAt: entry.updatedAt,
-          url: entry.url,
-          inTrash: entry.inTrash,
-        }));
+      const baseUrl = compact ? undefined : affineBaseUrl(endpoint, gql.baseUrl);
+      const matches = filtered.slice(offset, offset + limit).map(({ page, tags, updatedTimestamp }) => {
+        const identity = { docId: page.id, title: page.title, inTrash: page.inTrash };
+        if (compact) return identity;
+        return {
+          docId: identity.docId,
+          title: identity.title,
+          tags: tags ?? pageTags(page),
+          updatedAt: updatedTimestamp > 0 ? new Date(updatedTimestamp).toISOString() : null,
+          url: `${baseUrl}/workspace/${workspaceId}/${page.id}`,
+          inTrash: identity.inTrash,
+        };
+      });
       const hasMore = offset + matches.length < totalCount;
 
       return text({
@@ -5831,7 +5821,7 @@ export function registerDocTools(
     "search_docs",
     {
       title: "Search Documents by Title",
-      description: "Fast search for documents by title using workspace metadata. Much faster than exporting each doc. Returns docId, title, direct URL, and inTrash for each match, plus offset/limit pagination state (hasMore, truncated, and nextOffset).",
+      description: "Fast search for documents by title using workspace metadata. Much faster than exporting each doc. Returns docId, title, and inTrash for each match; full results also include the direct URL. Both views include pagination (hasMore, truncated, and nextOffset).",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)."),
         query: z.string().describe("Search query — matched case-insensitively against doc titles."),
@@ -5841,6 +5831,7 @@ export function registerDocTools(
         tag: z.string().optional().describe("Optional tag filter (case-insensitive substring match against resolved tag names)."),
         sortBy: z.enum(["relevance", "updatedAt"]).optional().describe("Sort by match relevance (default) or by updatedAt."),
         sortDirection: z.enum(["asc", "desc"]).optional().describe("Sort direction for updatedAt sorting (default: desc)."),
+        view: z.enum(["full", "compact"]).optional().describe("Compact returns only docId, title, and inTrash for each match."),
       },
     },
     searchDocsHandler as any

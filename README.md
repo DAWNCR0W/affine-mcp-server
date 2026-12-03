@@ -271,7 +271,7 @@ Domains:
 
 - Workspace: create, inspect, update, delete, and traverse workspaces
 - Organization: collections, collection-rule sync, workspace blueprints, and experimental organize or folder helpers
-- Documents: search, read, create, publish, move, tag, custom properties, import/export, semantic composition, template inspection and native instantiation, capability and fidelity reporting, and block-level mutation
+- Documents: search, read, create, publish, move, tag, custom properties, import/export, semantic composition, template inspection and native instantiation, capability and fidelity reporting, and block-level mutation. Pass `view: "compact"` to `search_docs` for smaller title search results.
 - Databases: create columns, add rows, update rows, inspect schema, add table/kanban views, and compose database structures from intent
 - Comments: list, create, update, delete, and resolve
 - History: version history listing

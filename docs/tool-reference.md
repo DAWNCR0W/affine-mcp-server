@@ -226,7 +226,7 @@ by the server. Reproduce synthetic payload measurements with
 fixtures (60 content blocks, 10 dated headings, references, and 40 database rows).
 
 `search_docs` uses zero-based `offset` pagination over the matching metadata
-entries. Its response includes `offset`, `limit`, `totalCount`, `hasMore`,
+entries. Set `view: "compact"` for result rows containing only `docId`, `title`, and `inTrash`. Omitting `view` keeps full rows. Its response includes `offset`, `limit`, `totalCount`, `hasMore`,
 `truncated`, and `nextOffset` alongside `results`:
 
 - `hasMore` is true when another matching page remains after the returned rows.
