@@ -36,7 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Rewrite inline document references when moving a page and remove source canvas frame membership when moving blocks (#534).
+- Report which parts of a move were confirmed when a verification read fails.
 - Restore blob uploads, native document creation and template use, and app-property handling on AFFiNE 0.27.5-beta.4. Report partial document deletion while AFFiNE still serves its content (#535).
+- Serialize competing blob downloads to the same file and bound waits for a busy destination and for blob protocol detection.
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
 - Support `--help` and `-h` on CLI subcommands.
 - Validate upstream GraphQL response envelopes so malformed responses produce actionable errors.

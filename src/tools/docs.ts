@@ -6921,7 +6921,7 @@ export function registerDocTools(
     workspaceId: string,
     parentDocId: string,
     docId: string,
-  ): Promise<boolean> {
+  ): Promise<boolean | "unverified"> {
     const parentSnapshot = await loadDoc(socket, workspaceId, parentDocId);
     if (!parentSnapshot.missing) {
       throw new Error(`Source parent document ${parentDocId} was not found.`);
@@ -6947,7 +6947,13 @@ export function registerDocTools(
       parentDocId,
       Buffer.from(delta).toString("base64"),
     );
-    if (await parentContainsLinkedDocument(socket, workspaceId, parentDocId, docId)) {
+    let sourceStillLinked: boolean;
+    try {
+      sourceStillLinked = await parentContainsLinkedDocument(socket, workspaceId, parentDocId, docId);
+    } catch {
+      return "unverified";
+    }
+    if (sourceStillLinked) {
       throw new Error(`Source link removal could not be verified in parent ${parentDocId}.`);
     }
     return true;

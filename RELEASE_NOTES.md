@@ -12,6 +12,7 @@
 - Preserve links and formatting across Markdown import and export, legacy rich-text editing, and document moves. Preserve existing values when editing older databases and keep canvas frame membership and geometry consistent (#506, #510–#512, #518–#524, #530, #534).
 - Skip unchanged database and explorer-icon writes, reuse mindmap layout measurements, serialize MCP responses once, and remove redundant encoding from large Base64 uploads (#517, #520, #527, #531, #533).
 - Make document revisions consistent across equivalent snapshots. When AFFiNE acknowledges a deletion and the content is still readable, `delete_doc` reports a partial result (#535).
+- Serialize competing file downloads and report confirmed progress when a document move needs manual verification.
 
 ### Compatibility
 - The canonical surface stays at 124 tools. Existing profile defaults and single-item calls carry forward. Choose `compact` after migrating callers to the [batch equivalents](docs/configuration-and-deployment.md#use-a-tool-profile).

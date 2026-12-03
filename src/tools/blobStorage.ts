@@ -78,6 +78,7 @@ type BlobUploadGraphQLResponse = {
 const DEFAULT_GET_BLOB_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_GET_BLOB_MAX_BYTES = 25 * 1024 * 1024;
 const GET_BLOB_TIMEOUT_MS = 30_000;
+const BLOB_PROTOCOL_PROBE_TIMEOUT_MS = 2_000;
 const MAX_BLOB_PROTOCOL_ERROR_BYTES = 4096;
 const AFFINE_BLOB_PREFIX = "affine://blob/";
 // Image types MCP clients render inline; anything else is returned as an embedded resource.
@@ -412,6 +413,16 @@ function validateOutputFilename(filename: string, fromKey: boolean): string {
   return filename;
 }
 
+async function statBlobOutputSymlink(location: string, fileRoots: string[]) {
+  const resolved = await realpath(location).catch(() => null);
+  if (!resolved || !fileRoots.some((root) => isAtOrWithinRoot(resolved, root))) {
+    throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  }
+  const target = await stat(resolved).catch(() => null);
+  if (!target) throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
+  return target;
+}
+
 /**
  * Resolves where get_blob may write outputPath without touching the disk.
  * Only existing ancestors are resolved with realpath, so a symlinked
@@ -437,7 +448,8 @@ export async function resolveBlobOutputTarget(
   }
   const normalized = path.resolve(outputPath);
   const directoryHint = /[\\/]$/.test(outputPath);
-  const existing = await stat(normalized).catch(() => null);
+  const leaf = await lstat(normalized).catch(() => null);
+  const existing = leaf?.isSymbolicLink() ? await statBlobOutputSymlink(normalized, fileRoots) : leaf;
 
   let directory: string;
   let filename: string;
@@ -484,6 +496,7 @@ export async function resolveBlobOutputTarget(
       if (!current.isFile() && !current.isSymbolicLink()) {
         throw new Error("outputPath exists and is not a regular file.");
       }
+      if (current.isSymbolicLink() && directoryTarget) await statBlobOutputSymlink(finalPath, fileRoots);
       exists = true;
     }
   }
@@ -511,20 +524,50 @@ async function createBlobOutputDirectories(target: BlobOutputTarget, fileRoots: 
   return directory;
 }
 
+function blobOutputQueueKey(destination: string): string {
+  // Keep equivalent names in one queue on case-insensitive and Unicode-normalizing volumes.
+  return destination.normalize("NFC").toLowerCase();
+}
+
+function blobOutputExists(destination: string): ToolFailure {
+  return new ToolFailure(
+    `outputPath already exists: ${destination}`,
+    "blob_output_exists",
+    "Pass overwrite: true to replace the file, or choose another outputPath.",
+  );
+}
+
 // Tail of the pending writes for each destination file in this process.
 const outputWrites = new Map<string, Promise<unknown>>();
 
 /** Runs writes to the same destination one after another, so publication and cleanup never overlap. */
-async function serializeOutputWrite<T>(destination: string, write: () => Promise<T>): Promise<T> {
+async function serializeOutputWrite<T>(
+  destination: string,
+  write: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const previous = outputWrites.get(destination) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(write);
-  const tail = current.catch(() => undefined);
-  outputWrites.set(destination, tail);
-  try {
-    return await current;
-  } finally {
+  let abortWait: (() => void) | undefined;
+  const current = previous.then(() => {
+    if (abortWait) signal?.removeEventListener("abort", abortWait);
+    signal?.throwIfAborted();
+    return write();
+  });
+  // A timed-out caller leaves the queue in place until its predecessor and
+  // any in-flight file I/O have settled.
+  const tail: Promise<unknown> = current.catch(() => undefined).finally(() => {
     if (outputWrites.get(destination) === tail) outputWrites.delete(destination);
-  }
+  });
+  outputWrites.set(destination, tail);
+  if (!signal) return current;
+  return Promise.race([
+    current,
+    new Promise<never>((_resolve, reject) => {
+      abortWait = () => reject(new Error("Blob download timed out."));
+      if (signal.aborted) abortWait();
+      else signal.addEventListener("abort", abortWait, { once: true });
+    }),
+  ]);
 }
 
 type BlobOutputOptions = { maxBytes: number; overwrite: boolean; fileRoots: string[]; signal?: AbortSignal };
@@ -553,7 +596,11 @@ export async function writeBlobOutput(
 
   const directory = await createBlobOutputDirectories(target, options.fileRoots);
   const finalPath = path.join(directory, target.filename);
-  return serializeOutputWrite(finalPath, () => streamBlobOutput(response, directory, finalPath, options));
+  return serializeOutputWrite(
+    blobOutputQueueKey(finalPath),
+    () => streamBlobOutput(response, directory, finalPath, options),
+    options.signal,
+  );
 }
 
 async function streamBlobOutput(
@@ -575,11 +622,7 @@ async function streamBlobOutput(
     );
   } catch (error) {
     if (errorCode(error) === "EEXIST" && !options.overwrite) {
-      throw new ToolFailure(
-        `outputPath already exists: ${finalPath}`,
-        "blob_output_exists",
-        "Pass overwrite: true to replace the file, or choose another outputPath.",
-      );
+      throw blobOutputExists(finalPath);
     }
     throw new Error(OUTPUT_OUTSIDE_ROOTS_ERROR);
   }
@@ -679,12 +722,25 @@ async function requiresBlobSource(response: Response): Promise<boolean> {
   if (response.status !== 403 || !response.headers.get("content-type")?.startsWith("application/json")) {
     return false;
   }
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const error = JSON.parse(await readLimitedResponseBody(response, MAX_BLOB_PROTOCOL_ERROR_BYTES, "Blob error"));
+    const body = await Promise.race([
+      readLimitedResponseBody(response, MAX_BLOB_PROTOCOL_ERROR_BYTES, "Blob error"),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), BLOB_PROTOCOL_PROBE_TIMEOUT_MS);
+      }),
+    ]);
+    if (body === null) {
+      cancelResponseBody(response);
+      return false;
+    }
+    const error = JSON.parse(body);
     return error?.name === "UNSUPPORTED_CLIENT_VERSION"
       && error.data?.requiredVersion === ">=0.27.0 (source-scoped blob protocol)";
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -734,13 +790,6 @@ export function registerBlobTools(
       const target = outputPath === undefined
         ? undefined
         : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
-      if (target?.exists && !overwrite) {
-        throw new ToolFailure(
-          `outputPath already exists: ${target.path}`,
-          "blob_output_exists",
-          "Pass overwrite: true to replace the file, or choose another outputPath.",
-        );
-      }
       let url = new URL(
         `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`,
       );
@@ -749,6 +798,12 @@ export function registerBlobTools(
       const timeout = setTimeout(() => controller.abort(), GET_BLOB_TIMEOUT_MS);
       let response: Response | undefined;
       try {
+        if (target?.exists && !overwrite) {
+          // Recheck under the write queue: an unfinished exclusive write may still be removed.
+          await serializeOutputWrite(blobOutputQueueKey(target.path), async () => {
+            if (await lstat(target.path).catch(() => null)) throw blobOutputExists(target.path);
+          }, controller.signal);
+        }
         // Bound authentication too. A late auth resolution must not start a request.
         const { headers } = await Promise.race([
           gql.getConnectionAuth(),
