@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Bound Unicode processing for outline previews and length-limited Markdown exports.
+
 ### Added
 - Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
 - `get_blob` accepts `outputPath` to save a blob to the server host and return its metadata (`path`, `contentType`, `size`, `sha256`). This requires `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` and a server configuration that allows file writes. Files are created with mode `0600` on POSIX and replaced only with `overwrite: true`. Calls without `outputPath` remain inline.

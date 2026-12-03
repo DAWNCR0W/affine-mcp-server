@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import * as Y from 'yjs';
 import { z as outputZ } from 'zod/v4';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
-import { selectMarkdown, TRUNCATION_MARKER, writeResponse } from '../dist/util/responseViews.js';
+import { readBlockView, selectMarkdown, TRUNCATION_MARKER, writeResponse } from '../dist/util/responseViews.js';
 import { toolOutputSchemaFor } from '../dist/toolOutputSchemas.js';
 import { text, toolError } from '../dist/util/mcp.js';
 import { createResponseFixture, legacyCases, normalizeLegacyResponse, databaseDocId, databaseBlockId } from './support/response-fixture.mjs';
@@ -105,6 +105,10 @@ try {
   assert.equal(selectMarkdown('no headings', { tailSections: 3 }).markdown, 'no headings');
   assert.equal(selectMarkdown('😀😀', { maxChars: 1 }).markdown, '…');
   assert.equal(Array.from(selectMarkdown('😀'.repeat(100), { maxChars: 30 }).markdown).length, 30);
+  assert.deepEqual(selectMarkdown('a😀z', { maxChars: 3 }), { markdown: 'a😀z', truncated: false });
+  assert.equal(selectMarkdown('😀'.repeat(100000), { maxChars: 3 }).markdown, '😀😀…');
+  const longBlock = { ...full.blocks.find(b => b.id === 'b02'), text: 'a'.repeat(79) + '😀b'.repeat(100000) };
+  assert.equal(readBlockView(longBlock, 'outline').text, 'a'.repeat(79) + '😀');
   console.log('PASS: last 3 of 10 dated sections, heading lookup, fenced/Setext headings and explicit truncation');
 
   for (const [name, args] of legacyCases.filter(([name]) => !['read_doc', 'export_doc_markdown', 'read_database_cells'].includes(name))) {
