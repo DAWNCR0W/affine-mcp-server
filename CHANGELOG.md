@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skip remote database maintenance writes when the stored state is already current.
 - Reuse visible subtree measurements when laying out native mindmaps.
 - Avoid repeated rich-text flattening when importing multiline Markdown list items.
+- Serialize JSON objects and arrays once when preparing MCP text and structured responses.
 
 ### Added
 - Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
