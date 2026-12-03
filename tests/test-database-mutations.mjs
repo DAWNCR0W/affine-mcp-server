@@ -218,6 +218,16 @@ try {
   assert.equal(board.columns[1].hidden, true);
   assert.deepEqual(views.get(1).groupBy, plainView.groupBy);
   assert.deepEqual((await readCells()).rows[0].cells.Notes.deltas, formatted);
+  // Older snapshots can store a row as a plain record instead of a Y.Map.
+  const cellsMap = db.get("prop:cells");
+  const storedStage = { columnId: "status", value: "active" };
+  cellsMap.set("row-b", { status: storedStage, tags: { columnId: "tags", value: ["keep"] } });
+  assert.equal((await readCells()).rows[1].cells.Stage.value, "Active");
+  assert.deepEqual((await readCells()).rows[1].cells.Tags.value, ["Keep"]);
+  await call("update_database_row", { databaseBlockId, rowBlockId: "row-b", cells: { Tags: [] } });
+  assert.deepEqual(cellsMap.get("row-b").get("status"), storedStage);
+  assert.equal((await readCells()).rows[1].cells.Stage.value, "Active");
+  assert.deepEqual((await readCells()).rows[1].cells.Tags.value, []);
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {
   for (const socket of wss.clients) socket.terminate();

@@ -8814,7 +8814,9 @@ export function registerDocTools(
     if (existing instanceof Y.Map) {
       return existing;
     }
-    const rowCells = new Y.Map<any>();
+    const storedCells = existing && typeof existing === "object" && !Array.isArray(existing)
+      && !(existing instanceof Y.AbstractType) ? Object.entries(existing) : [];
+    const rowCells = new Y.Map<any>(storedCells);
     cellsMap.set(rowBlockId, rowCells);
     return rowCells;
   }
@@ -8914,7 +8916,7 @@ export function registerDocTools(
     if (value instanceof Y.Map) {
       return value.get(key);
     }
-    if (value && typeof value === "object") {
+    if (value && typeof value === "object" && Object.hasOwn(value, key)) {
       return (value as Record<string, unknown>)[key];
     }
     return undefined;
@@ -9370,7 +9372,7 @@ export function registerDocTools(
             cells[col.name || col.id] = { columnId: col.id, type: col.type, value };
             continue;
           }
-          const cellEntry = rowCells instanceof Y.Map ? rowCells.get(col.id) : undefined;
+          const cellEntry = databaseRecordValue(rowCells, col.id);
           if (cellEntry === undefined) {
             continue;
           }
