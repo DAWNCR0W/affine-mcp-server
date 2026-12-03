@@ -234,7 +234,7 @@ Important note for AFFiNE Cloud:
 Prebuilt images are published to GHCR:
 
 - `ghcr.io/dawncr0w/affine-mcp-server:latest`
-- `ghcr.io/dawncr0w/affine-mcp-server:3.16.0`
+- `ghcr.io/dawncr0w/affine-mcp-server:3.17.0`
 
 Example:
 
@@ -247,7 +247,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.16.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.17.0
 ```
 
 Health endpoints:
@@ -507,7 +507,7 @@ Available profiles:
 - `core`: expose the compact everyday surface for workspace/doc discovery, basic document authoring, tags, and database row/schema edits; omits admin tools, cleanup tools, experimental organize tools, and destructive tools
 - `authoring`: expose non-destructive creation and editing tools, including semantic pages, native templates, database composition, and edgeless canvas authoring; omits admin, cleanup, destructive, and experimental organize tools
 
-Existing profiles keep their tool names and response formats. Set `AFFINE_TOOL_PROFILE=compact` once callers use these batch requests. Keep `workspaceId`, `docId`, and any `expectedRevision` at the top level.
+Set `AFFINE_TOOL_PROFILE=compact` once callers use these batch requests. Keep `workspaceId`, `docId`, and any `expectedRevision` at the top level. You can keep using the single-item names in any existing profile that exposes them.
 
 | Single-item tool | Batch request | Single-item result |
 | --- | --- | --- |
@@ -522,6 +522,8 @@ Existing profiles keep their tool names and response formats. Set `AFFINE_TOOL_P
 Profile, group, and tool names are validated at startup. An unknown value stops the server instead of falling back to a broader tool surface. This prevents a configuration typo from silently enabling tools that an operator intended to hide.
 
 ### Disable whole groups
+
+Starting with 3.17.0, disabling `docs.table` also hides `update_table_cell` and `update_table_column_widths`. Disabling `docs.edgeless` alone leaves generic `delete_block` available, including for edgeless block IDs. To retain the previous restriction, add `delete_block` to `AFFINE_DISABLED_TOOLS`.
 
 Example:
 

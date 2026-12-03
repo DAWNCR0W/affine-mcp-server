@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.0] - 2026-12-03
+
 ### Changed
+- Keep `tools/list` and capability discovery aligned with OAuth and profile filters. The `docs.table` group covers table cell and width edits. The `docs.edgeless` group leaves generic `delete_block` available. To keep it hidden, add it to `AFFINE_DISABLED_TOOLS` (#534).
+- Use canonical document revisions across equivalent AFFiNE snapshots and apply pending updates consistently between the Yjs and native engines (#535).
+- Refresh the README with a shorter quick start, compatibility guidance, and a canvas example (#537).
 - Bound Unicode processing for outline previews and length-limited Markdown exports.
 - Skip remote database maintenance writes when the stored state is already current.
 - Reuse visible subtree measurements when laying out native mindmaps.
@@ -17,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Avoid writing explorer icons that are already present or already cleared.
 
 ### Added
+- Add the opt-in `compact` profile, which uses the batch canvas, database, and block tools in place of five single-item entries (#535).
+- Add an opt-in `get_capabilities` summary with the active profile and tool counts (#536).
+- Add `return: "minimal"` to `update_database_rows` and `return: "after" | "minimal"` to `update_blocks` (#535).
+- Accept a readable source `docId` in `get_blob` for deployments that require document-scoped blob access (#535).
 - Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
 - `get_blob` accepts `outputPath` to save a blob to the server host and return its metadata (`path`, `contentType`, `size`, `sha256`). This requires `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` and a server configuration that allows file writes. Files are created with mode `0600` on POSIX and replaced only with `overwrite: true`. Calls without `outputPath` remain inline.
 - Let `list_comments` skip comment and reply snapshots for metadata-only reads.
@@ -26,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add metadata-only blob reads for size and checksum checks without returning the binary payload.
 
 ### Fixed
+- Rewrite inline document references when moving a page and remove source canvas frame membership when moving blocks (#534).
+- Restore blob uploads, native document creation and template use, and app-property handling on AFFiNE 0.27.5-beta.4. Report partial document deletion while AFFiNE still serves its content (#535).
 - Preserve every destination when importing Markdown paragraphs that contain multiple links.
 - Support `--help` and `-h` on CLI subcommands.
 - Validate upstream GraphQL response envelopes so malformed responses produce actionable errors.
@@ -1164,4 +1175,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.14.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.14.0
 [3.15.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.15.0
 [3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.16.0...HEAD
+[3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.0...HEAD

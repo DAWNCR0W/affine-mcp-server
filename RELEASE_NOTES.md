@@ -1,5 +1,28 @@
 # Release Notes
 
+## Version 3.17.0 (2026-12-03)
+
+### Highlights
+- Reduce the advertised tool list from 124 to 119 with `AFFINE_TOOL_PROFILE=compact`. Consolidate single-item canvas, database-row, and block edits into the existing batch tools.
+- Pass `{"view":"summary"}` to `get_capabilities` for the active profile and enabled and supported tool counts. Omit the argument to keep the full response.
+- Run against AFFiNE 0.27.4 and 0.27.5-beta.4, including the beta's document-scoped attachment reads, native templates, and workspace properties.
+
+### What Changed
+- Request smaller batch edit receipts, compact title search results, metadata-only comments and notifications, or a page of mindmap nodes. Blob reads can omit the binary payload, use a readable source document ID, or save directly to a configured directory on the MCP server host (#502, #503, #513–#516, #535).
+- Preserve links and formatting across Markdown import and export, legacy rich-text editing, and document moves. Preserve existing values when editing older databases and keep canvas frame membership and geometry consistent (#506, #510–#512, #518–#524, #530, #534).
+- Skip unchanged database and explorer-icon writes, reuse mindmap layout measurements, serialize MCP responses once, and remove redundant encoding from large Base64 uploads (#517, #520, #527, #531, #533).
+- Make document revisions consistent across equivalent snapshots. When AFFiNE acknowledges a deletion and the content is still readable, `delete_doc` reports a partial result (#535).
+
+### Compatibility
+- The canonical surface stays at 124 tools. Existing profile defaults and single-item calls carry forward. Choose `compact` after migrating callers to the [batch equivalents](docs/configuration-and-deployment.md#use-a-tool-profile).
+- If you disable `docs.edgeless` and rely on it to hide `delete_block`, add `delete_block` to `AFFINE_DISABLED_TOOLS` before upgrading. Disabling `docs.table` now also hides `update_table_cell` and `update_table_column_widths` (#534).
+- Refresh an older rejected revision with `get_doc_revision` before retrying the edit. Use a readable document containing the attachment as `get_blob.docId` on servers that require scoped access.
+- Node.js 20.18.1 remains the minimum. Realtime protocol 2 supports reads only, and 0.27.5-beta.2 remains unsupported.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @NazarkinRoman for contributing server-host blob downloads.
+
 ## Version 3.16.0 (2026-11-30)
 
 ### Highlights
