@@ -9206,43 +9206,51 @@ export function registerDocTools(
     }
   }
 
-  // ADD DATABASE ROW
-  const addDatabaseRowHandler = async (parsed: {
+  type DatabaseRowContext = {
     workspaceId?: string;
     docId: string;
     databaseBlockId: string;
-    cells: Record<string, unknown>;
-    linkedDocId?: string;
-  }) => {
+  };
+
+  type DatabaseRowValues = { cells: Record<string, unknown>; linkedDocId?: string };
+
+  async function addDatabaseRows(parsed: DatabaseRowContext, rows: DatabaseRowValues[]) {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
       const creatorId = await fetchCurrentUserId(gql);
-      const rowBlockId = addDatabaseRowToBlock({
+      const rowBlockIds = rows.map((row, index) => addDatabaseRowToBlock({
         blocks: ctx.blocks,
         dbBlock: ctx.dbBlock,
         cellsMap: ctx.cellsMap,
         databaseBlockId: parsed.databaseBlockId,
-        lookup: ctx,
-        cells: parsed.cells,
-        linkedDocId: parsed.linkedDocId,
+        // Rebuild after rows that may have created new select options.
+        lookup: index === 0 ? ctx : buildDatabaseColumnLookup(readColumnDefs(ctx.dbBlock)),
+        cells: row.cells,
+        linkedDocId: row.linkedDocId,
         creatorId,
-      });
-
+      }));
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-
-      return text({
-        added: true,
-        rowBlockId,
-        databaseBlockId: parsed.databaseBlockId,
-        cellCount: Object.keys(parsed.cells).length,
-        linkedDocId: parsed.linkedDocId || null,
-      });
+      return rowBlockIds;
     } finally {
+      ctx.doc.destroy();
       ctx.socket.disconnect();
     }
+  }
+
+  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
+
+  const addDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowValues) => {
+    const [rowBlockId] = await addDatabaseRows(parsed, [parsed]);
+    return text({
+      added: true,
+      rowBlockId,
+      databaseBlockId: parsed.databaseBlockId,
+      cellCount: Object.keys(parsed.cells).length,
+      linkedDocId: parsed.linkedDocId || null,
+    });
   };
   server.registerTool(
     "add_database_row",
@@ -9260,46 +9268,21 @@ export function registerDocTools(
     addDatabaseRowHandler as any
   );
 
-  const addDatabaseRowsHandler = async (parsed: {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    rows: Array<{ cells: Record<string, unknown>; linkedDocId?: string }>;
-  }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
-    try {
-      const creatorId = await fetchCurrentUserId(gql);
-      const rowBlockIds = parsed.rows.map(row => addDatabaseRowToBlock({
-        blocks: ctx.blocks,
-        dbBlock: ctx.dbBlock,
-        cellsMap: ctx.cellsMap,
-        databaseBlockId: parsed.databaseBlockId,
-        lookup: buildDatabaseColumnLookup(readColumnDefs(ctx.dbBlock)), // Rebuilt so options created by earlier rows resolve.
-        cells: row.cells,
-        linkedDocId: row.linkedDocId,
-        creatorId,
-      }));
-      // Nothing is pushed unless every row was valid.
-      const delta = ctx.pendingUpdate.finish();
-      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      return text({ added: rowBlockIds.length, rowBlockIds, databaseBlockId: parsed.databaseBlockId });
-    } finally {
-      ctx.socket.disconnect();
-    }
+  const addDatabaseRowsHandler = async (parsed: DatabaseRowContext & { rows: DatabaseRowValues[] }) => {
+    const rowBlockIds = await addDatabaseRows(parsed, parsed.rows);
+    return text({ added: rowBlockIds.length, rowBlockIds, databaseBlockId: parsed.databaseBlockId });
   };
   server.registerTool(
     "add_database_rows",
     {
       title: "Add Database Rows",
-      description: "Add many rows to an AFFiNE database block with one write. Each row is {cells, linkedDocId?} with the same cell rules as add_database_row. Atomic: an invalid row rejects the whole call. Returns row block ids in input order.",
+      description: "Add 1–200 database rows atomically in one write. An invalid row rejects the whole call. Returns row block IDs in input order.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rows: z.array(z.object({
-          cells: z.record(z.unknown()).describe("Map of column name (or column ID) to cell value, as in add_database_row."),
+          cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
           linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID."),
         })).min(1).max(200),
       },
@@ -9572,11 +9555,7 @@ export function registerDocTools(
     readDatabaseColumnsHandler as any
   );
 
-  type DatabaseRowEdit = {
-    rowBlockId: string;
-    cells: Record<string, unknown>;
-    linkedDocId?: string;
-  };
+  type DatabaseRowEdit = DatabaseRowValues & { rowBlockId: string };
 
   function applyDatabaseRowEdit(
     ctx: DatabaseDocContext,
@@ -9611,30 +9590,37 @@ export function registerDocTools(
     }
   }
 
-  const updateDatabaseRowHandler = async (parsed: DatabaseRowEdit & {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    createOption?: boolean;
-  }) => {
+  async function updateDatabaseRows(parsed: DatabaseRowContext & { createOption?: boolean }, rows: DatabaseRowEdit[]) {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
+    const rowBlockIds = rows.map(row => row.rowBlockId);
+    if (new Set(rowBlockIds).size !== rowBlockIds.length) throw new Error("Duplicate row block IDs.");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
-      applyDatabaseRowEdit(ctx, parsed.databaseBlockId, parsed, parsed.createOption ?? true);
-
+      // Use a private snapshot so rows share newly created select options.
+      // An invalid row discards the snapshot without writing.
+      const createOption = parsed.createOption ?? true;
+      ctx.doc.transact(() => {
+        for (const row of rows) {
+          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, createOption);
+        }
+      });
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-
-      return text({
-        updated: true,
-        rowBlockId: parsed.rowBlockId,
-        cellCount: Object.keys(parsed.cells).length,
-      });
+      return rowBlockIds;
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();
     }
+  }
+
+  const updateDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowEdit & { createOption?: boolean }) => {
+    await updateDatabaseRows(parsed, [parsed]);
+    return text({
+      updated: true,
+      rowBlockId: parsed.rowBlockId,
+      cellCount: Object.keys(parsed.cells).length,
+    });
   };
   server.registerTool(
     "update_database_row",
@@ -9655,52 +9641,29 @@ export function registerDocTools(
     withWriteResponse("update_database_row", updateDatabaseRowHandler) as any
   );
 
-  const updateDatabaseRowsHandler = async (parsed: {
-    workspaceId?: string;
-    docId: string;
-    databaseBlockId: string;
-    rows: DatabaseRowEdit[];
-    createOption?: boolean;
-  }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-    const rowBlockIds = parsed.rows.map(row => row.rowBlockId);
-    if (new Set(rowBlockIds).size !== rowBlockIds.length) throw new Error("Duplicate row block IDs.");
-    const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
-    try {
-      // Validate against a private snapshot so rows can share newly created
-      // select options. Discard the whole snapshot if any row fails.
-      ctx.doc.transact(() => {
-        for (const row of parsed.rows) {
-          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, parsed.createOption ?? true);
-        }
-      });
-      const delta = ctx.pendingUpdate.finish();
-      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
-      return text({ updated: rowBlockIds.length, rowBlockIds });
-    } finally {
-      ctx.doc.destroy();
-      ctx.socket.disconnect();
-    }
+  const updateDatabaseRowsHandler = async (parsed: DatabaseRowContext & { rows: DatabaseRowEdit[]; createOption?: boolean }) => {
+    const rowBlockIds = await updateDatabaseRows(parsed, parsed.rows);
+    return text({ updated: rowBlockIds.length, rowBlockIds });
   };
   server.registerTool(
     "update_database_rows",
     {
       title: "Update Database Rows",
-      description: "Update 1–200 existing rows in one database and one content write. Uses the same cell value rules as update_database_row. An invalid row rejects the entire batch.",
+      description: "Update 1–200 distinct rows in one database atomically. An invalid row rejects the whole call.",
       inputSchema: {
+        return: z.enum(["full", "after", "minimal"]).optional().describe("Full and after return the update count, row IDs and revision. Minimal returns ok, rowBlockIds and revision."),
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         databaseBlockId: z.string().min(1),
         rows: z.array(z.object({
           rowBlockId: z.string().min(1),
-          cells: z.record(z.unknown()).describe("Column names or IDs mapped to new cell values."),
+          cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
           linkedDocId: z.string().optional().describe("Link the row to an existing document by ID."),
         }).strict()).min(1).max(200),
         createOption: z.boolean().optional().describe("Create missing select or multi-select options (default true)."),
       },
     },
-    updateDatabaseRowsHandler as any
+    withWriteResponse("update_database_rows", updateDatabaseRowsHandler) as any
   );
 
   const composeDatabaseFromIntentCore = async (parsed: {

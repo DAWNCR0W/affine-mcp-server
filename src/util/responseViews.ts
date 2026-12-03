@@ -3,9 +3,18 @@ import type { TextDelta } from "../markdown/types.js";
 import { text } from "./mcp.js";
 
 export const WRITE_RESPONSE_TOOLS = [
-  "update_block", "delete_block", "append_block", "append_markdown", "move_block", "update_database_row",
+  "update_block", "delete_block", "append_block", "append_markdown", "move_block", "update_database_row", "update_database_rows",
 ] as const;
 export type WriteResponseMode = "full" | "after" | "minimal";
+
+export function minimalWriteResponseIdField(name: string) {
+  switch (name) {
+    case "append_markdown": return "blockIds";
+    case "delete_block": return "deletedIds";
+    case "update_database_rows": return "rowBlockIds";
+    default: return "blockId";
+  }
+}
 
 /** Shape only successful receipts. Errors and partial-write recovery details stay intact. */
 export function writeResponse(name: string, mode: WriteResponseMode | undefined, result: any) {
@@ -15,10 +24,9 @@ export function writeResponse(name: string, mode: WriteResponseMode | undefined,
     (Array.isArray(payload.missing) && payload.missing.length > 0) ||
     ["partial", "failed", "not_applied"].includes(payload.status)) return result;
   if (mode === "minimal") {
-    const ids = name === "delete_block" ? { deletedIds: payload.deletedIds }
-      : name === "append_markdown" ? { blockIds: payload.blockIds }
-      : { blockId: payload.blockId ?? payload.rowBlockId };
-    return { ...result, ...text({ ok: true, ...ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
+    const idField = minimalWriteResponseIdField(name);
+    const ids = idField === "blockId" ? payload.blockId ?? payload.rowBlockId : payload[idField];
+    return { ...result, ...text({ ok: true, [idField]: ids, ...(payload.revision !== undefined ? { revision: payload.revision } : {}) }) };
   }
   const after = { ...payload };
   for (const key of ["previous", "deletedBlock", "deletedBlocks", "fromParentId", "fromIndex"]) delete after[key];

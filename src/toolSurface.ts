@@ -352,7 +352,9 @@ const AUTHORING_EXCLUDED_GROUPS = new Set([
 ]);
 
 const COMPACT_EXCLUDED_TOOLS = new Set<ToolName>([
+  "add_database_row",
   "add_surface_element",
+  "update_database_row",
   "update_surface_element",
 ]);
 

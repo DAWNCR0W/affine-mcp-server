@@ -1,7 +1,7 @@
 import { z, type ZodType } from "zod/v4";
 
 import { type ToolName } from "./toolSurface.js";
-import { WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
+import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
 type FieldKind =
   | "string"
@@ -301,7 +301,7 @@ function createToolOutputSchema(name: string) {
     advertisedBranches = [verifiedDeletion, partialDeletion, deletionError];
     alternatives = z.union(advertisedBranches);
   } else if (WRITE_RESPONSE_TOOLS.includes(name as typeof WRITE_RESPONSE_TOOLS[number])) {
-    const idField = name === "delete_block" ? "deletedIds" : name === "append_markdown" ? "blockIds" : "blockId";
+    const idField = minimalWriteResponseIdField(name);
     const minimal = z.object({
       ok: z.literal(true),
       [idField]: idField === "blockId" ? z.string() : z.array(z.string()),
