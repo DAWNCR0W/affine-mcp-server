@@ -277,7 +277,7 @@ Domains:
 - History: version history listing
 - Users and authentication: current user, sign-in, and profile/settings
 - Notifications: list and mark notifications as read
-- Blob storage: upload, download (inline or to an allowed local directory), delete, and cleanup blobs ([safeguards](docs/configuration-and-deployment.md#blob-upload-and-download-safeguards))
+- Blob storage: upload, download (inline, metadata-only, or to an allowed local directory), delete, and cleanup blobs ([safeguards](docs/configuration-and-deployment.md#blob-upload-and-download-safeguards))
 
 For new document content, use `create_doc` for an optional single plain-text
 paragraph and `create_doc_from_markdown` for native headings, lists, links,

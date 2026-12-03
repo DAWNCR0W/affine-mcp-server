@@ -417,6 +417,7 @@ async function listen(handler) {
 
 async function testGetBlobContract() {
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const binary = Buffer.alloc(1024 * 1024, 0xad);
   // Stands in for a pre-signed object-storage URL on another origin.
   const storage = await listen((req, res) => {
     if (req.url.startsWith("/second-hop")) {
@@ -436,6 +437,9 @@ async function testGetBlobContract() {
     } else if (req.url === `${blobs}notes.txt`) {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       res.end("hello");
+    } else if (req.url === `${blobs}large.bin`) {
+      res.writeHead(200, { "content-length": binary.length });
+      res.end(binary);
     } else if (req.url === `${blobs}redirected.png`) {
       res.writeHead(302, { location: `${storage.baseUrl}/signed/redirected.png?sig=abc` });
       res.end();
@@ -514,6 +518,24 @@ async function testGetBlobContract() {
     assert.equal(textBlob.content[1].type, "resource");
     assert.equal(Buffer.from(textBlob.content[1].resource.blob, "base64").toString("utf8"), "hello");
 
+    const binaryArgs = { workspaceId: "workspace-1", key: "large.bin" };
+    const inlineBinary = await getBlob(binaryArgs);
+    const metadata = await getBlob({ ...binaryArgs, metadataOnly: true });
+    assert.deepEqual(parseToolResult(metadata), parseToolResult(inlineBinary));
+    assert.equal(parseToolResult(metadata).size, binary.length);
+    assert.equal(parseToolResult(metadata).sha256, createHash("sha256").update(binary).digest("hex"));
+    assert.deepEqual(metadata.content.map(({ type }) => type), ["text"]);
+    assert(Buffer.byteLength(JSON.stringify(inlineBinary)) - Buffer.byteLength(JSON.stringify(metadata)) > binary.length);
+
+    const beforeInvalidOptions = affine.requests.length;
+    expectToolFailure(await getBlob({ ...binaryArgs, metadataOnly: true, outputPath: "/tmp/unused" }), {
+      code: "blob_read_failed",
+      retryable: false,
+      status: "failed",
+      error: /metadataOnly cannot be used with outputPath/,
+    }, "incompatible metadata output options");
+    assert.equal(affine.requests.length, beforeInvalidOptions);
+
     // A cross-origin storage redirect must never receive AFFiNE credentials.
     const redirected = parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "redirected.png" }));
     assert.equal(redirected.size, png.length);
@@ -587,6 +609,14 @@ async function testGetBlobContract() {
       error: /configured limit (?:is|of) 4 bytes/,
     }, "oversized blob");
     assert.equal((await getBlob({ workspaceId: "workspace-1", key: "chunked.png", maxBytes: 4 })).isError, true);
+    for (const [key, message] of [["large.bin", /declared/], ["chunked.png", /exceeded/]]) {
+      expectToolFailure(await getBlob({ workspaceId: "workspace-1", key, maxBytes: 4, metadataOnly: true }), {
+        code: "blob_read_failed",
+        retryable: false,
+        status: "failed",
+        error: message,
+      }, `metadata read limit for ${key}`);
+    }
 
     await getBlob({ workspaceId: "workspace-1", key: "hanging-error" });
     assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "hanging-redirect" })).size, png.length);
