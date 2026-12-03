@@ -262,8 +262,9 @@ Every canonical tool also declares an MCP `outputSchema` for its `structuredCont
 `get_capabilities` exposes the full implemented list in
 `server.supportedTools` and the currently enabled surface in
 `server.effective.profile` and `server.effective.enabledTools`, after profiles,
-disabled groups or tools, and auth-mode policy. Inspect `tools/list` when you
-need the final set of callable tools.
+disabled groups or tools, and auth-mode policy. Pass `{"view":"summary"}` for the
+active profile and tool counts. Inspect `tools/list` when you need the final set
+of callable tools.
 
 Advertised input and output schemas omit the SDK-generated draft-07 `$schema` marker. Schema interpretation follows the client context, allowing clients that reject an explicit draft-07 declaration to consume the tool surface.
 

@@ -10,7 +10,7 @@ import { testTempPath } from './require-destructive-test-safety.mjs';
  * - rejection of query-string tokens in oauth mode
  * - required-scope enforcement
  * - valid JWT access token acceptance
- * - OAuth tools and reported capabilities agree
+ * - OAuth tools and both capability views agree
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -311,6 +311,21 @@ async function main() {
         [...toolNames].sort(),
         "get_capabilities effective tools match the OAuth tool list",
       );
+
+      const summaryResult = await client.callTool({
+        name: "get_capabilities",
+        arguments: { view: "summary" },
+      });
+      assert.notEqual(summaryResult.isError, true, "get_capabilities summary succeeds");
+      const expectedSummary = {
+        server: {
+          profile: capabilities.server.effective.profile,
+          enabledCount: toolNames.length,
+          supportedCount: capabilities.server.supportedTools.length,
+        },
+      };
+      assert.deepEqual(parseContent(summaryResult), expectedSummary, "summary text counts the OAuth tool list");
+      assert.deepEqual(summaryResult.structuredContent, expectedSummary, "summary structured content matches its text");
 
       const currentUser = parseContent(await client.callTool({ name: "current_user", arguments: {} }));
       expectEqual(currentUser?.email, EMAIL, "current_user via oauth mode");

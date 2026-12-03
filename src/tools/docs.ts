@@ -6667,15 +6667,24 @@ export function registerDocTools(
     getDocRevisionHandler as any
   );
 
-  const getCapabilitiesHandler = async () => {
+  const getCapabilitiesHandler = async ({ view }: { view?: "full" | "summary" } = {}) => {
+    const profile = defaults.toolSurface?.profile ?? "full";
+    const enabledTools = defaults.toolSurface?.enabledTools ?? ALL_TOOLS;
+    if (view === "summary") {
+      return text({ server: {
+        profile,
+        enabledCount: enabledTools.length,
+        supportedCount: ALL_TOOLS.length,
+      } });
+    }
     return text({
       server: {
         name: "affine-mcp",
         capabilityVersion: 1,
         supportedTools: [...ALL_TOOLS],
         effective: {
-          profile: defaults.toolSurface?.profile ?? "full",
-          enabledTools: [...(defaults.toolSurface?.enabledTools ?? ALL_TOOLS)],
+          profile,
+          enabledTools: [...enabledTools],
         },
         writeCoordination: {
           scope: "workspace",
@@ -6761,8 +6770,10 @@ export function registerDocTools(
     "get_capabilities",
     {
       title: "Get Capabilities",
-      description: "Return machine-readable capability flags for this MCP server, including static feature support and the effective enabled tool surface.",
-      inputSchema: {},
+      description: "Report static feature support and the enabled tool surface. Use the summary view for the profile and tool counts.",
+      inputSchema: {
+        view: z.enum(["full", "summary"]).optional().describe("Full capability details by default, or a summary with the profile and counts."),
+      },
     },
     getCapabilitiesHandler as any
   );

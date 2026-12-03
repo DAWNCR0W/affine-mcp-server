@@ -58,13 +58,17 @@ try {
   assert.ok(tools.some(tool => tool.name === 'add_database_rows'));
 
   // Two object members plus 19,998 array entries make exactly 20,000.
-  // get_capabilities has an empty schema: this unknown field would otherwise
-  // be stripped before the local handler, so it tests raw-input accounting.
+  // The capability schema strips this unknown field before the handler, so
+  // its size exercises raw-input accounting.
   const boundary = await call('get_capabilities', { unused: { nested: Array(19_998).fill(null) } });
   assert.ok(!boundary.isError, textOf(boundary));
   const oversized = await call('get_capabilities', { unused: { nested: Array(19_999).fill(null) } });
   assert.equal(oversized.isError, true, 'oversized unknown nested input must reject before the local handler');
   assert.match(textOf(oversized), ceilingMessage, 'oversized unknown nested fields must not disappear during schema parsing');
+
+  const invalidView = await call('get_capabilities', { view: 'brief' });
+  assert.equal(invalidView.isError, true, 'get_capabilities rejects unknown views');
+  assert.match(textOf(invalidView), /view/);
 
   // The same invalid known field normally reaches its text refinement. Adding
   // unknown oversized input must reject earlier, before that validation path.

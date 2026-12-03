@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFile } from "node:child_process";
@@ -60,10 +61,21 @@ async function inspectAdvertisedSurface(env = {}) {
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    const capabilitiesResult = await client.callTool({ name: "get_capabilities", arguments: {} });
-    const capabilities = capabilitiesResult?.structuredContent ?? JSON.parse(
-      capabilitiesResult?.content?.[0]?.text || "{}",
-    );
+    const capabilitiesResult = await client.callTool({ name: "get_capabilities" });
+    assert.ok(!capabilitiesResult.isError, capabilitiesResult.content?.[0]?.text);
+    const explicitFull = await client.callTool({ name: "get_capabilities", arguments: { view: "full" } });
+    assert.deepEqual(explicitFull, capabilitiesResult, "explicit full must match the argument-free result");
+
+    const capabilities = capabilitiesResult.structuredContent;
+    const expectedSummary = { server: {
+      profile: capabilities.server.effective.profile,
+      enabledCount: tools.tools.length,
+      supportedCount: MANIFEST_TOOLS.length,
+    } };
+    const summary = await client.callTool({ name: "get_capabilities", arguments: { view: "summary" } });
+    assert.ok(!summary.isError, summary.content?.[0]?.text);
+    assert.deepEqual(summary.structuredContent, expectedSummary);
+    assert.deepEqual(JSON.parse(summary.content[0].text), expectedSummary);
     return { toolNames: tools.tools.map(tool => tool.name), capabilities };
   } finally {
     await transport.close();
@@ -219,7 +231,7 @@ async function run() {
       ["full", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
       ["compact", { AFFINE_TOOL_PROFILE: "compact", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
       ["read_only", { AFFINE_TOOL_PROFILE: "read_only", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "" }],
-      ["disabled", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "", AFFINE_DISABLED_TOOLS: "create_doc" }],
+      ["disabled", { AFFINE_TOOL_PROFILE: "full", AFFINE_DISABLED_GROUPS: "history", AFFINE_DISABLED_TOOLS: "create_doc" }],
     ];
     const capabilityFailures = [];
     for (const [label, env] of capabilityCases) {
@@ -252,7 +264,7 @@ async function run() {
       }
     }
     if (capabilityFailures.length === 0) {
-      console.log("✅ Success: Full, compact, read-only, and disabled surfaces match tools/list.");
+      console.log("✅ Success: Full details and summary counts match tools/list for each tested surface.");
     } else {
       console.error("❌ Failed: Capability effective surface diverged from tools/list.");
       console.error(JSON.stringify(capabilityFailures, null, 2));
