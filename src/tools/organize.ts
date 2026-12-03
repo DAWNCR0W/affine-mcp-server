@@ -514,9 +514,9 @@ function sortOrganizeNodes(nodes: OrganizeNodeRecord[]): OrganizeNodeRecord[] {
     if (parentCompare !== 0) {
       return parentCompare;
     }
-    const indexCompare = left.index.localeCompare(right.index);
-    if (indexCompare !== 0) {
-      return indexCompare;
+    // Fractional indexes use ASCII digit order, not locale collation.
+    if (left.index !== right.index) {
+      return left.index < right.index ? -1 : 1;
     }
     return left.id.localeCompare(right.id);
   });
@@ -573,11 +573,13 @@ function nextOrganizeIndex(
   nodes: OrganizeNodeRecord[],
   parentId: string | null
 ): string {
-  const siblings = nodes
-    .filter(node => node.parentId === parentId)
-    .sort((left, right) => left.index.localeCompare(right.index));
-  const last = siblings.at(-1);
-  return generateFractionalIndexingKeyBetween(last?.index ?? null, null);
+  let last: string | null = null;
+  for (const node of nodes) {
+    if (node.parentId === parentId && (last === null || node.index > last)) {
+      last = node.index;
+    }
+  }
+  return generateFractionalIndexingKeyBetween(last, null);
 }
 
 type OrganizeLinkType = "doc" | "tag" | "collection";

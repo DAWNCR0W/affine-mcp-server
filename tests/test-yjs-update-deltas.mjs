@@ -299,3 +299,26 @@ test('production organize link writes use deltas rather than full folder snapsho
   assert.equal(folders.getMap('history').get('value'), 1200);
   folders.destroy();
 });
+
+test('organize links append after the largest fractional index in ASCII order', async () => {
+  const folders = new Y.Doc();
+  try {
+    const records = [
+      { id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' },
+      { id: 'uppercase', type: 'doc', data: 'docA', parentId: 'folder', index: 'aZ' },
+      { id: 'lowercase', type: 'doc', data: 'docB', parentId: 'folder', index: 'aa' },
+      { id: 'other-root', type: 'folder', data: 'Other', parentId: null, index: 'az' },
+    ];
+    for (const record of records) {
+      for (const [key, value] of Object.entries(record)) folders.getMap(record.id).set(key, value);
+    }
+    const { socket } = singleDocSocket(folders, 'db$workspace$folders');
+    const added = await addOrganizeLinkToFolder(socket, 'workspace', {
+      folderId: 'folder', type: 'doc', targetId: 'docC',
+    });
+    assert.match(added.index, /^ab0/, 'append after aa, even though aZ sorts later in locale order');
+    assert.equal(folders.getMap(added.id).get('index'), added.index);
+  } finally {
+    folders.destroy();
+  }
+});
