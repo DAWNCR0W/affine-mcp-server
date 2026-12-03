@@ -89,6 +89,9 @@ export async function executeSafeDocumentMove(
   const alreadyLinked = await dependencies.isLinkedToNewParent();
   if (!alreadyLinked) {
     await dependencies.addToNewParent();
+    if (!(await dependencies.isLinkedToNewParent())) {
+      throw new Error(`The new link could not be verified in destination parent "${input.toParentDocId}".`);
+    }
   }
 
   if (!input.fromParentDocId) {

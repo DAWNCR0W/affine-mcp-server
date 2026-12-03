@@ -325,7 +325,7 @@ function documentCreationMaterializationError(
   });
 }
 
-export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
+function collectDatabaseRowBlockIds(blocks: Y.Map<any>): Set<string> {
   const databaseRowIds = new Set<string>();
   for (const [, raw] of blocks) {
     if (!(raw instanceof Y.Map)) continue;
@@ -341,6 +341,11 @@ export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
     }
   }
 
+  return databaseRowIds;
+}
+
+export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
+  const databaseRowIds = collectDatabaseRowBlockIds(blocks);
   const ids: string[] = [];
   for (const [blockId, raw] of blocks) {
     if (!(raw instanceof Y.Map)) continue;
@@ -366,17 +371,35 @@ export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
   return ids;
 }
 
-function collectEmbeddedLinkedDocIds(blocks: Y.Map<any>): string[] {
-  const ids = new Set<string>();
-  for (const [, raw] of blocks) {
-    if (!(raw instanceof Y.Map)) continue;
-    if (raw.get("sys:flavour") !== "affine:embed-linked-doc") continue;
-    const pageId = raw.get("prop:pageId");
-    if (typeof pageId === "string" && pageId.length > 0) {
-      ids.add(pageId);
+/** Unlink only matching references, leaving nearby text and database cell links intact. */
+export function removeInlineLinkedDocumentReferences(blocks: Y.Map<any>, docId: string): number {
+  const databaseRowIds = collectDatabaseRowBlockIds(blocks);
+  let removed = 0;
+  for (const [blockId, raw] of blocks) {
+    if (!(raw instanceof Y.Map) || databaseRowIds.has(blockId)) continue;
+    const text = raw.get("prop:text");
+    if (!(text instanceof Y.Text)) continue;
+
+    // Work backwards so removing a placeholder cannot shift a remaining delta.
+    let offset = text.length;
+    for (const delta of text.toDelta().reverse()) {
+      const insert = delta.insert;
+      const length = typeof insert === "string" ? insert.length : 1;
+      offset -= length;
+      const reference = delta.attributes?.reference;
+      if (reference?.type !== "LinkedPage" || reference.pageId !== docId) continue;
+
+      // A native reference is stored as a space, or a zero-width space in
+      // older documents. Strip only the reference format from visible text.
+      if (typeof insert === "string" && /^[ \u200b]+$/.test(insert)) {
+        text.delete(offset, length);
+      } else {
+        text.format(offset, length, { reference: null });
+      }
+      removed += 1;
     }
   }
-  return [...ids];
+  return removed;
 }
 
 /** Remove every duplicate embed block that links to the requested document. */
@@ -6874,7 +6897,7 @@ export function registerDocTools(
     docId: string,
   ): Promise<boolean> {
     const blocks = await loadExistingDocumentBlocks(socket, workspaceId, parentDocId);
-    return collectEmbeddedLinkedDocIds(blocks).includes(docId);
+    return collectLinkedChildIds(blocks).includes(docId);
   }
 
   async function removeLinkedDocumentFromParent(
@@ -6892,9 +6915,13 @@ export function registerDocTools(
     Y.applyUpdate(parentDoc, Buffer.from(parentSnapshot.missing, "base64"));
     const pendingUpdate = captureDocUpdate(parentDoc);
     const blocks = parentDoc.getMap("blocks") as Y.Map<any>;
-    const removedCount = removeEmbeddedLinkedDocumentBlocks(blocks, docId);
+    let removedCount = 0;
+    parentDoc.transact(() => {
+      removedCount = removeEmbeddedLinkedDocumentBlocks(blocks, docId)
+        + removeInlineLinkedDocumentReferences(blocks, docId);
+    });
     if (removedCount === 0) return false;
-    if (collectEmbeddedLinkedDocIds(blocks).includes(docId)) {
+    if (collectLinkedChildIds(blocks).includes(docId)) {
       throw new Error(`Source parent ${parentDocId} still contains links to document ${docId}.`);
     }
     const delta = pendingUpdate.finish();
@@ -6904,6 +6931,9 @@ export function registerDocTools(
       parentDocId,
       Buffer.from(delta).toString("base64"),
     );
+    if (await parentContainsLinkedDocument(socket, workspaceId, parentDocId, docId)) {
+      throw new Error(`Source link removal could not be verified in parent ${parentDocId}.`);
+    }
     return true;
   }
 
@@ -6973,8 +7003,8 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: z.string().optional(),
         docId: z.string().describe("The doc to move."),
-        toParentDocId: z.string().describe("The new parent doc that will contain the embed."),
-        fromParentDocId: z.string().optional().describe("The current parent doc to remove the embed from. If omitted, only adds to new parent."),
+        toParentDocId: z.string().describe("The new parent doc that will link to the moved document."),
+        fromParentDocId: z.string().optional().describe("The current parent doc to remove linked embeds and inline page references from. Omit to link only."),
       },
     },
     moveDocHandler as any

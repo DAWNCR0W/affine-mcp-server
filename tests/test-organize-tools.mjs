@@ -3,6 +3,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
 
 /**
  * Integration test for sidebar-oriented tooling:
+ * - document moves from linked embeds and inline page references
  * - collection CRUD / allow-list updates
  * - experimental organize folder/link CRUD
  */
@@ -157,6 +158,60 @@ async function main() {
     });
     const childDocId = childDoc?.docId;
     expectTruthy(childDocId, 'create_doc child docId');
+
+    const destinationDoc = await call('create_doc', {
+      workspaceId,
+      title: 'Move Destination',
+    });
+    const reference = { type: 'LinkedPage', pageId: childDocId };
+    const linkParagraph = await call('append_block', {
+      workspaceId,
+      docId: parentDocId,
+      type: 'paragraph',
+      text: [
+        { insert: 'Before', attributes: { bold: true } },
+        { insert: ' ', attributes: { reference } },
+        { insert: 'After', attributes: { italic: true } },
+      ],
+    });
+    const move = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      fromParentDocId: parentDocId,
+      toParentDocId: destinationDoc.docId,
+    });
+    expectEqual(move?.status, 'moved', 'move_doc result');
+    expectEqual(move?.removedFromParent, true, 'move_doc verified source removal');
+    const sourceChildren = await call('list_children', { workspaceId, docId: parentDocId });
+    expectEqual(sourceChildren.children.some(child => child.docId === childDocId), false, 'source link absent');
+    const destinationChildren = await call('list_children', { workspaceId, docId: destinationDoc.docId });
+    expectEqual(destinationChildren.children.filter(child => child.docId === childDocId).length, 1, 'destination link unique');
+    const sourceText = await call('read_doc', { workspaceId, docId: parentDocId, blockIds: [linkParagraph.blockId] });
+    const deltas = sourceText.blocks.find(block => block.id === linkParagraph.blockId)?.deltas;
+    expectEqual(deltas?.length, 2, 'only surrounding text remains');
+    expectEqual(deltas[0].insert, 'Before', 'source text before moved link');
+    expectEqual(deltas[0].attributes?.bold, true, 'source bold format preserved');
+    expectEqual(deltas[1].insert, 'After', 'source text after moved link');
+    expectEqual(deltas[1].attributes?.italic, true, 'source italic format preserved');
+
+    const repeatedMove = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      toParentDocId: destinationDoc.docId,
+    });
+    expectEqual(repeatedMove?.addedToNewParent, false, 'existing destination link stays unique');
+
+    const movedBack = await call('move_doc', {
+      workspaceId,
+      docId: childDocId,
+      fromParentDocId: destinationDoc.docId,
+      toParentDocId: parentDocId,
+    });
+    expectEqual(movedBack?.status, 'moved', 'move_doc also moves the linked embed');
+    const afterMoveBack = await call('list_children', { workspaceId, docId: destinationDoc.docId });
+    expectEqual(afterMoveBack.children.some(child => child.docId === childDocId), false, 'source embed absent');
+    const childAfterMove = await call('read_doc', { workspaceId, docId: childDocId, view: 'compact' });
+    expectTruthy(JSON.stringify(childAfterMove).includes('organize child body'), 'moved document content preserved');
 
     const collection = await call('create_collection', {
       workspaceId,
