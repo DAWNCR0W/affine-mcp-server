@@ -324,6 +324,8 @@ For the grouped catalog, notes, and operational caveats, see [docs/tool-referenc
 
 ## Verify Your Setup
 
+Use `affine-mcp <command> --help` to see options for a subcommand.
+
 Useful CLI commands:
 
 - `affine-mcp status` - test the effective configuration
