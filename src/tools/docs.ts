@@ -9824,8 +9824,10 @@ export function registerDocTools(
       const ctx = await loadDatabaseDocContext(workspaceId, params.docId, params.databaseBlockId);
       try {
         const result = ctx.doc.transact(() => edit(ctx.dbBlock));
-        const delta = ctx.pendingUpdate.finish();
-        await pushPageDocUpdate(ctx.socket, workspaceId, params.docId, Buffer.from(delta).toString("base64"));
+        if (ctx.pendingUpdate.hasChanges) {
+          const delta = ctx.pendingUpdate.finish();
+          await pushPageDocUpdate(ctx.socket, workspaceId, params.docId, Buffer.from(delta).toString("base64"));
+        }
         const payload = { ok: true, blockId: params.databaseBlockId, ...result };
         return { ...text(payload), structuredContent: payload };
       } finally {

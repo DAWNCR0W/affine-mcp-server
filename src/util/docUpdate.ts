@@ -2,6 +2,7 @@ import * as Y from "yjs";
 
 /** A one-shot capture of local transactions made after loading a document. */
 export type DocUpdateCapture = {
+  readonly hasChanges: boolean;
   finish(): Uint8Array;
   dispose(): void;
 };
@@ -21,8 +22,11 @@ export function captureDocUpdate(doc: Y.Doc): DocUpdateCapture {
   const updates: Uint8Array[] = [];
   let result: Uint8Array | undefined;
   let disposed = false;
+  let hasChanges = false;
   const onUpdate = (update: Uint8Array, _origin: unknown, _doc: Y.Doc, transaction: Y.Transaction) => {
-    if (transaction.local) updates.push(update);
+    if (!transaction.local) return;
+    hasChanges = true;
+    updates.push(update);
   };
   const dispose = () => {
     if (disposed) return;
@@ -34,6 +38,7 @@ export function captureDocUpdate(doc: Y.Doc): DocUpdateCapture {
   doc.on("update", onUpdate);
   doc.on("destroy", dispose);
   return {
+    get hasChanges() { return hasChanges; },
     finish() {
       if (result) return result;
       if (disposed) throw new Error("Document update capture was disposed before completion.");
