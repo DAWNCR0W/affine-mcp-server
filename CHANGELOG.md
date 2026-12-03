@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bound Unicode processing for outline previews and length-limited Markdown exports.
 - Skip remote database maintenance writes when the stored state is already current.
 - Reuse visible subtree measurements when laying out native mindmaps.
+- Batch native table axis writes when inserting into legacy tables.
 
 ### Added
 - Skip realtime profile loading when `get_workspace` is called with `includeProfile: false`.
