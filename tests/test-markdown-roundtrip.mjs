@@ -78,6 +78,25 @@ function testParseAdmonitionAsCallout() {
   assert.equal(parsed.lossy, false);
 }
 
+function testOnlyUnformattedAdmonitionMarkersCreateCallouts() {
+  for (const marker of ['\\[!NOTE]', '**[!NOTE]**', '`[!NOTE]`', '# [!NOTE]', '> [!NOTE]']) {
+    const parsed = parseMarkdownToOperations(`> ${marker}\n> Quote body`);
+    assert.equal(parsed.operations[0]?.type, 'quote', marker);
+    assert.equal(parsed.operations[0]?.text, '[!NOTE]\nQuote body', marker);
+  }
+
+  const bold = parseMarkdownToOperations('> **[!NOTE]**\n> Body').operations[0];
+  assert.ok(hasDelta(bold.deltas, '[!NOTE]', { bold: true }));
+
+  const embedded = parseMarkdownToOperations('> [!NOTE]\n> [ref](LinkedPage:target)').operations[0];
+  assert.equal(embedded.type, 'callout');
+  assert.equal(embedded.text, ' ', 'a native embed is represented by a space of text');
+  assert.deepEqual(embedded.deltas, [{
+    insert: ' ',
+    attributes: { reference: { type: 'LinkedPage', pageId: 'target' } },
+  }]);
+}
+
 function testParserRetainsInlineDeltas() {
   const examples = [
     ['## A **bold** heading', 'heading', 'A bold heading', 'bold', { bold: true }],
@@ -478,6 +497,7 @@ function testLinkedPageReferenceBoundaryExport() {
 
 testRenderCalloutAsAdmonition();
 testParseAdmonitionAsCallout();
+testOnlyUnformattedAdmonitionMarkersCreateCallouts();
 testParserRetainsInlineDeltas();
 testNestedListParserPreservesHierarchyAndRichText();
 testMixedNestedListParserPreservesOrderAndTaskStates();
