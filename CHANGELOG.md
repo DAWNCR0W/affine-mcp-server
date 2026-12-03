@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Include implicit table and kanban columns in the schema used to update view order.
 - Preserve finite edgeless bounds stored in exponent notation.
 - Keep fractional child bounds fully inside automatically sized frames.
+- Export inline Markdown code with many backtick runs without exceeding the JavaScript argument limit.
 
 ## [3.16.0] - 2026-11-30
 
