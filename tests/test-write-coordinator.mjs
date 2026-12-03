@@ -166,6 +166,24 @@ async function assertQueueError(promise, code, retryable) {
 }
 
 {
+  const coordinator = new WriteCoordinator({ maxWaitMs: 40 });
+  const release = deferred();
+  const first = coordinator.run("workspace-timeout-before-timer", () => release.promise);
+  let called = false;
+  const queued = coordinator.run("workspace-timeout-before-timer", async () => {
+    called = true;
+  });
+  const rejection = assertQueueError(queued, "WRITE_QUEUE_TIMEOUT", true);
+
+  // Block the timer phase, then release the active write in a microtask first.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+  release.resolve();
+  await Promise.all([first, rejection]);
+  assert.equal(called, false);
+  assert.equal(coordinator.pendingScopeCount, 0);
+}
+
+{
   const coordinator = new WriteCoordinator();
   const release = deferred();
   const started = deferred();

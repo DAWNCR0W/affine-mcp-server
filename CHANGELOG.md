@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve formatted and escaped admonition markers as quote text during Markdown import.
 - Preserve escaped closing dollar pairs in multiline Markdown math.
 - Include focused database, table, and block regressions in the comprehensive suite so all registered tools receive coverage.
+- Enforce the queued-write timeout even when the event loop is busy.
 
 ## [3.16.0] - 2026-11-30
 
