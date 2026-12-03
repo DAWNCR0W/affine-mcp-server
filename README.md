@@ -269,7 +269,7 @@ Advertised input and output schemas omit the SDK-generated draft-07 `$schema` ma
 
 Domains:
 
-- Workspace: create, inspect, update, delete, and traverse workspaces
+- Workspace: create, inspect, update, delete, and traverse workspaces. Use `get_workspace(includeProfile: false)` to read GraphQL permissions and the workspace URL without realtime profile loading.
 - Organization: collections, collection-rule sync, workspace blueprints, and experimental organize or folder helpers
 - Documents: search, read, create, publish, move, tag, custom properties, import/export, semantic composition, template inspection and native instantiation, capability and fidelity reporting, and block-level mutation
 - Databases: create columns, add rows, update rows, inspect schema, add table/kanban views, and compose database structures from intent

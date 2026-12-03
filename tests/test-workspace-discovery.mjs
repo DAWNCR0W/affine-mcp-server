@@ -167,6 +167,7 @@ async function testGetWorkspaceUsesTheSameProfileContract() {
   const registry = new ToolRegistry();
   const socket = makeSocket();
   const requests = [];
+  let realtimeAuthCalls = 0;
   const gql = {
     endpoint: "https://api.example/custom/graphql",
     baseUrl: "https://affine.example/tenant/",
@@ -183,6 +184,7 @@ async function testGetWorkspaceUsesTheSameProfileContract() {
       };
     },
     async getConnectionAuth() {
+      realtimeAuthCalls += 1;
       return { endpoint: this.endpoint, cookie: "", bearer: "token", headers: {} };
     },
   };
@@ -200,7 +202,8 @@ async function testGetWorkspaceUsesTheSameProfileContract() {
     },
   });
 
-  const result = await registry.tools.get("get_workspace").handler({ id: "workspace-detail" });
+  const tool = registry.tools.get("get_workspace");
+  const result = await tool.handler({ id: "workspace-detail" });
   assert.deepEqual(result.structuredContent, {
     id: "workspace-detail",
     public: false,
@@ -214,6 +217,19 @@ async function testGetWorkspaceUsesTheSameProfileContract() {
   });
   assert.deepEqual(requests[0].variables, { id: "workspace-detail" });
   assert.equal(socket.disconnected, true);
+
+  const skipped = await tool.handler({
+    id: "workspace-detail",
+    includeProfile: tool.definition.inputSchema.includeProfile.parse(false),
+  });
+  assert.deepEqual(skipped.structuredContent, {
+    ...result.structuredContent,
+    name: null,
+    avatar: null,
+    profileStatus: "skipped",
+  });
+  assert.deepEqual(requests[1].variables, { id: "workspace-detail" });
+  assert.equal(realtimeAuthCalls, 1, "GraphQL-only workspace detail skips realtime auth");
 }
 
 async function testProfileFailuresDoNotHideGraphqlResults() {
