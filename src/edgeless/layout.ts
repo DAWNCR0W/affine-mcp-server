@@ -97,11 +97,13 @@ export function encloseBounds(
     maxX = Math.max(maxX, c.x + c.w);
     maxY = Math.max(maxY, c.y + c.h);
   }
+  const x = Math.floor(minX - padding);
+  const y = Math.floor(minY - padding - titleBand);
   return {
-    x: Math.floor(minX - padding),
-    y: Math.floor(minY - padding - titleBand),
-    w: Math.max(1, Math.ceil(maxX - minX + padding * 2)),
-    h: Math.max(1, Math.ceil(maxY - minY + padding * 2 + titleBand)),
+    x,
+    y,
+    w: Math.max(1, Math.ceil(maxX + padding) - x),
+    h: Math.max(1, Math.ceil(maxY + padding) - y),
   };
 }
 

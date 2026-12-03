@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Persist automatically created select options without losing metadata or existing choices in older databases.
 - Include implicit table and kanban columns in the schema used to update view order.
 - Preserve finite edgeless bounds stored in exponent notation.
+- Keep fractional child bounds fully inside automatically sized frames.
 
 ## [3.16.0] - 2026-11-30
 
