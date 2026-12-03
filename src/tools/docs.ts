@@ -10619,47 +10619,6 @@ export function registerDocTools(
     return { elementId, type: params.type, ignored };
   }
 
-  const addSurfaceElementHandler = async (params: AddSurfaceElementInput) => {
-    const workspaceId = params.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error(
-        "workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment."
-      );
-    }
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, params.docId);
-      if (snapshot.missing) {
-        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      }
-      const pendingUpdate = captureDocUpdate(doc);
-      const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const ctx = getSurfaceElementsValueMap(blocks, { create: true })!;
-      const { elementId, ignored } = addSurfaceElementTo(ctx, blocks, params);
-      const delta = pendingUpdate.finish();
-      await pushPageDocUpdate(
-        socket,
-        workspaceId,
-        params.docId,
-        Buffer.from(delta).toString("base64")
-      );
-      return text({
-        added: true,
-        elementId,
-        type: params.type,
-        surfaceBlockId: ctx.surfaceId,
-        ignored,
-      });
-    } finally {
-      socket.disconnect();
-    }
-  };
-
   const listSurfaceElementsHandler = async (params: ListSurfaceElementsInput) => {
     const workspaceId = params.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -10953,45 +10912,6 @@ export function registerDocTools(
     return { elementId: params.elementId, type: typeof elementType === "string" ? elementType : null, changed, ignored };
   }
 
-  const updateSurfaceElementHandler = async (params: UpdateSurfaceElementInput) => {
-    const workspaceId = params.workspaceId || defaults.workspaceId;
-    if (!workspaceId) {
-      throw new Error(
-        "workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment."
-      );
-    }
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
-      const snapshot = await loadDoc(socket, workspaceId, params.docId);
-      if (!snapshot.missing) {
-        throw new Error(`Document '${params.docId}' not found or has no content.`);
-      }
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      const pendingUpdate = captureDocUpdate(doc);
-      const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const ctx = getSurfaceElementsValueMap(blocks, { create: false });
-      if (!ctx) throw new Error("Document has no surface elements to update.");
-      const result = updateSurfaceElementIn(ctx.value, blocks, params);
-      if (result.changed.length > 0) {
-        const delta = pendingUpdate.finish();
-        await pushPageDocUpdate(
-          socket,
-          workspaceId,
-          params.docId,
-          Buffer.from(delta).toString("base64")
-        );
-      }
-      return text({ updated: result.changed.length > 0, ...result });
-    } finally {
-      socket.disconnect();
-    }
-  };
-
   /**
    * Loads a document's surface, runs `edit`, and pushes one delta only if it reports a change.
    * Atomic: `edit` throwing means nothing is pushed.
@@ -10999,7 +10919,8 @@ export function registerDocTools(
   async function editSurface<T>(
     params: { workspaceId?: string; docId: string },
     create: boolean,
-    edit: (ctx: { surfaceId: string; value: Y.Map<any> }, blocks: Y.Map<any>) => { changed: boolean; result: T }
+    edit: (ctx: { surfaceId: string; value: Y.Map<any> }, blocks: Y.Map<any>) => { changed: boolean; result: T },
+    missingSurfaceMessage = "Document has no surface elements."
   ): Promise<T & { surfaceBlockId: string }> {
     const workspaceId = params.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -11016,7 +10937,7 @@ export function registerDocTools(
       const pendingUpdate = captureDocUpdate(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
       const ctx = getSurfaceElementsValueMap(blocks, { create });
-      if (!ctx) throw new Error("Document has no surface elements.");
+      if (!ctx) throw new Error(missingSurfaceMessage);
       const { changed, result } = edit(ctx, blocks);
       if (changed) {
         await pushPageDocUpdate(socket, workspaceId, params.docId, Buffer.from(pendingUpdate.finish()).toString("base64"));
@@ -11027,26 +10948,54 @@ export function registerDocTools(
     }
   }
 
-  const addSurfaceElementsHandler = async (params: {
+  const addSurfaceElements = (params: {
     workspaceId?: string;
     docId: string;
     elements: Array<BatchItem & SurfaceElementFields & { type: SurfaceElementType }>;
   }) =>
-    text(await editSurface(params, true, (ctx, blocks) => {
+    editSurface(params, true, (ctx, blocks) => {
       const elements = addBatch(params.elements, item => addSurfaceElementTo(ctx, blocks, item as any));
       return { changed: true, result: { added: elements.length, elements } };
-    }));
+    });
 
-  const updateSurfaceElementsHandler = async (params: {
-    workspaceId?: string;
-    docId: string;
-    updates: Array<SurfaceElementFields & { elementId: string }>;
-  }) =>
-    text(await editSurface(params, false, (ctx, blocks) => {
+  const updateSurfaceElements = (
+    params: {
+      workspaceId?: string;
+      docId: string;
+      updates: Array<SurfaceElementFields & { elementId: string }>;
+    },
+    missingSurfaceMessage?: string,
+  ) =>
+    editSurface(params, false, (ctx, blocks) => {
       const updates = params.updates.map(update => updateSurfaceElementIn(ctx.value, blocks, update));
       const changed = updates.filter(update => update.changed.length > 0).length;
       return { changed: changed > 0, result: { updated: changed, updates } };
-    }));
+    }, missingSurfaceMessage);
+
+  const addSurfaceElementsHandler = async (params: Parameters<typeof addSurfaceElements>[0]) =>
+    text(await addSurfaceElements(params));
+
+  const updateSurfaceElementsHandler = async (params: Parameters<typeof updateSurfaceElements>[0]) =>
+    text(await updateSurfaceElements(params));
+
+  const addSurfaceElementHandler = async ({ workspaceId, docId, ...element }: AddSurfaceElementInput) => {
+    const { elements: [created], surfaceBlockId } = await addSurfaceElements({
+      workspaceId,
+      docId,
+      elements: [element],
+    });
+    const { elementId, type, ignored } = created!;
+    return text({ added: true, elementId, type, surfaceBlockId, ignored });
+  };
+
+  const updateSurfaceElementHandler = async ({ workspaceId, docId, ...update }: UpdateSurfaceElementInput) => {
+    const { updated, updates: [result] } = await updateSurfaceElements({
+      workspaceId,
+      docId,
+      updates: [update],
+    }, "Document has no surface elements to update.");
+    return text({ updated: updated > 0, ...result });
+  };
 
   const deleteSurfaceElementHandler = async (params: DeleteSurfaceElementInput) => {
     const workspaceId = params.workspaceId || defaults.workspaceId;
@@ -12435,7 +12384,7 @@ export function registerDocTools(
     {
       title: "Add Surface Elements",
       description:
-        "Add many shapes, connectors, texts or groups to the edgeless canvas in ONE atomic write. Each item takes the same fields as add_surface_element plus an optional `key`: a local name that LATER connectors may use as sourceId/targetId, so a whole diagram needs one call. Other endpoint ids must exist in the surface or document blocks. Invalid items, duplicate keys or forward references reject the whole call. Returns each element's id in input order.",
+        "Add many shapes, connectors, texts or groups to the edgeless canvas in ONE atomic write. Pass one item for a single element. An item can have a `key`: a local name that LATER connectors may use as sourceId/targetId, so a whole diagram needs one call. Other endpoint ids must exist in the surface or document blocks. Invalid items, duplicate keys or forward references reject the whole call. Returns each element's id in input order.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),
@@ -12454,7 +12403,7 @@ export function registerDocTools(
     {
       title: "Update Surface Elements",
       description:
-        "Partially update many surface elements in ONE atomic write. Each item takes the same fields as update_surface_element. A missing element rejects the whole call. Returns per-element changed/ignored lists.",
+        "Partially update many surface elements in ONE atomic write. Pass one item for a single element. A missing element rejects the whole call. Returns per-element changed/ignored lists.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),

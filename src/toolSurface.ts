@@ -126,7 +126,7 @@ export const ALL_TOOLS = [
 ] as const;
 
 export type ToolName = typeof ALL_TOOLS[number];
-export type ToolProfile = "full" | "read_only" | "core" | "authoring";
+export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring";
 type ToolAnnotations = {
   readOnlyHint: boolean;
   destructiveHint: boolean;
@@ -351,13 +351,18 @@ const AUTHORING_EXCLUDED_GROUPS = new Set([
   "experimental",
 ]);
 
+const COMPACT_EXCLUDED_TOOLS = new Set<ToolName>([
+  "add_surface_element",
+  "update_surface_element",
+]);
+
 const IDEMPOTENT_WRITE_TOOLS = new Set<ToolName>([
   "restore_doc",
   "set_doc_journal",
   "trash_doc",
 ]);
 
-const KNOWN_PROFILES = new Set<ToolProfile>(["full", "read_only", "core", "authoring"]);
+const KNOWN_PROFILES = new Set<ToolProfile>(["full", "compact", "read_only", "core", "authoring"]);
 const KNOWN_TOOLS = new Set<string>(ALL_TOOLS);
 const KNOWN_GROUPS = new Set<string>(Object.values(TOOL_GROUPS).flat());
 
@@ -400,6 +405,9 @@ function normalizeProfile(raw: string | undefined): ToolProfile | null {
 function profileAllowsTool(profile: ToolProfile, toolName: ToolName): boolean {
   if (profile === "full") {
     return true;
+  }
+  if (profile === "compact") {
+    return !COMPACT_EXCLUDED_TOOLS.has(toolName);
   }
   if (profile === "read_only") {
     return READ_ONLY_TOOLS.has(toolName);

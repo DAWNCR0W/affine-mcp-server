@@ -203,7 +203,7 @@ export function loadBlobDownloadConfig(
 ): BlobDownloadConfig {
   const roots = env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS;
   if (!roots?.trim()) return { fileRoots: [] };
-  if (profile !== "full") {
+  if (profile !== "full" && profile !== "compact") {
     return { fileRoots: [], disabledReason: `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the ${profile} tool profile.` };
   }
   const disabledWriteGroup = ["write", "destructive", "blobs.write"].find((group) => disabledGroups?.has(group));

@@ -6,10 +6,10 @@ Use this document as a grouped catalog. For exact schemas, your MCP client shoul
 
 ## Conventions
 
-- Canonical names only: legacy alias names are not part of the public tool surface
+- The manifest includes single-item tools kept for existing clients. The `compact` profile uses their [batch equivalents](configuration-and-deployment.md#use-a-tool-profile).
 - Document editing relies on AFFiNE WebSocket-backed operations where noted
 - Experimental organize tools are marked explicitly
-- Use `AFFINE_TOOL_PROFILE=read_only`, `core`, or `authoring` in production if you want a reduced surface
+- Choose `AFFINE_TOOL_PROFILE=read_only`, `core`, `authoring`, or `compact` to reduce the advertised tool surface
 - Invalid profile, group, and tool names stop startup; the server never falls back to a broader surface
 
 Handler failures are normalized into an MCP error result with `isError: true`,
