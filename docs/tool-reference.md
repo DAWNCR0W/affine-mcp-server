@@ -529,7 +529,7 @@ When the new block is a frame/note/edgeless_text on the canvas, `append_block` a
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `list_comments` | List comments on a document | |
+| `list_comments` | List comments on a document | Set `includeContent: false` to return thread and reply metadata without their rich content (default `true`) |
 | `create_comment` | Create a comment on a document | Plain text or a native AFFiNE `{ snapshot }` payload |
 | `update_comment` | Update comment content | Same content format as `create_comment` |
 | `delete_comment` | Delete a comment | Destructive |

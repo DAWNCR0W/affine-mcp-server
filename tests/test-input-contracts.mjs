@@ -474,6 +474,41 @@ assert.throws(() => normalizeIconInput({ type: "affine-icon", name: "  " }), /no
 
 console.log("Input contract tests passed");
 
+{
+  const comments = new ToolRegistry();
+  registerCommentTools(comments, {
+    async request(query, variables) {
+      assert.equal(query.match(/content @include\(if: \$includeContent\)/g)?.length, 2);
+      assert.equal(variables.workspaceId, "workspace-1");
+      assert.equal(variables.docId, "doc-1");
+      assert.equal(variables.after, "previous-comment");
+      const content = variables.includeContent ? { content: { snapshot: "thread-content" } } : {};
+      return { workspace: { comments: {
+        totalCount: 2,
+        pageInfo: { hasNextPage: true, endCursor: "comment-cursor" },
+        edges: [{
+          cursor: "comment-cursor",
+          node: { id: "comment-1", resolved: false, ...content, replies: [{ id: "reply-1", ...content }] },
+        }],
+      } } };
+    },
+  }, { workspaceId: "workspace-1" });
+  const list = comments.tools.get("list_comments").handler;
+  const input = { docId: "doc-1", after: "previous-comment" };
+  const full = parseResult(await list(input));
+  assert.deepEqual(full.edges[0].node.content, { snapshot: "thread-content" });
+  assert.deepEqual(full.edges[0].node.replies[0].content, { snapshot: "thread-content" });
+  const compact = parseResult(await list({ ...input, includeContent: false }));
+  assert.deepEqual(compact, {
+    totalCount: 2,
+    pageInfo: { hasNextPage: true, endCursor: "comment-cursor" },
+    edges: [{
+      cursor: "comment-cursor",
+      node: { id: "comment-1", resolved: false, replies: [{ id: "reply-1" }] },
+    }],
+  });
+}
+
 // Comment API acknowledgements alone do not establish renderable editor content.
 {
   const calls = [];

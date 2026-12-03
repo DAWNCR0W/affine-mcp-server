@@ -273,7 +273,7 @@ Domains:
 - Organization: collections, collection-rule sync, workspace blueprints, and experimental organize or folder helpers
 - Documents: search, read, create, publish, move, tag, custom properties, import/export, semantic composition, template inspection and native instantiation, capability and fidelity reporting, and block-level mutation
 - Databases: create columns, add rows, update rows, inspect schema, add table/kanban views, and compose database structures from intent
-- Comments: list, create, update, delete, and resolve
+- Comments: list, create, update, delete, and resolve. Set `includeContent: false` on `list_comments` to fetch thread and reply metadata only.
 - History: version history listing
 - Users and authentication: current user, sign-in, and profile/settings
 - Notifications: list and mark notifications as read
