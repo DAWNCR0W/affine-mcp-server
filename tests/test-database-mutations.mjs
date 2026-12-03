@@ -195,6 +195,24 @@ try {
   assert.ok(!rowA.has("estimate") && !rowB.has("estimate"));
   assert.ok(!(await read()).views.some(view => view.columnIds.includes("estimate")));
 
+  // Mixed Y.Map/plain column data and entirely plain columns must persist new options.
+  columns.get(1).set("data", { options: [option("active", "Active")], custom: true });
+  await call("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Stage: "Blocked", Tags: ["Keep", "New tag", "Other tag"] },
+  });
+  const newSchema = await read();
+  assert.deepEqual(newSchema.columns[1].options.map(entry => entry.value), ["Active", "Blocked"]);
+  assert.deepEqual(newSchema.columns[2].options.map(entry => entry.value), ["Keep", "New tag", "Other tag"]);
+  assert.equal(columns.get(1).get("data").custom, true);
+  const newCells = (await readCells()).rows[0].cells;
+  assert.equal(newCells.Stage.value, "Blocked");
+  assert.deepEqual(newCells.Tags.value, ["Keep", "New tag", "Other tag"]);
+  const statusData = yMap(columns.get(1).get("data"));
+  columns.get(1).set("data", statusData);
+  await call("update_database_row", { databaseBlockId, rowBlockId: "row-a", cells: { Stage: "Review" } });
+  assert.deepEqual(statusData.get("options").map(entry => entry.value), ["Active", "Blocked", "Review"]);
+  assert.equal(statusData.get("custom"), true);
+
   const args = { databaseBlockId, viewId: "table-view" };
   await rejects("update_database_view", { ...args, columnOrder: ["title", "status"] }, /exactly once/);
   await rejects("update_database_view", { ...args, hiddenColumnIds: ["missing"] }, /distinct view column IDs/);
