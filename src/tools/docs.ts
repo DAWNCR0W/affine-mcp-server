@@ -409,6 +409,20 @@ export function removeInlineLinkedDocumentReferences(blocks: Y.Map<any>, docId: 
   return removed;
 }
 
+function pruneFromFrameChildElementIds(blocks: Y.Map<any>, deletedIds: string[]): void {
+  if (deletedIds.length === 0) return;
+  const idSet = new Set(deletedIds);
+  for (const [, value] of blocks) {
+    if (!(value instanceof Y.Map)) continue;
+    if (value.get("sys:flavour") !== "affine:frame") continue;
+    const owned = value.get("prop:childElementIds");
+    if (!(owned instanceof Y.Map)) continue;
+    for (const id of idSet) {
+      if (owned.has(id)) owned.delete(id);
+    }
+  }
+}
+
 /** Remove every duplicate embed block that links to the requested document. */
 export function removeEmbeddedLinkedDocumentBlocks(
   blocks: Y.Map<any>,
@@ -439,6 +453,7 @@ export function removeEmbeddedLinkedDocumentBlocks(
   for (const blockId of matchingBlockIds) {
     blocks.delete(blockId);
   }
+  pruneFromFrameChildElementIds(blocks, [...matchingBlockIds]);
   return matchingBlockIds.size;
 }
 
@@ -1960,20 +1975,6 @@ export function registerDocTools(
       }
     }
     return null;
-  }
-
-  function pruneFromFrameChildElementIds(blocks: Y.Map<any>, deletedIds: string[]): void {
-    if (deletedIds.length === 0) return;
-    const idSet = new Set(deletedIds);
-    for (const [, value] of blocks) {
-      if (!(value instanceof Y.Map)) continue;
-      if (value.get("sys:flavour") !== "affine:frame") continue;
-      const owned = value.get("prop:childElementIds");
-      if (!(owned instanceof Y.Map)) continue;
-      for (const id of idSet) {
-        if (owned.has(id)) owned.delete(id);
-      }
-    }
   }
 
   function ensureNoteBlock(blocks: Y.Map<any>): string {

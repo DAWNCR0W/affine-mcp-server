@@ -225,7 +225,7 @@ async function main() {
     const destinationEmbeds = await readPersistedDocumentEmbedTargets(workspaceId, destinationDoc.docId);
     expectEqual(destinationEmbeds.filter(pageId => pageId === childDocId).length, 1, 'one persisted destination embed after retry');
 
-    await call('append_block', {
+    const movedSyncedEmbed = await call('append_block', {
       workspaceId,
       docId: destinationDoc.docId,
       type: 'embed_synced_doc',
@@ -237,12 +237,29 @@ async function main() {
       type: 'paragraph',
       text: [{ insert: ' ', attributes: { reference } }],
     });
-    await call('append_block', {
+    const keptSyncedEmbed = await call('append_block', {
       workspaceId,
       docId: destinationDoc.docId,
       type: 'embed_synced_doc',
       pageId: parentDocId,
     });
+    const frame = await call('append_block', {
+      workspaceId,
+      docId: destinationDoc.docId,
+      type: 'frame',
+      title: 'Embed ownership',
+      childElementIds: [movedSyncedEmbed.blockId, keptSyncedEmbed.blockId],
+      x: 100,
+      y: 150,
+      width: 500,
+      height: 300,
+    });
+    const readFrame = async () => {
+      const canvas = await call('get_edgeless_canvas', { workspaceId, docId: destinationDoc.docId });
+      return canvas.edgelessBlocks.find(block => block.id === frame.blockId);
+    };
+    const frameBeforeMove = await readFrame();
+    expectEqual(frameBeforeMove?.childElementIds?.sort().join(','), [movedSyncedEmbed.blockId, keptSyncedEmbed.blockId].sort().join(','), 'both synced embeds persisted in frame');
 
     const movedBack = await call('move_doc', {
       workspaceId,
@@ -256,6 +273,9 @@ async function main() {
     const remainingEmbeds = await readPersistedDocumentEmbedTargets(workspaceId, destinationDoc.docId);
     expectEqual(remainingEmbeds.filter(pageId => pageId === childDocId).length, 0, 'source embeds removed');
     expectEqual(remainingEmbeds.filter(pageId => pageId === parentDocId).length, 1, 'unrelated synced embed unchanged');
+    const frameAfterMove = await readFrame();
+    expectEqual(frameAfterMove?.childElementIds?.join(','), keptSyncedEmbed.blockId, 'persisted frame retains only the unrelated embed');
+    expectEqual(frameAfterMove?.xywh, frameBeforeMove.xywh, 'frame geometry unchanged');
     const childAfterMove = await call('read_doc', { workspaceId, docId: childDocId, view: 'compact' });
     expectTruthy(JSON.stringify(childAfterMove).includes('organize child body'), 'moved document content preserved');
 

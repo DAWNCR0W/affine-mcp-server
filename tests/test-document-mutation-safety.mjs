@@ -1084,6 +1084,13 @@ function dependencies(overrides = {}) {
   blocks.set("parent-a", parentA);
   blocks.set("parent-b", parentB);
 
+  const frame = new Y.Map();
+  frame.set("sys:flavour", "affine:frame");
+  frame.set("prop:xywh", "[10,20,300,400]");
+  const frameMembers = new Y.Map([["embed-1", true], ["embed-2", true], ["unrelated-embed", true]]);
+  frame.set("prop:childElementIds", frameMembers);
+  blocks.set("frame", frame);
+
   for (const [blockId, flavour, pageId] of [
     ["embed-1", "affine:embed-linked-doc", "doc-1"],
     ["embed-2", "affine:embed-synced-doc", "doc-1"],
@@ -1101,6 +1108,8 @@ function dependencies(overrides = {}) {
   assert.equal(blocks.has("embed-2"), false);
   assert.deepEqual(childrenA.toArray(), ["keep"]);
   assert.deepEqual(childrenB.toArray(), ["unrelated-embed"]);
+  assert.deepEqual([...frameMembers.keys()], ["unrelated-embed"]);
+  assert.equal(frame.get("prop:xywh"), "[10,20,300,400]");
   assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
   assert.equal(removeEmbeddedLinkedDocumentBlocks(blocks, "doc-1"), 0);
 }
