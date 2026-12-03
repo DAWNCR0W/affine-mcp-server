@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { captureDocUpdate } from "./docUpdate.js";
 import * as Y from "yjs";
 
@@ -97,8 +98,13 @@ async function loadExplorerIconDoc(
 ): Promise<Y.Doc> {
   const snap = await loadDoc(socket, workspaceId, explorerIconDocId(workspaceId));
   const doc = new Y.Doc();
-  if (snap.missing) Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-  return doc;
+  try {
+    if (snap.missing) Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+    return doc;
+  } catch (error) {
+    doc.destroy();
+    throw error;
+  }
 }
 
 function readIcon(doc: Y.Doc, key: ExplorerIconKey): ExplorerIconValue | null {
@@ -125,25 +131,32 @@ export async function setExplorerIcon(
   icon: ExplorerIconValue | null,
 ): Promise<{ key: ExplorerIconKey; icon: ExplorerIconValue | null }> {
   const doc = await loadExplorerIconDoc(socket, workspaceId);
-  const pendingUpdate = captureDocUpdate(doc);
+  try {
+    const result = { key, icon };
+    const existing = doc.share.has(key) ? doc.getMap(key) : undefined;
+    if (icon === null && !existing?.has("icon")) return result;
+    if (existing?.has("id") && isDeepStrictEqual(readIcon(doc, key), icon)) return result;
 
-  const map = doc.getMap(key);
-  if (!map.has("id")) map.set("id", key);
-  if (icon === null) {
-    if (map.has("icon")) map.delete("icon");
-  } else {
-    map.set("icon", icon);
+    const pendingUpdate = captureDocUpdate(doc);
+    const map = existing ?? doc.getMap(key);
+    doc.transact(() => {
+      if (!map.has("id")) map.set("id", key);
+      if (icon === null) {
+        map.delete("icon");
+      } else {
+        map.set("icon", icon);
+      }
+    });
+    await pushDocUpdate(
+      socket,
+      workspaceId,
+      explorerIconDocId(workspaceId),
+      Buffer.from(pendingUpdate.finish()).toString("base64"),
+    );
+    return result;
+  } finally {
+    doc.destroy();
   }
-
-  const delta = pendingUpdate.finish();
-  await pushDocUpdate(
-    socket,
-    workspaceId,
-    explorerIconDocId(workspaceId),
-    Buffer.from(delta).toString("base64"),
-  );
-
-  return { key, icon };
 }
 
 /**
@@ -156,5 +169,9 @@ export async function getExplorerIcon(
   key: ExplorerIconKey,
 ): Promise<{ key: ExplorerIconKey; icon: ExplorerIconValue | null }> {
   const doc = await loadExplorerIconDoc(socket, workspaceId);
-  return { key, icon: readIcon(doc, key) };
+  try {
+    return { key, icon: readIcon(doc, key) };
+  } finally {
+    doc.destroy();
+  }
 }
