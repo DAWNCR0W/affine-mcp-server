@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Support attachment database columns and attachment cell reads/writes using uploaded AFFiNE blob references.
+
 ### Fixed
 - Return the blob key and file metadata of attachment blocks, so their files can be downloaded with `get_blob`: `read_doc` and `get_edgeless_canvas` include `sourceId`, `blobUri`, `name`, `size`, `mimeType`, `caption`, and `embed`, image rows also include `blobUri`, and Markdown exports render attachments as `[name](affine://blob/<key>)` links instead of an unsupported placeholder. Export also reports fidelity loss because Markdown re-import cannot restore attachment blocks or their metadata from links.
 
@@ -32,9 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Update locked `jose` from 6.2.18 to 6.2.19 (#540).
 - Update development-only `@types/node` from 24.19.2 to 24.19.4 (#541).
-
-### Added
-- Support attachment database columns and attachment cell reads/writes using uploaded AFFiNE blob references.
 
 ## [3.17.0] - 2026-12-03
 

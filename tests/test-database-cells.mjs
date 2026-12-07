@@ -394,10 +394,22 @@ async function main() {
     });
     expectEqual(rowsAfterRejectedAttachment.rows.length, 0, 'rejected attachment row does not persist');
 
-    const attachmentValues = [
-      { sourceId: 'test-blob-pdf', name: 'spec.pdf', mimeType: 'application/pdf', size: 128 },
-      { sourceId: 'test-blob-image', name: 'diagram.png', mimeType: 'image/png' },
-    ];
+    const attachmentContents = ['Attachment one', 'Attachment two'];
+    const uploads = [];
+    for (const [index, content] of attachmentContents.entries()) {
+      uploads.push(await call('upload_blob', {
+        workspaceId: state.workspaceId,
+        content,
+        filename: `attachment-${index + 1}.txt`,
+        contentType: 'text/plain',
+      }));
+    }
+    const attachmentValues = uploads.map((upload, index) => ({
+      sourceId: upload.key,
+      name: `attachment-${index + 1}.txt`,
+      mimeType: 'text/plain',
+      size: Buffer.byteLength(attachmentContents[index]),
+    }));
     const attachmentRow = await call('add_database_row', {
       workspaceId: state.workspaceId,
       docId: state.docId,
@@ -412,6 +424,13 @@ async function main() {
       rowBlockIds: [attachmentRow.rowBlockId],
     });
     expectArrayEqual(attachmentAfterAdd.rows[0]?.cells.Attachments.value, [attachmentValues[0]], 'attachment cell after add_database_row');
+    const attachmentBlob = await call('get_blob', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      key: attachmentAfterAdd.rows[0].cells.Attachments.value[0].sourceId,
+      metadataOnly: true,
+    });
+    expectEqual(attachmentBlob.size, attachmentValues[0].size, 'uploaded attachment blob size');
 
     await call('update_database_row', {
       workspaceId: state.workspaceId,
@@ -427,7 +446,7 @@ async function main() {
       databaseBlockId: state.databaseBlockId,
       rowBlockId: attachmentRow.rowBlockId,
       cells: { Attachments: [{ sourceId: 'test-blob-invalid', name: 'invalid.pdf', mimeType: '' }] },
-    }, 'requires a MIME type');
+    }, 'requires a valid MIME type');
     const attachmentsAfterRejectedUpdate = await call('read_database_cells', {
       workspaceId: state.workspaceId,
       docId: state.docId,
