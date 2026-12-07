@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.1] - 2026-12-07
+
+### Fixed
+- Clean up native edgeless group references to deleted document embeds when moving a document to another parent.
+
+### Changed
+- Update locked `jose` from 6.2.18 to 6.2.19 (#540).
+- Update development-only `@types/node` from 24.19.2 to 24.19.4 (#541).
+
 ## [3.17.0] - 2026-12-03
 
 ### Changed
@@ -1178,4 +1187,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.15.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.15.0
 [3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
 [3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.0...HEAD
+[3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.1...HEAD
