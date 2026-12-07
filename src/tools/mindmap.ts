@@ -1,7 +1,7 @@
 import { captureDocUpdate } from "../util/docUpdate.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { generateKeyBetween } from "fractional-indexing";
+import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import * as Y from "yjs";
 import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
@@ -95,11 +95,31 @@ function nodeIn(tree: Tree, id: string): Node {
   return tree.nodes.get(id) ?? fail("nodeId/parentId/beforeId is missing or belongs to another mindmap");
 }
 /** Allocates a native fractional index without changing sibling IDs. */
-function insertionIndex(parent: Node, beforeId?: string, excludeId?: string): string {
+function insertionIndex(tree: Tree, parent: Node, beforeId?: string, excludeId?: string): string {
   const siblings = parent.children.filter(n => n.id !== excludeId);
   const pos = beforeId === undefined ? siblings.length : siblings.findIndex(n => n.id === beforeId);
   if (pos < 0) fail("beforeId must be a different child of the requested parent");
-  return generateKeyBetween(siblings[pos - 1]?.detail.index ?? null, siblings[pos]?.detail.index ?? null);
+  const left = siblings[pos - 1]?.detail.index ?? null;
+  const right = siblings[pos]?.detail.index ?? null;
+  if (left === null || left !== right) return generateKeyBetween(left, right);
+
+  // Concurrent inserts can produce equal indices. Reindex just the tied run
+  // in its current order, leaving a slot for the new or moved node.
+  let start = pos - 1;
+  while (start > 0 && siblings[start - 1].detail.index === left) start--;
+  let end = pos + 1;
+  while (end < siblings.length && siblings[end].detail.index === right) end++;
+  const keys = generateNKeysBetween(
+    siblings[start - 1]?.detail.index ?? null,
+    siblings[end]?.detail.index ?? null,
+    end - start + 1,
+  );
+  for (let i = start; i < end; i++) {
+    const sibling = siblings[i];
+    const index = keys[i < pos ? i - start : i - start + 1];
+    if (index !== sibling.detail.index) tree.details.set(sibling.id, { ...sibling.detail, index });
+  }
+  return keys[pos - start];
 }
 
 // Persist layout as well as topology: remote Yjs changes do not invoke all local
@@ -336,7 +356,7 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
       Label.parse(p.text);
       if (tree.nodes.size >= MAX_NODES) fail("Native mindmap exceeds maximum node count 500");
       const parent = nodeIn(tree, p.parentId);
-      const index = insertionIndex(parent, p.beforeId);
+      const index = insertionIndex(tree, parent, p.beforeId);
       nodeId = addShape(values, helpers, p.text);
       tree.details.set(nodeId, { index, parent: parent.id });
     } else if (operation === "update") {
@@ -358,7 +378,7 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
         if (current.id === node.id) fail("Cannot reparent a node to itself or its descendant (cycle)");
         current = current.detail.parent ? tree.nodes.get(current.detail.parent) : undefined;
       }
-      const index = insertionIndex(parent, p.beforeId, node.id);
+      const index = insertionIndex(tree, parent, p.beforeId, node.id);
       tree.details.set(node.id, { ...node.detail, parent: parent.id, index });
     } else if (operation === "style") {
       tree.map.set("style", Style.parse(p.style));

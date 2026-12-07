@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.2] - 2026-12-07
+
+### Security
+- Use `cross-spawn` 7.1.2 and `ws` 8.23.1 in source, Docker, and npm distributions.
+
+### Fixed
+- Read deep documents and cyclic workspace hierarchies safely. Keep self-linked orphans visible, skip confirmed dangling links during move validation, and clean up duplicate metadata for deleted documents.
+- Preserve legacy rich text, inline links, and table cells across reads and edits. Clean up canvas membership on deletion and Markdown replacement, prevent frame and group cycles, and measure nested groups when fitting a frame. Keep canvas notes readable when their nested preview exceeds the response depth limit.
+- Preserve native template embeds, membership, tags, and literal variable values. Report unconfirmed template tags with the existing document ID. Honor an explicitly empty semantic section list.
+- Reject ambiguous database column names and invalid numeric or date cells. Preserve special column names in results and skip writes for empty row edits.
+- Save workspace blueprints in one update, prevent folder cycles, and evaluate collection rules without loading content for metadata-only predicates.
+- Honor comment offsets, keep notification response fields consistent with their schemas, and reject malformed attachment and collaboration acknowledgements.
+- Preserve configured login routing headers, reject login redirects, return a clear authentication error for an empty current user, and keep legacy SSE sessions active while tools run. Forward the negotiated MCP protocol version through the stdio HTTP bridge.
+
 ## [3.17.1] - 2026-12-07
 
 ### Fixed
@@ -1188,4 +1202,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
 [3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
 [3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.1...HEAD
+[3.17.2]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.2
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.2...HEAD

@@ -13,6 +13,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { AuthSession, parseLoginMode } from "../src/authSession.ts";
 import { loginWithPassword } from "../src/auth.ts";
 import { GraphQLClient } from "../src/graphqlClient.ts";
+import { registerAuthTools } from "../src/tools/auth.ts";
 import { resolveConfiguredAuth } from "../src/util/configuredAuth.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,6 +87,7 @@ async function startMockAffine(options = {}) {
     graphqlHeaders: [],
     loginCompletedAt: 0,
     signInCalls: 0,
+    signInHeaders: [],
     unauthenticatedGraphqlCalls: 0,
   };
 
@@ -93,6 +95,7 @@ async function startMockAffine(options = {}) {
     void (async () => {
       if (req.url === "/api/auth/sign-in" && req.method === "POST") {
         state.signInCalls += 1;
+        state.signInHeaders.push(req.headers);
         await readRequestBody(req);
         await loginGate;
         if (options.failLogin) {
@@ -668,6 +671,39 @@ async function testConcurrentHttpSessionsAndDirectMultipart() {
   }
 }
 
+async function testExplicitSignInUsesConfiguredHeaders() {
+  const mock = await startMockAffine();
+  try {
+    const gql = new GraphQLClient({
+      endpoint: `${mock.baseUrl}/graphql`,
+      headers: {
+        "X-Affine-Version": "0.27.5",
+        "X-Tenant": "tenant-a",
+        Authorization: "Bearer stale",
+        "cOnTeNt-TyPe": "application/graphql",
+        "Content-Length": "0",
+        "Transfer-Encoding": "chunked",
+      },
+    });
+    let handler;
+    registerAuthTools({ registerTool(name, _definition, action) {
+      assertEqual(name, "sign_in", "explicit sign-in tool registered");
+      handler = action;
+    } }, gql, mock.baseUrl);
+    const result = await handler({ email: EMAIL, password: PASSWORD });
+    assertEqual(result.structuredContent.signedIn, true, "successful explicit sign-in");
+    assertEqual(mock.state.signInHeaders[0]["x-affine-version"], "0.27.5", "configured version used");
+    assertEqual(mock.state.signInHeaders[0]["x-tenant"], "tenant-a", "configured tenant used");
+    assertEqual(mock.state.signInHeaders[0].authorization, undefined, "stale bearer omitted");
+    assertEqual(mock.state.signInHeaders[0]["content-type"], "application/json", "sign-in uses only its JSON content type");
+    assertEqual(mock.state.signInHeaders[0]["content-length"], String(Buffer.byteLength(JSON.stringify({ email: EMAIL, password: PASSWORD }))), "HTTP client sets the JSON body length");
+    assertEqual(mock.state.signInHeaders[0]["transfer-encoding"], undefined, "stale request framing omitted");
+    assertEqual(gql.cookie, COOKIE, "explicit sign-in installs the new cookie");
+  } finally {
+    await mock.close();
+  }
+}
+
 async function main() {
   assert(existsSync(MCP_SERVER_PATH), "dist/index.js is missing; run npm run build first");
   await testSingleFlightPrimitive();
@@ -676,6 +712,7 @@ async function main() {
   await testCookieRenewal();
   await testExpiredCookieRenewal();
   await testExclusiveAuthState();
+  await testExplicitSignInUsesConfiguredHeaders();
   await testFailureNeverFallsBack();
   await testEnvironmentCredentialsOverrideSavedAuthentication();
   await testConcurrentHttpSessionsAndDirectMultipart();

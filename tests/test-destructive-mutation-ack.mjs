@@ -340,6 +340,10 @@ async function testDeleteDocProtocol() {
 
 async function testDocumentReceipts() {
   const deletedSocket = new FakeWorkspaceSocket({ deleteMode: "void-success" });
+  const workspacePages = deletedSocket.workspaceDoc.getMap("meta").get("pages");
+  const unrelatedPage = new Y.Map([["id", "other-doc"]]);
+  const duplicatePage = new Y.Map([["id", "doc-1"]]);
+  workspacePages.push([unrelatedPage, duplicatePage]);
   const deleted = parseToolResult(
     await deleteDocFromWorkspace(deletedSocket, "workspace-1", "doc-1"),
   );
@@ -352,7 +356,7 @@ async function testDocumentReceipts() {
   assert.equal(deleted.contentDeleted, true);
   assert.equal(deleted.contentDeleteAcknowledged, false);
   assert.equal(deleted.contentAbsenceVerified, true);
-  assert.deepEqual(deletedSocket.pageIds(), []);
+  assert.deepEqual(deletedSocket.pageIds(), ["other-doc"]);
 
   const retainedSocket = new FakeWorkspaceSocket({ deleteMode: "server-success-ack" });
   const retained = parseToolResult(
@@ -526,6 +530,7 @@ async function testWorkspaceReceipts() {
   const gql = {
     async request() {
       if (behavior === "throw") throw new Error("workspace service unavailable");
+      if (behavior === "malformed") return { deleteWorkspace: "false" };
       return { deleteWorkspace: behavior === "true" };
     },
   };
@@ -540,6 +545,13 @@ async function testWorkspaceReceipts() {
   const notConfirmed = assertStableFailure(notConfirmedResult, "workspace_delete_failed");
   assert.equal(notConfirmed.deleted, false);
   assert.match(notConfirmed.error, /did not confirm workspace deletion/);
+
+  behavior = "malformed";
+  const malformed = assertStableFailure(await deleteWorkspace({
+    id: "workspace-1",
+    confirmWorkspaceId: "workspace-1",
+  }), "workspace_delete_failed");
+  assert.equal(malformed.deleted, false);
 
   behavior = "throw";
   const failedResult = await deleteWorkspace({
@@ -564,12 +576,12 @@ async function testWorkspaceReceipts() {
 
 async function testBlobReceipts() {
   const registry = new ToolRegistry();
-  let behavior = "false";
+  let behavior = false;
   const gql = {
     async request(query) {
       if (behavior === "throw") throw new Error("blob service unavailable");
-      if (query.includes("deleteBlob")) return { deleteBlob: behavior === "true" };
-      if (query.includes("releaseDeletedBlobs")) return { releaseDeletedBlobs: behavior === "true" };
+      if (query.includes("deleteBlob")) return { deleteBlob: behavior };
+      if (query.includes("releaseDeletedBlobs")) return { releaseDeletedBlobs: behavior };
       throw new Error("Unexpected blob mutation");
     },
   };
@@ -607,7 +619,11 @@ async function testBlobReceipts() {
   );
   assert.match(failedCleanup.error, /blob service unavailable/);
 
-  behavior = "true";
+  behavior = "false";
+  assertStableFailure(await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }), "blob_delete_failed");
+  assertStableFailure(await cleanupBlobs({ workspaceId: "workspace-1", confirmWorkspaceId: "workspace-1" }), "blob_cleanup_failed");
+
+  behavior = true;
   const deleted = parseToolResult(await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }));
   assert.equal(deleted.ok, true);
   assert.equal(deleted.status, "deleted");
@@ -625,13 +641,13 @@ async function testBlobReceipts() {
 
 async function testAdditionalMutationReceipts() {
   const commentRegistry = new ToolRegistry();
-  let commentBehavior = "false";
+  let commentBehavior = false;
   registerCommentTools(commentRegistry, {
     async request(query) {
       if (commentBehavior === "throw") throw new Error("comment service unavailable");
-      if (query.includes("UpdateComment")) return { updateComment: commentBehavior === "true" };
-      if (query.includes("DeleteComment")) return { deleteComment: commentBehavior === "true" };
-      if (query.includes("ResolveComment")) return { resolveComment: commentBehavior === "true" };
+      if (query.includes("UpdateComment")) return { updateComment: commentBehavior };
+      if (query.includes("DeleteComment")) return { deleteComment: commentBehavior };
+      if (query.includes("ResolveComment")) return { resolveComment: commentBehavior };
       throw new Error("Unexpected comment mutation");
     },
   }, {});
@@ -646,7 +662,12 @@ async function testAdditionalMutationReceipts() {
   commentBehavior = "throw";
   assertStableFailure(await deleteComment({ id: "comment-1" }), "comment_delete_failed");
 
-  commentBehavior = "true";
+  commentBehavior = "false";
+  assertStableFailure(await updateComment({ id: "comment-1", content: "updated" }), "comment_update_failed");
+  assertStableFailure(await deleteComment({ id: "comment-1" }), "comment_delete_failed");
+  assertStableFailure(await resolveComment({ id: "comment-1", resolved: true }), "comment_resolve_failed");
+
+  commentBehavior = true;
   assert.equal(parseToolResult(await updateComment({ id: "comment-1", content: "updated" })).ok, true);
   assert.equal(parseToolResult(await deleteComment({ id: "comment-1" })).ok, true);
   assert.equal(parseToolResult(await resolveComment({ id: "comment-1", resolved: true })).ok, true);

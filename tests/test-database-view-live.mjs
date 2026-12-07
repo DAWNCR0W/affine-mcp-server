@@ -90,6 +90,24 @@ try {
     { titleColumn: title.columnId, iconColumn: "type" });
   await assert.rejects(call("add_database_view", { ...target, name: "With title", mode: "table" }), /already exists/);
   assert.equal((await call("read_database_columns", target)).views.length, 4, "duplicate rejection must not persist a view");
+
+  const spare = await call("add_database_column", { ...target, name: "Estimate", type: "number" });
+  await call("update_database_column", { ...target, columnId: spare.columnId, name: "Effort" });
+  const columnOrder = [title.columnId, status.columnId, spare.columnId];
+  await call("update_database_view", {
+    ...target, viewId: titled.viewId, columnOrder, hiddenColumnIds: [spare.columnId],
+  });
+  const updated = await call("read_database_columns", target);
+  assert.equal(updated.columns.find(column => column.id === spare.columnId)?.name, "Effort");
+  const editedView = updated.views.find(view => view.id === titled.viewId);
+  assert.deepEqual(editedView.columnIds, columnOrder);
+  assert.equal(editedView.columns.find(column => column.id === spare.columnId)?.hidden, true);
+
+  await call("delete_database_column", { ...target, columnId: spare.columnId });
+  const reduced = await call("read_database_columns", target);
+  assert.deepEqual(reduced.columns.map(column => column.id), [status.columnId, title.columnId]);
+  assert.deepEqual(reduced.views.find(view => view.id === titled.viewId)?.columnIds, columnOrder.slice(0, 2));
+  assert.ok(reduced.views.every(view => !view.columnIds.includes(spare.columnId)));
   console.log("PASS: live database table/kanban views, zero columns, headers, grouping, widths and counts survive readback");
 } finally {
   await client.close();

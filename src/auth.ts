@@ -38,13 +38,13 @@ function assertNoCRLF(value: string, label: string): void {
 }
 
 /**
- * Drop authentication headers a sign-in must never carry — it establishes the
- * session cookie itself, so any inherited `Authorization`/`Cookie` is stale.
+ * Sign-in owns its JSON request framing and establishes a fresh session cookie.
  */
 function sanitizeSignInHeaders(headers?: Record<string, string>): Record<string, string> {
   if (!headers) return {};
   return Object.fromEntries(
-    Object.entries(headers).filter(([name]) => !/^(authorization|cookie)$/i.test(name)),
+    Object.entries(headers).filter(([name]) =>
+      !/^(authorization|cookie|content-type|content-length|transfer-encoding)$/i.test(name)),
   );
 }
 
@@ -83,10 +83,14 @@ export async function loginWithPassword(
       method: "POST",
       headers,
       body: JSON.stringify({ email, password }),
+      redirect: "manual",
       signal,
     }),
     { label: "Sign-in request", timeoutMs: AUTH_FETCH_TIMEOUT_MS },
   );
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`Sign-in request returned an HTTP ${res.status} redirect. Check AFFINE_BASE_URL.`);
+  }
   if (!res.ok) {
     const sanitized = body.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
     const truncated = sanitized.length > 200 ? sanitized.slice(0, 200) + "..." : sanitized;

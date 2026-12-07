@@ -7,6 +7,7 @@ import { receipt, text, toolError } from "../dist/util/mcp.js";
 import { registerBlobTools } from "../dist/tools/blobStorage.js";
 import { registerCommentTools } from "../dist/tools/comments.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
+import { registerUserTools } from "../dist/tools/user.js";
 import { registerUserCRUDTools } from "../dist/tools/userCRUD.js";
 import { registerWorkspaceTools } from "../dist/tools/workspaces.js";
 
@@ -83,10 +84,12 @@ const falseResultClient = {
       deleteBlob: false,
       deleteComment: false,
       deleteWorkspace: false,
+      currentUser: null,
       readAllNotifications: false,
       releaseDeletedBlobs: false,
       resolveComment: false,
       updateComment: false,
+      updateProfile: null,
       updateSettings: false,
     };
   },
@@ -95,8 +98,11 @@ const registry = new ToolRegistry();
 registerBlobTools(registry, falseResultClient);
 registerCommentTools(registry, falseResultClient, {});
 registerNotificationTools(registry, falseResultClient);
+registerUserTools(registry, falseResultClient);
 registerUserCRUDTools(registry, falseResultClient);
 registerWorkspaceTools(registry, falseResultClient);
+
+await assert.rejects(registry.tools.get("current_user")(), { code: "auth_required" });
 
 const falseMutationCases = [
   ["delete_blob", { workspaceId: "workspace-1", key: "blob-1" }, "blob_delete_failed"],
@@ -107,6 +113,7 @@ const falseMutationCases = [
   ],
   ["read_all_notifications", {}, "notification_update_failed"],
   ["update_settings", { settings: { receiveCommentEmail: true } }, "settings_update_failed"],
+  ["update_profile", { name: "Updated" }, "profile_update_failed", "AFFiNE did not confirm the profile update."],
   [
     "update_comment",
     { id: "comment-1", content: "updated" },

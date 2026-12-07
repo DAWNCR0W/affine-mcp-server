@@ -145,7 +145,7 @@ if (
   );
 }
 
-async function buildServer() {
+async function buildServer(beginToolCall?: () => () => void) {
   const server = new McpServer(
     { name: "affine-mcp", version: VERSION },
     { maxToolInputElements: 20_000 },
@@ -174,6 +174,21 @@ async function buildServer() {
       const coordinated = coordinateTool(name, options?.inputSchema || {}, handler, {
         gql, endpoint: config.graphqlEndpoint, workspaceId: config.defaultWorkspaceId,
       });
+      const handleTool = withToolErrors(coordinated.handler, {
+        toolName: name,
+        authMode: config.authMode,
+        readOnly: Boolean(toolAnnotationsFor(name).readOnlyHint),
+      });
+      const handleTrackedTool = beginToolCall
+        ? async (...args: Parameters<typeof handleTool>) => {
+            const endToolCall = beginToolCall();
+            try {
+              return await handleTool(...args);
+            } finally {
+              endToolCall();
+            }
+          }
+        : handleTool;
       return originalRegisterTool(name, {
         ...options,
         inputSchema: coordinated.inputSchema,
@@ -182,11 +197,7 @@ async function buildServer() {
           ...toolAnnotationsFor(name),
           ...(options?.annotations || {}),
         },
-      }, withToolErrors(coordinated.handler, {
-        toolName: name,
-        authMode: config.authMode,
-        readOnly: Boolean(toolAnnotationsFor(name).readOnlyHint),
-      }));
+      }, handleTrackedTool);
     };
   }
   console.error(`[affine-mcp] Tool profile: ${toolFilter.profile}`);

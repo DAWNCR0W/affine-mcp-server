@@ -88,17 +88,22 @@ export function selectReadBlocks<T extends ReadBlock>(blocks: T[], options: Read
     const byId = new Map(blocks.map(block => [block.id, block]));
     const roots = content.filter(block => block.parentId === null ||
       !byId.has(block.parentId) || byId.get(block.parentId)?.flavour === "affine:note");
-    const selected = new Set(roots.slice(-options.tail).map(block => block.id));
-    return content.filter(block => {
-      const seen = new Set<string>();
-      let current: T | undefined = block;
-      while (current && !seen.has(current.id)) {
-        if (selected.has(current.id)) return true;
-        seen.add(current.id);
-        current = current.parentId ? byId.get(current.parentId) : undefined;
-      }
-      return false;
-    });
+    const childrenByParent = new Map<string, string[]>();
+    for (const block of blocks) {
+      if (!block.parentId) continue;
+      const children = childrenByParent.get(block.parentId);
+      if (children) children.push(block.id);
+      else childrenByParent.set(block.parentId, [block.id]);
+    }
+    const selected = new Set<string>();
+    const pending = roots.slice(-options.tail).map(block => block.id);
+    while (pending.length > 0) {
+      const id = pending.pop()!;
+      if (selected.has(id)) continue;
+      selected.add(id);
+      for (const childId of childrenByParent.get(id) ?? []) pending.push(childId);
+    }
+    return content.filter(block => selected.has(block.id));
   }
   if (options.afterBlockId !== undefined || options.limit !== undefined) {
     const anchor = options.afterBlockId === undefined ? -1 : content.findIndex(block => block.id === options.afterBlockId);

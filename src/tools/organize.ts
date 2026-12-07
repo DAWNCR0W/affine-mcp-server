@@ -5,7 +5,7 @@ import * as Y from "yjs";
 import { generateKeyBetween } from "fractional-indexing";
 
 import { GraphQLClient } from "../graphqlClient.js";
-import { text } from "../util/mcp.js";
+import { text, toolError } from "../util/mcp.js";
 import { secureRandomString } from "../util/random.js";
 import {
   connectWorkspaceSocket,
@@ -71,8 +71,6 @@ type WorkspaceDocSummary = {
   id: string;
   title: string | null;
   tags: string[];
-  createDate: number | null;
-  updatedDate: number | null;
 };
 
 type OrganizeNodeRecord = {
@@ -92,14 +90,24 @@ function hasSamePrefix(a: string, b: string): boolean {
   return a.startsWith(b) || b.startsWith(a);
 }
 
+const NATIVE_INDEX_RANDOM_SIZE = 32;
+
+function isValidOrganizeIndex(index: string): boolean {
+  if (!/^[A-Za-z][0-9A-Za-z]+$/.test(index)) return false;
+  try {
+    generateKeyBetween(index, null);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Adapted from AFFiNE's packages/common/infra/src/utils/fractional-indexing.ts
 function generateFractionalIndexingKeyBetween(
   a: string | null,
   b: string | null
 ): string {
-  const randomSize = 32;
-
-  function postfix(length = randomSize): string {
+  function postfix(length = NATIVE_INDEX_RANDOM_SIZE): string {
     const chars = "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     return secureRandomString(length, chars);
   }
@@ -108,10 +116,14 @@ function generateFractionalIndexingKeyBetween(
     if (key === null) {
       return null;
     }
-    if (key.length <= randomSize + 1) {
-      return key;
-    }
-    return key.substring(0, key.length - randomSize - 1);
+    const suffix = key.slice(-NATIVE_INDEX_RANDOM_SIZE - 1);
+    const prefix = key.slice(0, -NATIVE_INDEX_RANDOM_SIZE - 1);
+    // Native indexes end in a separator and a random suffix. Plain fractional
+    // indexes can also be long, so only strip a valid native suffix.
+    return suffix.length === NATIVE_INDEX_RANDOM_SIZE + 1
+      && /^0[1-9A-Za-z]+$/.test(suffix) && isValidOrganizeIndex(prefix)
+      ? prefix
+      : key;
   }
 
   const aSubkey = subkey(a);
@@ -257,6 +269,30 @@ function organizeNodeMap(nodes: OrganizeNodeRecord[]): Map<string, OrganizeNodeR
   return new Map(nodes.map(node => [node.id, node] as const));
 }
 
+/** Find every existing node in a folder subtree once, including malformed cycles. */
+export function collectOrganizeSubtreeIds(nodes: OrganizeNodeRecord[], folderId: string): string[] {
+  const root = ensureNodeIsFolder(organizeNodeMap(nodes), folderId);
+  const childrenByParent = new Map<string, OrganizeNodeRecord[]>();
+  for (const node of nodes) {
+    if (node.parentId === null) continue;
+    const children = childrenByParent.get(node.parentId);
+    if (children) children.push(node);
+    else childrenByParent.set(node.parentId, [node]);
+  }
+
+  const visited = new Set<string>();
+  const stack = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (visited.has(node.id)) continue;
+    visited.add(node.id);
+    if (node.type === "folder") {
+      for (const child of childrenByParent.get(node.id) ?? []) stack.push(child);
+    }
+  }
+  return [...visited];
+}
+
 function getYMap(target: Y.Map<any>, key: string): Y.Map<any> | null {
   const value = target.get(key);
   return value instanceof Y.Map ? value : null;
@@ -386,13 +422,9 @@ function getWorkspacePageEntries(
       return;
     }
     const title = value.get("title");
-    const createDate = value.get("createDate");
-    const updatedDate = value.get("updatedDate");
     entries.push({
       id,
       title: typeof title === "string" ? title : null,
-      createDate: typeof createDate === "number" ? createDate : null,
-      updatedDate: typeof updatedDate === "number" ? updatedDate : null,
       tags: resolveTagLabels(getStringArray(getTagArray(value)), tagOptionById),
     });
   });
@@ -466,12 +498,9 @@ function normalizeCollectionRules(value: unknown): CollectionInfo["rules"] {
 }
 
 function matchesCollectionRule(doc: WorkspaceDocSummary, filter: CollectionRuleFilter): boolean {
-  const title = (doc.title ?? "").trim();
-  const lowerTitle = title.toLocaleLowerCase();
-  const tagValues = doc.tags.map(tag => tag.toLocaleLowerCase());
-
   switch (filter.field) {
     case "title": {
+      const lowerTitle = (doc.title ?? "").trim().toLocaleLowerCase();
       const target = filter.value.toString().toLocaleLowerCase();
       if (filter.operator === "contains") {
         return lowerTitle.includes(target);
@@ -482,6 +511,7 @@ function matchesCollectionRule(doc: WorkspaceDocSummary, filter: CollectionRuleF
       return lowerTitle === target;
     }
     case "tag": {
+      const tagValues = doc.tags.map(tag => tag.toLocaleLowerCase());
       const target = filter.value.toString().toLocaleLowerCase();
       if (filter.operator === "contains") {
         return tagValues.some(tag => tag.includes(target));
@@ -497,15 +527,6 @@ function matchesCollectionRule(doc: WorkspaceDocSummary, filter: CollectionRuleF
       return doc.id === filter.value;
     }
   }
-}
-
-function matchesCollectionRules(doc: WorkspaceDocSummary, rules: CollectionInfo["rules"]): boolean {
-  if (rules.filters.length === 0) {
-    return false;
-  }
-
-  const matches = rules.filters.map(filter => matchesCollectionRule(doc, filter));
-  return rules.match === "any" ? matches.some(Boolean) : matches.every(Boolean);
 }
 
 function sortOrganizeNodes(nodes: OrganizeNodeRecord[]): OrganizeNodeRecord[] {
@@ -549,7 +570,7 @@ function isAncestor(
   ancestorId: string
 ): boolean {
   if (childId === ancestorId) {
-    return false;
+    return true;
   }
   const seen = new Set<string>([childId]);
   let current = childId;
@@ -569,17 +590,32 @@ function isAncestor(
   }
 }
 
-function nextOrganizeIndex(
+function resolveOrganizeIndex(
   nodes: OrganizeNodeRecord[],
-  parentId: string | null
+  parentId: string | null,
+  index?: string,
 ): string {
+  if (index !== undefined) {
+    if (!isValidOrganizeIndex(index)) {
+      throw new Error("index must be a valid fractional-index key.");
+    }
+    return index;
+  }
   let last: string | null = null;
   for (const node of nodes) {
-    if (node.parentId === parentId && (last === null || node.index > last)) {
+    if (node.parentId === parentId && (last === null || node.index > last) && isValidOrganizeIndex(node.index)) {
       last = node.index;
     }
   }
   return generateFractionalIndexingKeyBetween(last, null);
+}
+
+function stageFolderNode(doc: Y.Doc, name: string, parentId: string | null, index: string) {
+  const folder = { id: generateId(), parentId, type: "folder" as const, data: name, index };
+  const record = ensureRecord(doc, folder.id);
+  for (const [key, value] of Object.entries(folder)) record.set(key, value);
+  record.delete("$$DELETED");
+  return folder;
 }
 
 type OrganizeLinkType = "doc" | "tag" | "collection";
@@ -628,7 +664,7 @@ export async function addOrganizeLinkToFolder(
   const nodeMap = organizeNodeMap(nodes);
   ensureNodeIsFolder(nodeMap, folderId);
   const linkId = generateId();
-  const nextIndex = index ?? nextOrganizeIndex(nodes, folderId);
+  const nextIndex = resolveOrganizeIndex(nodes, folderId, index);
   const record = ensureRecord(doc, linkId);
   record.set("id", linkId);
   record.set("type", type);
@@ -719,55 +755,70 @@ export function registerOrganizeTools(
     }
   }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function listWorkspaceDocsForCollectionRules(
-  socket: any,
-  workspaceId: string,
-  rootDoc?: Y.Doc,
-): Promise<WorkspaceDocSummary[]> {
-  const doc = rootDoc ?? (await loadWorkspaceRootDoc(socket, workspaceId)).doc;
-  const meta = doc.getMap("meta");
-  const tagOptionById = getWorkspaceTagOptionMaps(meta).byId;
-  const pageEntries = getWorkspacePageEntries(meta, tagOptionById);
-    const docs: WorkspaceDocSummary[] = [];
-
-    for (const entry of pageEntries) {
-      let mergedTitle = entry.title;
-      let mergedTags = entry.tags;
-
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+  async function readLegacyCollectionTitle(
+    socket: any,
+    workspaceId: string,
+    entry: WorkspaceDocSummary,
+  ): Promise<string | null> {
+    // Keep the existing bounded retry for legacy pages with no visible metadata yet.
+    const attempts = entry.tags.length > 0 ? 1 : 5;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       const snapshot = await loadDoc(socket, workspaceId, entry.id);
       if (snapshot.missing) {
         const pageDoc = new Y.Doc();
-        Y.applyUpdate(pageDoc, Buffer.from(snapshot.missing, "base64"));
-        const pageMeta = pageDoc.share.get("meta");
-        if (pageMeta instanceof Y.Map) {
-          const docTitle = pageMeta.get("title");
-          if (entry.title === null && typeof docTitle === "string" && docTitle.trim().length > 0) {
-            mergedTitle = docTitle;
+        try {
+          Y.applyUpdate(pageDoc, Buffer.from(snapshot.missing, "base64"));
+          const title = pageDoc.getMap("meta").get("title");
+          if (typeof title === "string" && title.trim().length > 0) {
+            return title;
           }
+        } finally {
+          pageDoc.destroy();
         }
       }
-
-      if (mergedTitle || mergedTags.length > 0 || attempt === 4) {
-        break;
+      if (attempt + 1 < attempts) {
+        await new Promise(resolve => setTimeout(resolve, 150));
       }
-      await sleep(150);
+    }
+    return null;
+  }
+
+  async function findCollectionRuleMatches(
+    socket: any,
+    workspaceId: string,
+    doc: Y.Doc,
+    rules: CollectionInfo["rules"],
+  ): Promise<string[]> {
+    if (rules.filters.length === 0) {
+      return [];
     }
 
-    docs.push({
-      id: entry.id,
-        title: mergedTitle,
-        tags: mergedTags,
-        createDate: entry.createDate,
-        updatedDate: entry.updatedDate,
-      });
-    }
+    const meta = doc.getMap("meta");
+    const entries = getWorkspacePageEntries(meta, getWorkspaceTagOptionMaps(meta).byId);
+    const titleFilters = rules.filters.filter(filter => filter.field === "title");
+    const metadataFilters = rules.filters.filter(filter => filter.field !== "title");
+    const allowList: string[] = [];
 
-    return docs;
+    for (const entry of entries) {
+      const matches = (filters: CollectionRuleFilter[]) => rules.match === "any"
+        ? filters.some(filter => matchesCollectionRule(entry, filter))
+        : filters.every(filter => matchesCollectionRule(entry, filter));
+      const metadataMatches = matches(metadataFilters);
+      if (rules.match === "any" && metadataMatches) {
+        allowList.push(entry.id);
+        continue;
+      }
+      if (rules.match === "all" && !metadataMatches) {
+        continue;
+      }
+      if (titleFilters.length > 0 && entry.title === null) {
+        entry.title = await readLegacyCollectionTitle(socket, workspaceId, entry);
+      }
+      if (matches(titleFilters)) {
+        allowList.push(entry.id);
+      }
+    }
+    return allowList;
   }
 
   async function createFolderInternal({
@@ -789,24 +840,10 @@ async function listWorkspaceDocsForCollectionRules(
       const nodes = readOrganizeNodes(doc);
       const nodeMap = organizeNodeMap(nodes);
       ensureFolderParent(nodeMap, resolvedParentId);
-      const folderId = generateId();
-      const folderIndex = index ?? nextOrganizeIndex(nodes, resolvedParentId);
-      const record = ensureRecord(doc, folderId);
-      record.set("id", folderId);
-      record.set("type", "folder");
-      record.set("data", name);
-      record.set("parentId", resolvedParentId);
-      record.set("index", folderIndex);
-      record.delete("$$DELETED");
+      const folderIndex = resolveOrganizeIndex(nodes, resolvedParentId, index);
+      const folder = stageFolderNode(doc, name, resolvedParentId, folderIndex);
       await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate);
-      return {
-        id: folderId,
-        parentId: resolvedParentId,
-        type: "folder" as const,
-        data: name,
-        index: folderIndex,
-        storageDocId: docId,
-      };
+      return { ...folder, storageDocId: docId };
     } finally {
       socket.disconnect();
     }
@@ -825,8 +862,7 @@ async function listWorkspaceDocsForCollectionRules(
       workspaceId,
       collectionId,
       update: async ({ socket, doc }) => {
-        const docs = await listWorkspaceDocsForCollectionRules(socket, workspaceId, doc);
-        const allowList = docs.filter(entry => matchesCollectionRules(entry, rules)).map(entry => entry.id);
+        const allowList = await findCollectionRuleMatches(socket, workspaceId, doc, rules);
         return { rules, allowList };
       },
     });
@@ -1219,35 +1255,54 @@ async function listWorkspaceDocsForCollectionRules(
       new Set((childFolderNames ?? []).map(name => name.trim()).filter(Boolean))
     );
 
-    const rootFolder = await createFolderInternal({
-      workspaceId: resolvedWorkspaceId,
-      name: rootFolderName,
-    });
+    const { socket } = await getSocketContext();
+    let foldersDoc: Y.Doc | undefined;
+    try {
+      await joinWorkspace(socket, resolvedWorkspaceId);
+      const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, resolvedWorkspaceId);
+      foldersDoc = doc;
+      const rootIndex = resolveOrganizeIndex(readOrganizeNodes(doc), null);
+      const { rootFolderId, childFolders } = doc.transact(() => {
+        const root = stageFolderNode(doc, rootFolderName, null, rootIndex);
+        let lastIndex: string | null = null;
+        const children = normalizedChildFolderNames.map(name => {
+          lastIndex = generateFractionalIndexingKeyBetween(lastIndex, null);
+          return { ...stageFolderNode(doc, name, root.id, lastIndex), storageDocId: docId };
+        });
+        return { rootFolderId: root.id, childFolders: children };
+      });
 
-    const childFolders = [];
-    for (const childName of normalizedChildFolderNames) {
-      childFolders.push(await createFolderInternal({
+      try {
+        await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+      } catch (error) {
+        // If the ACK was lost, the entire update may already exist. Keep the
+        // generated ID so callers can check it before creating another root.
+        return toolError(error, {
+          retryable: false,
+          recoveryGuidance: `Use list_organize_nodes to check for folder ${rootFolderId} before retrying the blueprint.`,
+          data: { workspaceId: resolvedWorkspaceId, rootFolderId, storageDocId: docId },
+        });
+      }
+
+      return text({
         workspaceId: resolvedWorkspaceId,
-        name: childName,
-        parentId: rootFolder.id,
-      }));
+        rootFolderId,
+        rootFolderName,
+        childFolders,
+        childFolderCount: childFolders.length,
+        storageDocId: docId,
+      });
+    } finally {
+      foldersDoc?.destroy();
+      socket.disconnect();
     }
-
-    return text({
-      workspaceId: resolvedWorkspaceId,
-      rootFolderId: rootFolder.id,
-      rootFolderName,
-      childFolders,
-      childFolderCount: childFolders.length,
-      storageDocId: rootFolder.storageDocId,
-    });
   };
 
   server.registerTool(
     "create_workspace_blueprint",
     {
       title: "Create Workspace Blueprint",
-      description: "Create a simple AFFiNE organize folder blueprint with one root folder and optional child folders. This is a convenience wrapper around create_folder.",
+      description: "Create a simple AFFiNE organize folder blueprint with one root folder and optional child folders in a single update.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         rootFolderName: FolderName.describe("Root folder name"),
@@ -1308,26 +1363,9 @@ async function listWorkspaceDocsForCollectionRules(
     try {
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, resolvedWorkspaceId);
-      const nodes = readOrganizeNodes(doc);
-      const nodeMap = organizeNodeMap(nodes);
-      ensureNodeIsFolder(nodeMap, folderId);
-
-      const stack = [folderId];
-      const deletedIds: string[] = [];
-      while (stack.length > 0) {
-        const currentId = stack.pop()!;
-        const current = nodeMap.get(currentId);
-        if (!current) {
-          continue;
-        }
-        if (current.type === "folder") {
-          const children = nodes.filter(node => node.parentId === current.id);
-          for (const child of children) {
-            stack.push(child.id);
-          }
-        }
+      const deletedIds = collectOrganizeSubtreeIds(readOrganizeNodes(doc), folderId);
+      for (const currentId of deletedIds) {
         deleteRecord(ensureRecord(doc, currentId));
-        deletedIds.push(currentId);
       }
 
       await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
@@ -1378,9 +1416,9 @@ async function listWorkspaceDocsForCollectionRules(
         throw new Error("Root organize section can only contain folders.");
       }
       if (resolvedParentId && node.type === "folder" && isAncestor(nodeMap, resolvedParentId, nodeId)) {
-        throw new Error("Cannot move a folder into its descendant.");
+        throw new Error("Cannot move a folder into itself or its descendant.");
       }
-      const nextIndex = index ?? nextOrganizeIndex(nodes.filter(entry => entry.id !== nodeId), resolvedParentId);
+      const nextIndex = resolveOrganizeIndex(nodes.filter(entry => entry.id !== nodeId), resolvedParentId, index);
       const record = ensureRecord(doc, nodeId);
       record.set("parentId", resolvedParentId);
       record.set("index", nextIndex);

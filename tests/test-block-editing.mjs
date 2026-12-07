@@ -727,6 +727,28 @@ async function main() {
     assert.deepEqual(unchangedGrowingTable.tableCellDeltas, grownTable.tableCellDeltas, 'rejected add_table_rows calls preserve all cell deltas');
     assert.deepEqual(unchangedGrowingTable.tableColumnWidths, grownTable.tableColumnWidths, 'rejected add_table_rows calls preserve widths');
 
+    const tableAfterAxisEdit = async () => {
+      const saved = await call('read_doc', {
+        workspaceId: state.workspaceId, docId: state.docId, blockIds: [growingTable.blockId],
+      });
+      return saved.blocks.find(block => block.id === growingTable.blockId);
+    };
+    const insertedColumn = await call('insert_table_column', {
+      ...growingTableParams, index: 1, header: 'Temporary column', width: 280,
+    });
+    expectTruthy(insertedColumn.columnId, 'insert_table_column returns the new column id');
+    const expandedTable = await tableAfterAxisEdit();
+    assert.deepEqual(expandedTable.tableData[0], ['Header A', 'Temporary column', 'Header B']);
+    assert.deepEqual(expandedTable.tableColumnWidths, [240, 280, null]);
+
+    const droppedRow = await call('delete_table_row', { ...growingTableParams, index: 1 });
+    expectTruthy(droppedRow.rowId, 'delete_table_row returns the removed row id');
+    const droppedColumn = await call('delete_table_column', { ...growingTableParams, index: 1 });
+    expectEqual(droppedColumn.columnId, insertedColumn.columnId, 'delete_table_column removes the inserted column');
+    const reducedTable = await tableAfterAxisEdit();
+    assert.deepEqual(reducedTable.tableData, [expectedRows[0], ...expectedRows.slice(2)]);
+    assert.deepEqual(reducedTable.tableColumnWidths, grownTable.tableColumnWidths);
+
     // The warning on an empty table points at update_table_cell, so prove the
     // route it names actually works on a table created with no cell content.
     const filledEmptyTableCell = await call('update_table_cell', {

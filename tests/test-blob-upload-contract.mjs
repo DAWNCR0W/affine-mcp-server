@@ -70,9 +70,20 @@ async function startUploadServer() {
     try { body = await readRequest(req); } catch { res.destroy(); return; }
     requests.push({ path: req.url, body, headers: req.headers });
 
+    if (req.url === "/redirect") {
+      res.writeHead(303, { Location: "/redirected-upload" }).end();
+      return;
+    }
+
     if (req.url === "/status") {
       res.writeHead(413, { "content-type": "application/json" });
       res.end(JSON.stringify({ errors: [{ message: "payload rejected" }] }));
+      return;
+    }
+
+    if (req.url === "/invalid-errors") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: { setBlob: "ambiguous-key" }, errors: [{ message: " " }, { message: "upload failed" }] }));
       return;
     }
 
@@ -356,6 +367,26 @@ async function testToolContract() {
       error: /HTTP 413: payload rejected/,
     }, "HTTP status failure");
 
+    gql.endpoint = `${uploadServer.baseUrl}/redirect`;
+    expectToolFailure(await uploadBlob({ workspaceId: "workspace-1", content: "ok" }), {
+      code: "blob_upload_failed",
+      retryable: false,
+      status: "failed",
+      error: /HTTP 303 redirect/,
+    }, "multipart redirect failure");
+    assert.ok(!uploadServer.requests.some(request => request.path === "/redirected-upload"));
+
+    gql.endpoint = `${uploadServer.baseUrl}/invalid-errors`;
+    expectToolFailure(await uploadBlob({
+      workspaceId: "workspace-1",
+      content: "ok",
+    }), {
+      code: "blob_upload_failed",
+      retryable: false,
+      status: "failed",
+      error: /invalid GraphQL errors/,
+    }, "invalid GraphQL errors cannot produce a successful upload receipt");
+
     gql.endpoint = `${uploadServer.baseUrl}/oversized`;
     expectToolFailure(await uploadBlob({
       workspaceId: "workspace-1",
@@ -514,7 +545,7 @@ async function testGetBlobContract() {
       res.writeHead(403, { "content-type": "application/json" });
       res.write('{"name":"UNSUPPORTED_CLIENT_VERSION","data":');
     } else if (req.url === `${blobs}scoped.png`) {
-      res.writeHead(403, { "content-type": "application/json" });
+      res.writeHead(403, { "content-type": "Application/JSON; charset=UTF-8" });
       res.end(JSON.stringify({
         name: "UNSUPPORTED_CLIENT_VERSION",
         data: { requiredVersion: ">=0.27.0 (source-scoped blob protocol)" },

@@ -11,6 +11,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
 import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody, consumeLimitedResponseBody } from "../util/httpResponse.js";
+import { buildMultipartHeaders } from "../util/multipart.js";
 import { normalizeBlobSourceId } from "../urlSafety.js";
 import { isLoopbackHostname } from "../networkSecurity.js";
 import type { ToolProfile } from "../toolSurface.js";
@@ -35,11 +36,6 @@ const DEFAULT_MAX_DECODED_BYTES = 25 * 1024 * 1024;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const MULTIPART_MANAGED_HEADERS = new Set([
-  "content-length",
-  "content-type",
-  "transfer-encoding",
-]);
 const CONTENT_TYPES_BY_EXTENSION: Record<string, string> = {
   ".avif": "image/avif",
   ".bmp": "image/bmp",
@@ -685,6 +681,13 @@ function parseUploadResponse(body: string): BlobUploadGraphQLResponse {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Blob upload returned a JSON value that was not an object.");
   }
+  const { errors } = parsed as { errors?: unknown };
+  if (errors != null && (
+    !Array.isArray(errors) ||
+    !errors.every(error => typeof error?.message === "string" && error.message.trim())
+  )) {
+    throw new Error("Blob upload returned invalid GraphQL errors.");
+  }
   return parsed as BlobUploadGraphQLResponse;
 }
 
@@ -703,23 +706,10 @@ function validateMultipartMetadata(value: string, label: string): string {
   return value;
 }
 
-function buildMultipartHeaders(
-  headers: Record<string, string>,
-  formHeaders: Record<string, string>,
-): Record<string, string> {
-  const preserved = Object.fromEntries(
-    Object.entries(headers).filter(
-      ([name]) => !MULTIPART_MANAGED_HEADERS.has(name.toLowerCase()),
-    ),
-  );
-  return {
-    ...preserved,
-    ...formHeaders,
-  };
-}
-
 async function requiresBlobSource(response: Response): Promise<boolean> {
-  if (response.status !== 403 || !response.headers.get("content-type")?.startsWith("application/json")) {
+  if (response.status !== 403) return false;
+  const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (mediaType !== "application/json") {
     return false;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1005,6 +995,7 @@ export function registerBlobTools(
             method: "POST",
             headers: buildMultipartHeaders(headers, form.getHeaders()),
             body: form as any,
+            redirect: "manual",
             signal: controller.signal,
           });
           const responseBody = await readLimitedResponseBody(
@@ -1012,6 +1003,9 @@ export function registerBlobTools(
             uploadConfig.maxResponseBytes,
             "Blob upload response",
           );
+          if (response.status >= 300 && response.status < 400) {
+            throw new Error(`Blob upload returned an HTTP ${response.status} redirect. Check AFFINE_BASE_URL and AFFINE_GRAPHQL_PATH.`);
+          }
           let result: BlobUploadGraphQLResponse;
           try {
             result = parseUploadResponse(responseBody);
@@ -1121,6 +1115,9 @@ export function registerBlobTools(
         permanently
       });
 
+      if (typeof data?.deleteBlob !== "boolean") {
+        throw new Error("AFFiNE returned an invalid deleteBlob acknowledgment.");
+      }
       if (!data.deleteBlob) {
         return toolError("AFFiNE did not confirm blob deletion.", {
           code: "blob_delete_failed",
@@ -1188,6 +1185,9 @@ export function registerBlobTools(
         workspaceId
       });
 
+      if (typeof data?.releaseDeletedBlobs !== "boolean") {
+        throw new Error("AFFiNE returned an invalid releaseDeletedBlobs acknowledgment.");
+      }
       if (!data.releaseDeletedBlobs) {
         return toolError("AFFiNE did not confirm deleted blob cleanup.", {
           code: "blob_cleanup_failed",

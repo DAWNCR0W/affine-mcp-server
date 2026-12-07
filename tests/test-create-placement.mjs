@@ -183,6 +183,9 @@ async function main() {
       docId: bogusParentId,
     });
     expectEqual(bogusParentRead?.exists, false, "read_doc on missing parent should stay absent");
+    const missingChildren = await call("list_children", { workspaceId: workspace.id, docId: bogusParentId });
+    expectEqual(missingChildren?.count, 0, "list_children missing parent count");
+    expectEqual(missingChildren?.children?.length, 0, "list_children missing parent children");
 
     const parentDoc = await call("create_doc", {
       workspaceId: workspace.id,
@@ -258,6 +261,35 @@ async function main() {
     if (orphanIds.includes(childDoc.docId)) {
       throw new Error("get_orphan_docs still included the placed child doc");
     }
+
+    async function waitForLinkedBlock(docId, linkedPageId, blockId) {
+      await waitFor(
+        "find_blocks sees the persisted document link",
+        () => call("find_blocks", { workspaceId: workspace.id, docId, linkedPageId }),
+        result => result?.blocks?.some(block => block.id === blockId),
+      );
+    }
+
+    const selfLink = await call("append_block", {
+      workspaceId: workspace.id, docId: orphanDoc.docId, type: "embed_linked_doc", pageId: orphanDoc.docId,
+    });
+    await waitForLinkedBlock(orphanDoc.docId, orphanDoc.docId, selfLink.blockId);
+    const selfLinkedOrphans = await call("get_orphan_docs", { workspaceId: workspace.id });
+    expectIncludes(selfLinkedOrphans.orphans.map(entry => entry.docId), orphanDoc.docId, "a self-link does not create a parent");
+
+    const reverseLink = await call("append_block", {
+      workspaceId: workspace.id, docId: childDoc.docId, type: "embed_linked_doc", pageId: parentDoc.docId,
+    });
+    await waitForLinkedBlock(childDoc.docId, parentDoc.docId, reverseLink.blockId);
+    const cyclicTree = await waitFor(
+      "list_workspace_tree keeps linked docs with no acyclic root",
+      () => call("list_workspace_tree", { workspaceId: workspace.id, depth: 3 }),
+      result => findTreeNode(result.tree, parentDoc.docId) && findTreeNode(result.tree, childDoc.docId),
+    );
+    const cycleRoot = cyclicTree.tree.find(node => [parentDoc.docId, childDoc.docId].includes(node.docId));
+    expectTruthy(cycleRoot, "rootless linked documents use one representative");
+    expectEqual(cycleRoot.children.length, 1, "one edge in a two-document cycle remains visible");
+    expectEqual(cycleRoot.children[0].children.length, 0, "cycle traversal does not repeat its ancestor");
 
     console.log();
     console.log("=== Create with placement integration test passed ===");

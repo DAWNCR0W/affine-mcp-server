@@ -38,6 +38,29 @@ test('native hierarchy survives Yjs serialization and keeps ordered children and
   assert.equal([...copy.getMap('elements').values()].filter(e => e.get('type') === 'connector').length, 0);
 });
 
+test('add and reparent can insert between siblings with the same native index', () => {
+  for (const operation of ['add', 'reparent']) {
+    const f = fixture();
+    const { mindmapId, rootId } = f.map;
+    const [first, left, right, last] = ['First', 'Left', 'Right', 'Last'].map(label => f.add(rootId, label));
+    const moving = f.add(first, 'Moving child');
+    const details = f.values.get(mindmapId).get('children');
+    const firstIndex = details.get(first).index;
+    const lastIndex = details.get(last).index;
+    details.set(right, { ...details.get(right), index: details.get(left).index, collapsed: true });
+    assert.deepEqual(f.read().nodes.find(n => n.nodeId === rootId).children, [first, left, right, last]);
+
+    const inserted = operation === 'add'
+      ? f.add(rootId, 'Inserted child', right)
+      : f.mutate('reparent', { mindmapId, nodeId: moving, parentId: rootId, beforeId: right }).nodeId;
+    assert.deepEqual(f.read().nodes.find(n => n.nodeId === rootId).children, [first, left, inserted, right, last]);
+    assert.equal(details.get(first).index, firstIndex);
+    assert.equal(details.get(last).index, lastIndex);
+    assert.equal(details.get(right).collapsed, true);
+    f.doc.destroy();
+  }
+});
+
 test('bounded mindmap reads follow sibling order across pages and retain cross-page links', () => {
   const f = fixture();
   const a = f.add(f.map.rootId, 'First branch');

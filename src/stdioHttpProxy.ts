@@ -15,6 +15,7 @@ type JsonRpcMessage = {
   method?: string;
   params?: unknown;
 };
+type HttpSession = { id: string; protocolVersion?: string };
 
 function requireHttpToken(): string {
   const token = process.env.AFFINE_MCP_HTTP_TOKEN?.trim();
@@ -89,13 +90,13 @@ async function fetchWithTimeout(
   timeoutMs: number,
 ): Promise<{ response: Response; body: string }> {
   return fetchResponseBody(
-    signal => fetch(input, { ...init, signal }),
+    signal => fetch(input, { ...init, redirect: "manual", signal }),
     { label: "MCP HTTP request", timeoutMs },
   );
 }
 
 class StdioHttpProxy {
-  private sessionId: string | undefined;
+  private session: HttpSession | undefined;
   private initializeMessage: JsonRpcMessage | undefined;
   private closing = false;
   private queue = Promise.resolve();
@@ -122,19 +123,16 @@ class StdioHttpProxy {
     if (this.closing) return;
     this.closing = true;
     await this.queue;
-    const sessionId = this.sessionId;
-    this.sessionId = undefined;
-    if (!sessionId) return;
+    const session = this.session;
+    this.session = undefined;
+    if (!session) return;
 
     try {
       await fetchWithTimeout(
         this.endpoint,
         {
           method: "DELETE",
-          headers: {
-            Authorization: `Bearer ${this.token}`,
-            "mcp-session-id": sessionId,
-          },
+          headers: this.sessionHeaders(session),
         },
         CLOSE_TIMEOUT_MS,
       );
@@ -144,20 +142,28 @@ class StdioHttpProxy {
     }
   }
 
+  private sessionHeaders(session = this.session): Record<string, string> {
+    const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
+    if (session) {
+      headers["mcp-session-id"] = session.id;
+      if (session.protocolVersion) headers["mcp-protocol-version"] = session.protocolVersion;
+    }
+    return headers;
+  }
+
   private async exchange(message: JsonRpcMessage) {
     const headers: Record<string, string> = {
       Accept: "application/json, text/event-stream",
-      Authorization: `Bearer ${this.token}`,
       "Content-Type": "application/json",
+      ...this.sessionHeaders(),
     };
-    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
     return fetchWithTimeout(this.endpoint, {
       method: "POST", headers, body: JSON.stringify(message),
     }, REQUEST_TIMEOUT_MS);
   }
 
   private async restoreSession(): Promise<void> {
-    this.sessionId = undefined;
+    this.session = undefined;
     if (!this.initializeMessage) throw new Error("MCP session is not initialized");
     await this.forwardOne(this.initializeMessage, false, false);
     try {
@@ -168,17 +174,17 @@ class StdioHttpProxy {
         throw new Error(`MCP reinitialization failed with status ${response.status}`);
       }
     } catch (error) {
-      this.sessionId = undefined;
+      this.session = undefined;
       throw error;
     }
   }
 
   private async forwardOne(message: JsonRpcMessage, emit = true, recover = true): Promise<void> {
     const isInitialize = message.method === "initialize";
-    if (isInitialize && this.sessionId) {
+    if (isInitialize && this.session) {
       throw new Error("MCP session is already initialized");
     }
-    if (!isInitialize && !this.sessionId) {
+    if (!isInitialize && !this.session) {
       await this.restoreSession();
     }
     const { response, body: responseBody } = await this.exchange(message);
@@ -203,7 +209,11 @@ class StdioHttpProxy {
       if (!result?.result || result.error) throw new Error("MCP initialization did not succeed");
       const sessionId = response.headers.get("mcp-session-id");
       if (!sessionId) throw new Error("MCP initialize response did not include mcp-session-id");
-      this.sessionId = sessionId;
+      const protocolVersion = result.result.protocolVersion;
+      this.session = {
+        id: sessionId,
+        protocolVersion: typeof protocolVersion === "string" ? protocolVersion : undefined,
+      };
       this.initializeMessage = message;
     }
     if (emit) {

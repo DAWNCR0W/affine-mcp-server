@@ -114,9 +114,6 @@ function updateColumn(block: Y.Map<unknown>, args: {
   const name = args.name;
   if (name !== undefined) {
     const nameKey = name.toLowerCase();
-    if (nameKey === "title" && field(column, "type") !== "title") {
-      throw new Error("The name 'Title' is reserved for the row title.");
-    }
     const otherColumns = columns.toArray().filter((_, i) => i !== index);
     // Cell tools try an exact display name before an ID, then a normalized name.
     if (otherColumns.some(other => field(other, "id") === name)) {
