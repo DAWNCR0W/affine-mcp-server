@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Update locked `cross-spawn` to 7.1.2 and pin the `ws` dependency of `engine.io-client` to 8.23.1 for source and Docker builds. See [npm dependency overrides](SECURITY.md#npm-dependency-overrides) for installs managed by another npm project.
+
 ## [3.17.1] - 2026-12-07
 
 ### Fixed

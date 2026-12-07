@@ -30,6 +30,25 @@ Please include:
 
 We will coordinate disclosure and credit reporters unless they prefer anonymity.
 
+## npm dependency overrides
+
+When you install `affine-mcp-server` as a dependency, npm reads overrides from your project's root `package.json`. To apply the fixes for [cross-spawn](https://github.com/advisories/GHSA-w3gc-668g-rf8f) and [ws](https://github.com/advisories/GHSA-37g9-w4hg-h9qr), merge these entries into the root manifest and run `npm install` to refresh its lockfile.
+
+```json
+{
+  "overrides": {
+    "@modelcontextprotocol/sdk": {
+      "cross-spawn": "7.1.2"
+    },
+    "engine.io-client": {
+      "ws": "8.23.1"
+    }
+  }
+}
+```
+
+Keep the `ws` override until a published Engine.IO client includes the [upstream dependency update](https://github.com/socketio/socket.io/commit/19a6932ebcfa7932c92f76975c283b8723fbc0a3).
+
 ## Deployment Hardening
 
 - Remote AFFiNE destinations must use HTTPS. Plain HTTP requires the explicit

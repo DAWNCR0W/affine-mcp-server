@@ -141,6 +141,11 @@
     "yjs": "^13.6.27",
     "zod": "^4.6.7"
   },
+  "overrides": {
+    "engine.io-client": {
+      "ws": "8.23.1"
+    }
+  },
   "devDependencies": {
     "@playwright/test": "^1.50.0",
     "@types/cors": "^2.8.19",
