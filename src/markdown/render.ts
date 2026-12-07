@@ -588,6 +588,31 @@ function renderBlock(
       return { lines: [markdownImage], isList: false };
     }
 
+    case "affine:attachment": {
+      const source = block.sourceId ?? "";
+      if (!source.trim()) {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had no sourceId and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      let sourceUrl: string;
+      try {
+        sourceUrl = blobSourceIdToUrl(source);
+      } catch {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had an invalid sourceId and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      const label = (block.name ?? "").trim() || (block.caption ?? "").trim() || "attachment";
+      const markdownLink = renderMarkdownLink(label, sourceUrl);
+      if (markdownLink === null) {
+        state.unsupportedCount += 1;
+        addWarning(state, `Attachment block '${blockId}' had an unsafe source URL and was skipped.`);
+        return { lines: [], isList: false };
+      }
+      return { lines: [markdownLink], isList: false };
+    }
+
     case "affine:table": {
       if (!block.tableData || block.tableData.length === 0) {
         state.unsupportedCount += 1;

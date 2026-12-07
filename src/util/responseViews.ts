@@ -53,6 +53,7 @@ export type ReadBlock = {
   id: string; flavour: string | null; type: string | null; parentId: string | null;
   text: string | null; deltas: TextDelta[]; checked: boolean | null;
   calloutIcon?: string | null; calloutColor?: string | null;
+  sourceId?: string | null; blobUri?: string | null; name?: string | null;
 };
 
 export function headingLevel(block: Pick<ReadBlock, "flavour" | "type">): number | null {
@@ -121,6 +122,10 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
       ? block.text.slice(0, codePointPrefixEnd(block.text, 80)) : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
     ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
+    // Keep the get_blob handle in every view so a cheap read can still fetch files.
+    ...(block.flavour === "affine:image" || block.flavour === "affine:attachment"
+      ? { sourceId: block.sourceId ?? null, blobUri: block.blobUri ?? null } : {}),
+    ...(block.flavour === "affine:attachment" ? { name: block.name ?? null } : {}),
     ...(view === "compact" && block.deltas.some(delta => Object.keys(delta.attributes ?? {}).length > 0)
       ? { deltas: block.deltas } : {}),
   };
