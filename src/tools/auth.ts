@@ -6,7 +6,7 @@ import { text } from "../util/mcp.js";
 
 export function registerAuthTools(server: McpServer, gql: GraphQLClient, baseUrl: string) {
   const signInHandler = async (parsed: { email: string; password: string }) => {
-    const { cookieHeader } = await loginWithPassword(baseUrl, parsed.email, parsed.password);
+    const { cookieHeader } = await loginWithPassword(baseUrl, parsed.email, parsed.password, gql.headers);
     gql.setCookie(cookieHeader);
     return text({ signedIn: true });
   };

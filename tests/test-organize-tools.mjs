@@ -505,6 +505,16 @@ async function main() {
     expectTruthy(childFolderId, 'create_folder child id');
     expectEqual(childFolder?.parentId, rootFolderId, 'create_folder child parentId');
 
+    await expectFailure('move_organize_node', {
+      workspaceId, nodeId: rootFolderId, parentId: rootFolderId,
+    }, 'a folder cannot become its own parent');
+    await expectFailure('create_folder', {
+      workspaceId, name: 'Invalid folder', parentId: rootFolderId, index: 'z!',
+    }, 'create_folder rejects a malformed fractional index');
+    await expectFailure('move_organize_node', {
+      workspaceId, nodeId: childFolderId, parentId: rootFolderId, index: 'z!',
+    }, 'move_organize_node rejects a malformed fractional index');
+
     const organizeLink = await call('add_organize_link', {
       workspaceId,
       folderId: rootFolderId,

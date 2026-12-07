@@ -8,6 +8,7 @@ import { receipt, text, toolError } from "../util/mcp.js";
 import { secureAffineId } from "../util/random.js";
 import { ensureDocumentCreator, fetchCurrentUserId } from "../util/docCreator.js";
 import { fetchResponseBody } from "../util/httpResponse.js";
+import { buildMultipartHeaders } from "../util/multipart.js";
 import { readWorkspaceProfile } from "../workspaceProfile.js";
 import {
   connectWorkspaceSocket,
@@ -345,17 +346,19 @@ export function registerWorkspaceTools(
         const { response, body } = await fetchResponseBody(
           signal => fetch(endpoint, {
             method: 'POST',
-            headers: {
-              ...headers,
-              ...form.getHeaders()
-            },
+            headers: buildMultipartHeaders(headers, form.getHeaders()),
             body: form as any,
+            redirect: 'manual',
             signal,
           }),
           { label: "Workspace creation request", timeoutMs: WORKSPACE_CREATE_TIMEOUT_MS },
         );
 
-        let result: any;
+        if (response.status >= 300 && response.status < 400) {
+          throw new Error(`Workspace creation returned an HTTP ${response.status} redirect. Check AFFINE_BASE_URL and AFFINE_GRAPHQL_PATH.`);
+        }
+
+        let result: { data?: { createWorkspace?: WorkspaceRecord | null }; errors?: unknown } | null;
         try {
           result = JSON.parse(body);
         } catch {
@@ -365,23 +368,30 @@ export function registerWorkspaceTools(
           throw new Error("Workspace creation returned invalid JSON.");
         }
 
+        const errors = result?.errors;
+        const messages = Array.isArray(errors) ? errors.map(error => error?.message) : [];
         if (!response.ok) {
-          const message = typeof result.errors?.[0]?.message === "string"
-            ? `: ${result.errors[0].message}`
-            : "";
-          throw new Error(`Workspace creation failed with HTTP ${response.status}${message}`);
+          const detail = typeof messages[0] === "string" ? `: ${messages[0]}` : "";
+          throw new Error(`Workspace creation failed with HTTP ${response.status}${detail}`);
         }
-        
-        if (result.errors) {
-          throw new Error(result.errors[0].message);
+
+        if (!result || typeof result !== "object" || Array.isArray(result)) {
+          throw new Error("Workspace creation returned a JSON value that was not an object.");
         }
-        
-        const workspace = result.data.createWorkspace;
+        if (errors != null && (!Array.isArray(errors) || !messages.every(message => typeof message === "string" && message.trim()))) {
+          throw new Error("Workspace creation returned invalid GraphQL errors.");
+        }
+        if (messages.length > 0) throw new Error(messages[0]);
+
+        const workspace = result.data?.createWorkspace;
+        if (typeof workspace?.id !== "string" || !workspace.id.trim()) {
+          throw new Error("Workspace creation returned no workspace ID.");
+        }
         const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
         const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
 
         try {
-          const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+          const socket = await dependencies.connectWorkspaceSocket(wsUrl, cookie, bearer);
           try {
             await joinWorkspace(socket, workspace.id);
             const docUpdateBase64 = Buffer.from(docUpdate).toString('base64');
@@ -512,7 +522,7 @@ export function registerWorkspaceTools(
         `;
         
         const data = await gql.request<{ deleteWorkspace: boolean }>(mutation, { id });
-        if (!data.deleteWorkspace) {
+        if (data.deleteWorkspace !== true) {
           return toolError("AFFiNE did not confirm workspace deletion.", {
             code: "workspace_delete_failed",
             data: {

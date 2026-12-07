@@ -84,7 +84,7 @@ function closeHttpServer(server: HttpServer): Promise<void> {
 }
 
 export async function startHttpMcpServer(
-  createMcpServer: () => Promise<McpServer>,
+  createMcpServer: (beginToolCall?: () => () => void) => Promise<McpServer>,
   config: ServerConfig,
 ): Promise<HttpMcpServerHandle> {
   const runtimeConfig: HttpRuntimeConfig = loadHttpRuntimeConfig();
@@ -183,7 +183,7 @@ export async function startHttpMcpServer(
       return (
         hostname === "localhost" ||
         hostname === "127.0.0.1" ||
-        hostname === "::1"
+        hostname === "[::1]"
       );
     } catch {
       return false;
@@ -205,7 +205,7 @@ export async function startHttpMcpServer(
         : callback(new Error("Origin not allowed"));
     },
     methods: ["GET", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id"],
+    allowedHeaders: ["Content-Type", "Authorization", "mcp-session-id", "mcp-protocol-version"],
     exposedHeaders: ["mcp-session-id"],
   };
 
@@ -463,7 +463,8 @@ export async function startHttpMcpServer(
         removeSession(sessionId, transport!);
       });
 
-      const mcpServer = await createMcpServer();
+      // Legacy SSE acknowledges POSTs before their dispatched tools settle.
+      const mcpServer = await createMcpServer(() => beginSessionRequest(sessionId, "POST"));
       await mcpServer.connect(transport);
       console.error(
         `[affine-mcp] Legacy SSE session established: ${sessionId}`,

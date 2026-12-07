@@ -54,7 +54,13 @@ wss.on("connection", socket => {
 });
 await new Promise((resolve, reject) => { wss.once("listening", resolve); wss.once("error", reject); });
 const endpoint = `http://127.0.0.1:${wss.address().port}/graphql`;
-const gql = { async getConnectionAuth() { return { endpoint }; } };
+const gql = {
+  async getConnectionAuth() { return { endpoint }; },
+  async request(query) {
+    assert.match(query, /currentUser\s*\{\s*id\s*\}/);
+    return { currentUser: { id: "test-user" } };
+  },
+};
 const tools = new Map();
 registerDocTools({ registerTool(name, definition, handler) {
   tools.set(name, coordinateTool(name, definition.inputSchema, handler, { gql, endpoint, workspaceId }));
@@ -146,6 +152,13 @@ try {
   const readCells = () => call("read_database_cells", { databaseBlockId });
   const revision = async () => (await call("get_doc_revision")).revision;
 
+  await rejects("add_database_column", { databaseBlockId, name: "current status" }, /already exists/);
+  await rejects("add_database_column", { databaseBlockId, name: " status " }, /matches another column's ID/);
+  await rejects("add_database_column", { databaseBlockId, name: " TITLE " }, /already exists/);
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Estimate: "Infinity" },
+  }, /expected a number/);
+
   const [, initialBoard, implicitTable] = (await read()).views;
   assert.deepEqual(initialBoard.columnIds, ["title", "status", "estimate", "tags", "notes"]);
   assert.deepEqual(initialBoard.columns[4], { id: "notes", name: "Notes", hidden: false, width: null });
@@ -163,7 +176,7 @@ try {
     return result;
   };
   const oldRevision = await revision();
-  await rejects("update_database_column", { databaseBlockId, columnId: "notes", name: "Title" }, /reserved for the row title/);
+  await rejects("update_database_column", { databaseBlockId, columnId: "notes", name: "Title" }, /already exists/);
   await rejects("update_database_column", { databaseBlockId, columnId: "notes", name: "status" }, /matches another column's ID/);
   await rejects("update_database_column", { databaseBlockId, columnId: "notes", name: "current status" }, /already exists/);
   for (const key of ["status", "CURRENT STATUS"]) {
@@ -261,6 +274,58 @@ try {
   assert.deepEqual(cellsMap.get("row-b").get("status"), storedStage);
   assert.equal((await readCells()).rows[1].cells.Stage.value, "Active");
   assert.deepEqual((await readCells()).rows[1].cells.Tags.value, []);
+
+  const due = await call("add_database_column", { databaseBlockId, name: " Due date ", type: "date" });
+  assert.equal(due.name, "Due date");
+  const rowTarget = { databaseBlockId, rowBlockId: "row-a" };
+  await rejects("update_database_row", { ...rowTarget, cells: { [due.columnId]: 8_640_000_000_000_001 } },
+    /expected a timestamp-compatible value/);
+  const validDate = "2025-05-20T12:34:56Z";
+  await call("update_database_row", { ...rowTarget, cells: { [due.columnId]: validDate } });
+  assert.equal((await readCells()).rows[0].cells["Due date"].value, Date.parse(validDate));
+
+  const customName = "__proto__";
+  const custom = await call("add_database_column", { databaseBlockId, name: customName, type: "number" });
+  await call("update_database_row", { ...rowTarget, cells: { [custom.columnId]: 55 } });
+  const fullCustomCells = (await readCells()).rows[0].cells;
+  assert.equal(Object.hasOwn(fullCustomCells, customName), true);
+  assert.equal(fullCustomCells[customName].value, 55);
+  const compactCustomCells = (await call("read_database_cells", {
+    databaseBlockId, compact: true, columns: [custom.columnId],
+  })).rows[0].cells;
+  assert.deepEqual(compactCustomCells, { [customName]: 55 });
+
+  cellsMap.delete("row-b");
+  const noOpRevision = await revision();
+  await unchanged(async () => {
+    const singleNoOp = await call("update_database_row", { ...rowTarget, cells: {} });
+    assert.equal(singleNoOp.updated, true);
+    assert.equal(singleNoOp.revision, noOpRevision);
+    const batchNoOp = await call("update_database_rows", {
+      databaseBlockId, rows: [{ rowBlockId: "row-b", cells: {} }],
+    });
+    assert.equal(batchNoOp.updated, 1);
+    assert.deepEqual(batchNoOp.rowBlockIds, ["row-b"]);
+    assert.equal(batchNoOp.revision, noOpRevision);
+    assert.equal(cellsMap.has("row-b"), false);
+  });
+  const beforeLink = blockPushes.filter(id => id === docId).length;
+  const link = await call("update_database_rows", {
+    databaseBlockId, rows: [{ rowBlockId: "row-b", cells: {}, linkedDocId: docId }],
+  });
+  assert.notEqual(link.revision, noOpRevision);
+  assert.equal(blockPushes.filter(id => id === docId).length, beforeLink + 1);
+  assert.equal((await readCells()).rows[1].linkedDocId, docId);
+  assert.equal(cellsMap.has("row-b"), false, "a link-only edit does not create an empty cells map");
+
+  await mutate("update_database_column", { columnId: "title", name: "toString" });
+  const untitled = await call("add_database_row", { databaseBlockId, cells: {} });
+  const namedById = await call("add_database_row", { databaseBlockId, cells: { title: "A title" } });
+  const inserted = await call("read_database_cells", {
+    databaseBlockId, rowBlockIds: [untitled.rowBlockId, namedById.rowBlockId],
+  });
+  assert.deepEqual(inserted.rows.map(row => row.title), [null, "A title"]);
+
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {
   for (const socket of wss.clients) socket.terminate();

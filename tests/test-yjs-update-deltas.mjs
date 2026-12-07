@@ -7,7 +7,7 @@ import { pushPageDocUpdate } from '../dist/ws.js';
 import { ensureDocumentCreator, docPropertiesDocId } from '../dist/util/docCreator.js';
 import { setExplorerIcon, explorerIconDocId } from '../dist/util/explorerIcon.js';
 import { setDocTrashState } from '../dist/tools/docs.js';
-import { addOrganizeLinkToFolder } from '../dist/tools/organize.js';
+import { addOrganizeLinkToFolder, collectOrganizeSubtreeIds } from '../dist/tools/organize.js';
 
 function copy(doc) {
   const result = new Y.Doc();
@@ -300,13 +300,14 @@ test('production organize link writes use deltas rather than full folder snapsho
   folders.destroy();
 });
 
-test('organize links append after the largest fractional index in ASCII order', async () => {
+test('organize links append after the largest valid fractional index in ASCII order', async () => {
   const folders = new Y.Doc();
   try {
     const records = [
       { id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' },
       { id: 'uppercase', type: 'doc', data: 'docA', parentId: 'folder', index: 'aZ' },
       { id: 'lowercase', type: 'doc', data: 'docB', parentId: 'folder', index: 'aa' },
+      { id: 'malformed', type: 'doc', data: 'docD', parentId: 'folder', index: 'z!' },
       { id: 'other-root', type: 'folder', data: 'Other', parentId: null, index: 'az' },
     ];
     for (const record of records) {
@@ -318,7 +319,46 @@ test('organize links append after the largest fractional index in ASCII order', 
     });
     assert.match(added.index, /^ab0/, 'append after aa, even though aZ sorts later in locale order');
     assert.equal(folders.getMap(added.id).get('index'), added.index);
+    assert.equal(folders.getMap('malformed').get('index'), 'z!', 'preserve the existing malformed sibling');
   } finally {
     folders.destroy();
   }
+});
+
+test('organize links reject malformed explicit indexes and accept long plain indexes', async () => {
+  const folders = new Y.Doc();
+  try {
+    const parent = folders.getMap('folder');
+    for (const [key, value] of Object.entries({ id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' })) parent.set(key, value);
+    const { socket, updates } = singleDocSocket(folders, 'db$workspace$folders');
+    const addLink = (index) => addOrganizeLinkToFolder(socket, 'workspace', {
+      folderId: 'folder', type: 'doc', targetId: 'page', index,
+    });
+    for (const invalid of ['', 'a0!', 'z', 'a00']) {
+      await assert.rejects(addLink(invalid), /valid fractional-index key/);
+    }
+    assert.equal(updates.length, 0);
+
+    const index = `a0${'A'.repeat(31)}V`;
+    const explicit = await addLink(index);
+    assert.equal(folders.getMap(explicit.id).get('index'), index);
+    const appended = await addLink();
+    assert(appended.index > index, 'append after the long plain index');
+  } finally {
+    folders.destroy();
+  }
+});
+
+test('organize subtree deletion visits each node once even with persisted parent cycles', () => {
+  const folder = (id, parentId) => ({ id, parentId, type: 'folder', data: id, index: 'a0' });
+  assert.deepEqual(
+    collectOrganizeSubtreeIds([
+      folder('root', 'nested'),
+      folder('nested', 'root'),
+      { id: 'link', parentId: 'nested', type: 'doc', data: 'page', index: 'a0' },
+      folder('unrelated', null),
+    ], 'root'),
+    ['root', 'nested', 'link'],
+  );
+  assert.deepEqual(collectOrganizeSubtreeIds([folder('root', 'root')], 'root'), ['root']);
 });

@@ -143,6 +143,9 @@ function requireNotificationConnection(data: unknown): NotificationConnection {
     if (typeof edge.node.id !== "string" || edge.node.id.length === 0) {
       throw responseContractError(`notifications.edges[${index}].node.id is missing or malformed`);
     }
+    if (typeof edge.node.read !== "boolean") {
+      throw responseContractError(`notifications.edges[${index}].node.read is missing or malformed`);
+    }
     return {
       cursor: edge.cursor,
       node: edge.node as NotificationNode,
@@ -168,6 +171,12 @@ function requireNotificationConnection(data: unknown): NotificationConnection {
     typeof connection.pageInfo.endCursor !== "string"
   ) {
     throw responseContractError("notifications.pageInfo.endCursor is malformed");
+  }
+
+  if (connection.pageInfo.hasNextPage && (
+    typeof connection.pageInfo.endCursor !== "string" || !connection.pageInfo.endCursor.trim()
+  )) {
+    throw responseContractError("notifications.pageInfo.endCursor is missing or malformed for the next page");
   }
 
   return {

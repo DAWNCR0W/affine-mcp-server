@@ -18,7 +18,7 @@ let pushes = 0;
 let timestamp = 1;
 let identityQueries = 0;
 
-function seedDocument(docId) {
+function seedDocument(docId, nestedDepth = 0) {
   const doc = new Y.Doc();
   const blocks = doc.getMap("blocks");
   const seed = (id, flavour, children = [], text) => {
@@ -36,8 +36,14 @@ function seedDocument(docId) {
   };
   seed("page", "affine:page", ["note"]).set("prop:title", new Y.Text("Existing document"));
   seed("note", "affine:note", ["anchor", "tail"]);
-  seed("anchor", "affine:paragraph", [], "Before lists");
+  seed("anchor", "affine:paragraph", nestedDepth > 0 ? ["nested-1"] : [], "Before lists");
   seed("tail", "affine:paragraph", [], "Keep this tail");
+  for (let depth = 1; depth <= nestedDepth; depth++) {
+    const last = depth === nestedDepth;
+    const childIds = last ? [] : [`nested-${depth + 1}`];
+    const text = depth === 1 ? "First nested item" : last ? "Last nested item" : undefined;
+    seed(`nested-${depth}`, "affine:list", childIds, text);
+  }
   const metadata = new Y.Map();
   for (const [key, value] of Object.entries({ id: docId, title: "Existing document", createDate: 1, updatedDate: 1 })) {
     metadata.set(key, value);
@@ -225,6 +231,82 @@ try {
   await rejectedWithoutWrite("append_markdown", { docId: appendId, markdown: invalidMarkdown }, /language.*64|64.*language/i);
   await rejectedWithoutWrite("replace_doc_with_markdown", { docId: appendId, markdown: invalidMarkdown, strict: false }, /language.*64|64.*language/i);
   await rejectedWithoutWrite("append_markdown", { docId: appendId, markdown, placement: { afterBlockId: "missing-anchor" } }, /not found|resolve/i);
+
+  const clearId = "empty-markdown";
+  const clearedDocument = seedDocument(clearId);
+  await rejectedWithoutWrite("replace_doc_with_markdown", { docId: clearId, markdown: "" }, /allowEmpty/);
+  const cleared = await call("replace_doc_with_markdown", { docId: clearId, markdown: "", allowEmpty: true });
+  assert.equal(cleared.stats.removedBlocks, 2);
+  assert.equal(cleared.stats.appliedBlocks, 0);
+  assert.deepEqual([...clearedDocument.getMap("blocks").keys()].sort(), ["note", "page"]);
+  assert.deepEqual(clearedDocument.getMap("blocks").get("note").get("sys:children").toArray(), []);
+
+  const noteId = "case-normalized-note";
+  const noteDocument = seedDocument(noteId);
+  const note = await call("append_block", {
+    docId: noteId, type: " NOTE ", markdown: "Native **Markdown**", text: "Ignored fallback",
+  });
+  assert.equal(note.normalizedType, "note");
+  assert.equal(note.markdown.appendedCount, 1);
+  const noteBlocks = noteDocument.getMap("blocks");
+  const [paragraphId] = noteBlocks.get(note.blockId).get("sys:children").toArray();
+  assert.deepEqual(noteBlocks.get(paragraphId).get("prop:text").toDelta(), [
+    { insert: "Native " }, { insert: "Markdown", attributes: { bold: true } },
+  ]);
+
+  const canvasId = "replace-markdown-with-canvas-ownership";
+  const canvasDocument = seedDocument(canvasId);
+  const embed = await call("append_block", { docId: canvasId, type: "embed_synced_doc", pageId: "linked-doc" });
+  const shape = await call("add_surface_element", { docId: canvasId, type: "shape", shapeType: "rect" });
+  const ownership = [embed.blockId, shape.elementId];
+  const group = await call("add_surface_element", { docId: canvasId, type: "group", children: ownership });
+  const frame = await call("append_block", { docId: canvasId, type: "frame", childElementIds: ownership });
+  async function assertCanvasOwnership(expected) {
+    const canvas = await call("get_edgeless_canvas", { docId: canvasId });
+    const groupChildren = canvas.surfaceElements.find(element => element.id === group.elementId).children;
+    const frameChildren = canvas.edgelessBlocks.find(block => block.id === frame.blockId).childElementIds;
+    assert.deepEqual(Object.keys(groupChildren).sort(), [...expected].sort());
+    assert.deepEqual(frameChildren.sort(), [...expected].sort());
+    assert.ok(canvas.surfaceElements.some(element => element.id === shape.elementId));
+  }
+  await assertCanvasOwnership(ownership);
+  await call("replace_doc_with_markdown", { docId: canvasId, markdown: "Replacement body" });
+  assert.equal(canvasDocument.getMap("blocks").has(embed.blockId), false);
+  await assertCanvasOwnership([shape.elementId]);
+
+  const moveId = "move-block-from-grouped-children";
+  const moveDocument = seedDocument(moveId);
+  const moveBlocks = moveDocument.getMap("blocks");
+  const sourceChildren = moveBlocks.get("note").get("sys:children");
+  sourceChildren.delete(0, sourceChildren.length);
+  sourceChildren.insert(0, [["anchor", "tail"]]);
+  const destination = await call("append_block", { docId: moveId, type: "note" });
+  const moved = await call("move_block", { docId: moveId, blockId: "anchor", placement: { parentId: destination.blockId } });
+  assert.equal(moved.fromParentId, "note");
+  assert.equal(moved.toParentId, destination.blockId);
+  assert.deepEqual(sourceChildren.toArray(), [["tail"]]);
+  assert.ok(moveBlocks.get(destination.blockId).get("sys:children").toArray().includes("anchor"));
+  const afterMove = await call("read_doc", { docId: moveId });
+  assert.equal(afterMove.blocks.find(block => block.id === "anchor").parentId, destination.blockId);
+
+  const deepCanvasId = "canvas-with-deep-note";
+  seedDocument(deepCanvasId, 8000);
+  const deepCanvas = await call("get_edgeless_canvas", { docId: deepCanvasId });
+  const deepNote = deepCanvas.edgelessBlocks.find(block => block.id === "note");
+  assert.equal(deepNote.text, "Before lists\nFirst nested item\nLast nested item\nKeep this tail");
+  assert.equal(deepNote.childrenTruncated, true);
+  assert.deepEqual(deepNote.children.map(child => child.id), ["anchor", "tail"]);
+  let child = deepNote.children[0];
+  let depth = 1;
+  while (child.children?.length) {
+    child = child.children[0];
+    depth++;
+  }
+  assert.equal(depth, 512);
+  assert.equal(child.id, "nested-511");
+  const normalCanvas = await call("get_edgeless_canvas", { docId: clearId });
+  assert.equal(Object.hasOwn(normalCanvas.edgelessBlocks.find(block => block.id === "note"), "childrenTruncated"), false);
+
   console.log("PASS: nested Markdown create/append/replace, mixed list hierarchy, native rich text, export round-trip, placement and atomic failure safety");
 } finally {
   for (const socket of wss.clients) socket.terminate();

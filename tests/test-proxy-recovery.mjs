@@ -6,27 +6,33 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 
 const requests = [];
+const negotiatedHeaders = [];
 let generation = 1;
 let writes = 0;
+let redirectedRequests = 0;
 let failInitialize = false;
 let failInitialized = "";
+const protocolVersion = () => generation === 1 ? "2025-03-26" : generation === 2 ? "2025-06-18" : undefined;
 const server = createServer(async (req, res) => {
   if (req.method === "DELETE") {
+    negotiatedHeaders.push([req.headers["mcp-protocol-version"], protocolVersion()]);
     res.writeHead(204).end();
     return;
   }
   let body = "";
   for await (const chunk of req) body += chunk;
   const message = JSON.parse(body);
+  if (req.url === "/redirected-mcp") redirectedRequests++;
   requests.push(message.method);
   if (message.method === "initialize") {
+    negotiatedHeaders.push([req.headers["mcp-protocol-version"], undefined]);
     if (failInitialize) {
       res.writeHead(503).end();
       return;
     }
     res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `s${generation}` });
     res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {
-      protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "test", version: "1" },
+      protocolVersion: protocolVersion(), capabilities: {}, serverInfo: { name: "test", version: "1" },
     } }));
     return;
   }
@@ -35,6 +41,7 @@ const server = createServer(async (req, res) => {
       .end(JSON.stringify({ error: { code: -32001, message: "Session not found" } }));
     return;
   }
+  negotiatedHeaders.push([req.headers["mcp-protocol-version"], protocolVersion()]);
   if (message.method === "notifications/initialized") {
     if (failInitialized === "disconnect") {
       req.socket.destroy();
@@ -60,6 +67,10 @@ const server = createServer(async (req, res) => {
   }
   if (message.params?.name === "ordinary404") {
     res.writeHead(404).end("Not found");
+    return;
+  }
+  if (message.params?.name === "redirect" && req.url === "/mcp") {
+    res.writeHead(307, { Location: "/redirected-mcp" }).end();
     return;
   }
   if (message.params?.name === "hang") {
@@ -114,6 +125,9 @@ try {
   assert.equal(writes, 2, "ambiguous write must not be replayed");
   assert((await call("tools/call", { name: "ordinary404", arguments: {} })).error);
   assert.equal(requests.filter(method => method === "initialize").length, 2, "ordinary 404 is not replayed");
+  const redirected = await call("tools/call", { name: "redirect", arguments: {} });
+  assert.match(redirected.error?.message ?? "", /status 307/, "report redirects instead of following them");
+  assert.equal(redirectedRequests, 0, "proxy must stay on the configured endpoint");
   const hung = await call("tools/call", { name: "hang", arguments: {} });
   assert.match(hung.error.message, /timed out/, "timeout covers the response body, not just headers");
   assert((await call("tools/list", {})).result, "queue remains usable after a body timeout");
@@ -140,6 +154,9 @@ try {
   child.stdin.end();
   const [code] = await once(child, "exit");
   assert.equal(code, 0, "EOF cleans up after recovery");
+  for (const [value, expected] of negotiatedHeaders) {
+    assert.equal(value, expected, "use only the protocol version negotiated for the current session");
+  }
   console.log("proxy recovery tests passed");
 } finally {
   if (child.exitCode === null) child.kill("SIGKILL");

@@ -86,6 +86,7 @@ try {
   const map = await call("create_mindmap", { text: "Root" });
   const child = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: map.rootId, text: "Child" });
   const grandchild = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: child.nodeId, text: "Grandchild" });
+  await rejectedWithoutWrite("delete_surface_element", { elementId: child.nodeId }, /native mindmap node/);
   const writesBeforeReads = pushes;
   const firstPage = await call("get_mindmap", { mindmapId: map.mindmapId, limit: 2 });
   assert.deepEqual(firstPage.nodes.map(node => node.nodeId), [map.rootId, child.nodeId]);
@@ -112,6 +113,13 @@ try {
   const target = values.get(toGrandchild.elementId).get("target");
   values.get(toGrandchild.elementId).set("target", new Y.Map(Object.entries(target)));
   const { blockId: frameId } = await call("append_block", { type: "frame", text: "Owner" });
+  await rejectedWithoutWrite("update_frame_children", { blockId: frameId, childElementIds: [frameId] }, /cycle/);
+  const { blockId: otherFrameId } = await call("append_block", { type: "frame", text: "Peer" });
+  await call("update_frame_children", { blockId: otherFrameId, childElementIds: [frameId] });
+  await rejectedWithoutWrite("update_frame_children", { blockId: frameId, childElementIds: [otherFrameId] }, /cycle/);
+  const mixedOwner = await call("add_surface_element", { type: "group", children: [frameId] });
+  await rejectedWithoutWrite("update_frame_children", { blockId: frameId, childElementIds: [mixedOwner.elementId] }, /cycle/);
+  const group = await call("add_surface_element", { type: "group", children: [map.mindmapId, a.elementId, toMap.elementId] });
   const removedIds = [map.mindmapId, map.rootId, child.nodeId, grandchild.nodeId, toRoot.elementId, fromNode.elementId, toGrandchild.elementId, toMap.elementId];
   const keptIds = [a.elementId, b.elementId, unrelated.elementId, points.elementId];
   await call("update_frame_children", { blockId: frameId, childElementIds: [...removedIds, ...keptIds] });
@@ -123,6 +131,7 @@ try {
   for (const id of keptIds) assert.equal(values.has(id), true, `unrelated element must survive: ${id}`);
   const owners = blocks.get(frameId).get("prop:childElementIds");
   assert.deepEqual([...owners.keys()].sort(), keptIds.sort(), "frame ownership removes exactly the deleted IDs");
+  assert.deepEqual([...values.get(group.elementId).get("children").keys()], [a.elementId], "group ownership removes the mindmap and the pruned connector");
   const output = toolOutputSchemaFor("delete_surface_element");
   assert.ok(output.safeParse(removed).success);
   assert.equal(removed.revision, (await call("get_doc_revision")).revision);
@@ -153,7 +162,29 @@ try {
   assert.equal(values.has(preserveOutside.elementId), true);
   const plain = await call("delete_surface_element", { elementId: b.elementId });
   assert.deepEqual(plain.deletedNodes, []);
-  console.log("PASS: mindmap cascade connector pruning, endpoint representations, frame cleanup, opt-in behavior, malformed-map safety and output schema");
+
+  seedBlock("grouped-parent", "affine:note", [["legacy-parent", "paragraph"]]);
+  seedBlock("legacy-parent", "affine:note", [["legacy-child"]]);
+  seedBlock("legacy-child", "affine:edgeless-text", ["legacy-parent"]);
+  const blockConnector = await connector("legacy-child", a.elementId);
+  const legacyEndpoint = values.get(blockConnector.elementId).get("source");
+  values.get(blockConnector.elementId).set("source", new Y.Map(Object.entries(legacyEndpoint)));
+  const blockGroup = await call("add_surface_element", { type: "group", children: ["legacy-child", blockConnector.elementId, a.elementId] });
+  const legacyDeleted = await call("delete_block", { blockId: "legacy-parent", pruneConnectors: true });
+  assert.deepEqual(legacyDeleted.deletedIds, ["legacy-child", "legacy-parent"]);
+  assert.deepEqual(legacyDeleted.prunedConnectors, [blockConnector.elementId]);
+  assert.deepEqual(blocks.get("grouped-parent").get("sys:children").toArray(), [["paragraph"]], "legacy child grouping preserves the surviving member");
+  assert.deepEqual([...values.get(blockGroup.elementId).get("children").keys()], [a.elementId]);
+
+  seedBlock("parent-only", "affine:note", [["retained-child"]]);
+  seedBlock("retained-child", "affine:paragraph");
+  const parentOnly = await call("delete_block", { blockId: "parent-only", deleteChildren: false });
+  assert.deepEqual(parentOnly.deletedIds, ["parent-only"]);
+  assert.equal(blocks.has("retained-child"), true);
+  seedBlock("root-reference", "affine:note", [["page"]]);
+  await rejectedWithoutWrite("delete_block", { blockId: "root-reference" }, /page root/);
+  assert.equal(blocks.has("page"), true);
+  console.log("PASS: canvas ownership, cycle guards, mindmap cascade, legacy block deletion, and connector pruning");
 } finally {
   for (const socket of wss.clients) socket.terminate();
   await new Promise(resolve => wss.close(resolve));

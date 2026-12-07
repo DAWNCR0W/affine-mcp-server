@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { z } from "zod/v4";
+import { toolOutputSchemaFor } from "../dist/toolOutputSchemas.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
 
 function expect(condition, message) {
@@ -147,6 +149,14 @@ expect(
 
 const initialResult = await listTool.handler({});
 const initial = initialResult.structuredContent;
+const listSchema = toolOutputSchemaFor("list_notifications");
+expect(listSchema.safeParse(initial).success, "the reported list must satisfy the advertised output schema");
+expect(!listSchema.safeParse({ kind: initial.kind }).success, "an incomplete list must fail output validation");
+const listProperties = z.toJSONSchema(listSchema).properties;
+for (const field of ["notifications", "pagination", "counts", "filter"]) {
+  expect(Object.hasOwn(listProperties, field), `notification list output must advertise ${field}`);
+}
+expect(!Object.hasOwn(listProperties, "items"), "notification list does not return an items envelope");
 expectEqual(initial.kind, "notification.list", "list envelope kind");
 expectEqual(initial.pagination, {
   mode: "initial",
@@ -315,6 +325,34 @@ const malformedListCases = [
     message: /node\.id is missing or malformed/i,
   },
   {
+    label: "malformed read state",
+    response: {
+      currentUser: {
+        notifications: {
+          edges: [{ cursor: "cursor-1", node: { id: "notification-1", read: "false" } }],
+          totalCount: 1,
+          pageInfo: { hasNextPage: false },
+        },
+      },
+    },
+    status: "invalid_response",
+    message: /node\.read is missing or malformed/i,
+  },
+  {
+    label: "missing next-page cursor",
+    response: {
+      currentUser: {
+        notifications: {
+          edges: [{ cursor: "cursor-1", node: { id: "notification-1", read: false } }],
+          totalCount: 2,
+          pageInfo: { hasNextPage: true, endCursor: null },
+        },
+      },
+    },
+    status: "invalid_response",
+    message: /endCursor is missing or malformed/i,
+  },
+  {
     label: "missing total count",
     response: {
       currentUser: {
@@ -376,8 +414,15 @@ const listFailurePayload = expectToolFailure(listFailure, {
 }, "list failure contract");
 expectEqual(listFailurePayload.kind, "notification.list", "list failure kind");
 expectEqual(listFailurePayload.error, "notification backend unavailable", "list failure error");
+expect(listSchema.safeParse(listFailurePayload).success, "the advertised list schema must retain the error envelope");
 
 const appliedResult = (await readAllTool.handler({})).structuredContent;
+const readAllSchema = toolOutputSchemaFor("read_all_notifications");
+expect(readAllSchema.safeParse(appliedResult).success, "the read-all receipt must satisfy the advertised output schema");
+const readAllProperties = z.toJSONSchema(readAllSchema).properties;
+for (const field of ["applied", "status", "serverResult"]) {
+  expect(Object.hasOwn(readAllProperties, field), `read-all output must advertise ${field}`);
+}
 expectEqual(appliedResult, {
   kind: "notification.read_all",
   success: true,
@@ -393,6 +438,7 @@ const notAppliedResult = expectToolFailure(notAppliedToolResult, {
   retryable: false,
   status: "not_applied",
 }, "not-applied read-all contract");
+expect(readAllSchema.safeParse(notAppliedResult).success, "the advertised schema must accept a rejected mutation receipt");
 expectEqual(notAppliedResult, {
   kind: "notification.read_all",
   applied: false,
@@ -418,6 +464,7 @@ const malformedReadAllPayload = expectToolFailure(malformedReadAll, {
 }, "malformed read-all response");
 expectEqual(malformedReadAllPayload.applied, false, "malformed read-all applied");
 expectEqual(malformedReadAllPayload.serverResult, null, "malformed read-all server result");
+expect(readAllSchema.safeParse(malformedReadAllPayload).success, "the advertised schema must accept an unknown server result on failure");
 expect(
   /readAllNotifications is missing or malformed/i.test(malformedReadAllPayload.error),
   `malformed read-all response: unexpected error: ${malformedReadAllPayload.error}`,

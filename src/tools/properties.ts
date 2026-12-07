@@ -68,6 +68,7 @@ function generatePropertyId(): string {
 }
 
 type PropertyDefinition = {
+  key: string;
   id: string;
   name: string | null;
   type: string;
@@ -92,6 +93,7 @@ function readPropertyDefinitions(doc: Y.Doc): PropertyDefinition[] {
     if (Object.keys(data).length === 0) continue;
     const type = typeof data.type === "string" ? data.type : "unknown";
     defs.push({
+      key,
       id: typeof data.id === "string" ? data.id : key,
       name: typeof data.name === "string" ? data.name : null,
       type,
@@ -100,7 +102,11 @@ function readPropertyDefinitions(doc: Y.Doc): PropertyDefinition[] {
       show: typeof data.show === "string" ? data.show : null,
     });
   }
-  defs.sort((a, b) => (a.index || "").localeCompare(b.index || ""));
+  defs.sort((a, b) => {
+    const left = a.index ?? "";
+    const right = b.index ?? "";
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
   return defs;
 }
 
@@ -145,7 +151,10 @@ function encodeValue(type: SupportedType, value: unknown): string {
       throw new Error(`checkbox property requires true or false, got ${JSON.stringify(value)}`);
     }
     case "number": {
-      const n = typeof value === "number" ? value : Number(String(value).trim());
+      const input = typeof value === "string" ? value.trim() : value;
+      const n = typeof input === "number" || (typeof input === "string" && input.length > 0)
+        ? Number(input)
+        : NaN;
       if (!Number.isFinite(n)) {
         throw new Error(`number property requires a numeric value, got ${JSON.stringify(value)}`);
       }
@@ -175,6 +184,7 @@ function decodeValue(type: string, raw: unknown): unknown {
     case "checkbox":
       return raw === "true" || raw === true;
     case "number": {
+      if (typeof raw === "string" && !raw.trim()) return raw;
       const n = Number(raw);
       return Number.isFinite(n) ? n : raw;
     }
@@ -186,9 +196,10 @@ function decodeValue(type: string, raw: unknown): unknown {
 /** Decode one storage namespace without mixing native and legacy records. */
 function propertyListing(infoDoc: Y.Doc, propsDoc: Y.Doc, docId: string) {
   const defs = readPropertyDefinitions(infoDoc);
-  const record = propsDoc.share.has(docId)
+  const storedRecord = propsDoc.share.has(docId)
     ? (propsDoc.getMap(docId).toJSON() as Record<string, unknown>)
     : {};
+  const record = storedRecord[DELETED_FLAG] === true ? {} : storedRecord;
 
   const byId = new Map(defs.map((d) => [d.id, d]));
   const properties = defs.map((def) => {
@@ -208,7 +219,20 @@ function propertyListing(infoDoc: Y.Doc, propsDoc: Y.Doc, docId: string) {
     .map((k) => k.slice(CUSTOM_PREFIX.length))
     .filter((id) => !byId.has(id))
     .map((id) => ({ propertyId: id, value: record[CUSTOM_PREFIX + id] }));
-  return { definitions: defs, properties, orphanValues: orphans };
+  return { definitions: defs.map(({ key: _key, ...definition }) => definition), properties, orphanValues: orphans };
+}
+
+/** Validate the row identity before changing any native property on it. */
+function existingPropertyRecordId(record: Y.Map<unknown>, docId: string): unknown {
+  const id = record.get("id");
+  if (id !== null && id !== undefined && id !== docId
+    && !(typeof id === "string" && !id.trim())) {
+    throw new Error(`Document ${docId} has a conflicting id property; it was preserved.`);
+  }
+  if (record.get(DELETED_FLAG) === true) {
+    throw new Error(`Document ${docId} has a deleted properties record; it was preserved.`);
+  }
+  return id;
 }
 
 /** Register document custom-property and native journal tools on the MCP server. */
@@ -318,14 +342,7 @@ export function registerPropertyTools(
       }
 
       const record = propsDoc.getMap(parsed.docId);
-      const existingId = record.get("id");
-      if (existingId !== null && existingId !== undefined && existingId !== parsed.docId
-        && !(typeof existingId === "string" && !existingId.trim())) {
-        throw new Error(`Document ${parsed.docId} has a conflicting id property; it was preserved.`);
-      }
-      if (record.get(DELETED_FLAG) === true) {
-        throw new Error(`Document ${parsed.docId} has a deleted properties record; it was preserved.`);
-      }
+      const existingId = existingPropertyRecordId(record, parsed.docId);
       const updated = date === null
         ? record.has("journal")
         : record.get("journal") !== date || existingId !== parsed.docId;
@@ -523,7 +540,7 @@ export function registerPropertyTools(
         throw new Error(`No custom property matches "${parsed.property}" in workspace ${workspaceId}`);
       }
       // Mirror AFFiNE: keep the record for legacy override, flag it deleted.
-      const record = doc.getMap(def.id);
+      const record = doc.getMap(def.key);
       record.set("isDeleted", true);
 
       await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), doc, pendingUpdate);
@@ -581,7 +598,9 @@ export function registerPropertyTools(
 
       const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
       const record = doc.getMap(parsed.docId);
-      record.set("id", parsed.docId); // ORM keyField, required by find/observe
+      if (existingPropertyRecordId(record, parsed.docId) !== parsed.docId) {
+        record.set("id", parsed.docId); // ORM keyField, required by find/observe
+      }
       record.set(CUSTOM_PREFIX + def.id, encoded);
 
       await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), doc, pendingUpdate);
@@ -644,6 +663,7 @@ export function registerPropertyTools(
       let cleared = false;
       if (doc.share.has(parsed.docId)) {
         const record = doc.getMap(parsed.docId);
+        existingPropertyRecordId(record, parsed.docId);
         const key = CUSTOM_PREFIX + propertyId;
         if (record.has(key)) {
           record.delete(key);

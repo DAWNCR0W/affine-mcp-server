@@ -174,16 +174,22 @@ try {
   const nested = seedBlock(nestedId, "affine:table");
   nested.set("prop:rows", new Y.Map([["header", { rowId: "header", order: "r0000" }], ["data", { rowId: "data", order: "r0001" }]]));
   nested.set("prop:columns", { column: { columnId: "column", order: "c0000", width: 250 } });
-  nested.set("prop:cells", new Y.Map([
-    ["header:column", new Y.Map([["text", new Y.Text("Heading")]])],
-    ["data:column", new Y.Map([["text", new Y.Text("Original")]])],
-  ]));
-  await call("add_table_rows", { blockId: nestedId, index: 1, rows: [["Inserted"]] });
+  nested.set("prop:cells", {
+    "header:column": { text: "Heading", legacyMetadata: "preserved" },
+    "data:column": { text: [{ insert: "Original", attributes: { italic: true } }] },
+  });
   const readNested = async () => (await call("read_doc", { blockIds: [nestedId] })).blocks[0];
-  assert.deepEqual((await readNested()).tableData, [["Heading"], ["Inserted"], ["Original"]]);
+  const headerEdit = await call("update_table_cell", { blockId: nestedId, row: 0, column: 0, text: "New heading" });
+  assert.equal(headerEdit.updated, true);
+  assert.deepEqual((await readNested()).tableData, [["New heading"], ["Original"]]);
+  assert.equal((await readNested()).tableCellDeltas[0][0][0].attributes.bold, true);
+  assert.equal((await readNested()).tableCellDeltas[1][0][0].attributes.italic, true);
+  assert.equal(nested.get("prop:cells").get("header:column").get("legacyMetadata"), "preserved");
+  await call("add_table_rows", { blockId: nestedId, index: 1, rows: [["Inserted"]] });
+  assert.deepEqual((await readNested()).tableData, [["New heading"], ["Inserted"], ["Original"]]);
   await call("delete_table_row", { blockId: nestedId, index: 2 });
   await call("delete_table_row", { blockId: nestedId, index: 1 });
-  assert.deepEqual((await readNested()).tableData, [["Heading"]]);
+  assert.deepEqual((await readNested()).tableData, [["New heading"]]);
   assert.deepEqual((await readNested()).tableColumnWidths, [250]);
   assert.deepEqual([...nested.get("prop:cells").keys()], ["header:column"]);
   await rejects("delete_table_row", { blockId: nestedId, index: 0 }, /final table row/);
@@ -194,17 +200,35 @@ try {
   objectTable.set("prop:rows", { header: { rowId: "header", order: "r0000", legacyMetadata: "preserved" } });
   objectTable.set("prop:columns", { column: { columnId: "column", order: "c0000", width: 240 } });
   objectTable.set("prop:cells", { "header:column": { text: "Heading" } });
+  await call("update_table_cell", { blockId: objectId, row: 0, column: 0, text: "New heading" });
+  assert.deepEqual((await call("read_doc", { blockIds: [objectId] })).blocks[0].tableData, [["New heading"]]);
   const batch = await call("add_table_rows", { blockId: objectId, rows: [["First"], ["Second"]] });
   assert.equal(batch.added, 2);
   const objectSnapshot = (await call("read_doc", { blockIds: [objectId] })).blocks[0];
-  assert.deepEqual(objectSnapshot.tableData, [["Heading"], ["First"], ["Second"]]);
+  assert.deepEqual(objectSnapshot.tableData, [["New heading"], ["First"], ["Second"]]);
   assert.deepEqual(objectSnapshot.tableColumnWidths, [240]);
   assert.equal(objectTable.get("prop:rows").header.legacyMetadata, "preserved");
   const blank = await call("add_table_rows", { blockId: objectId, index: 1 });
   assert.equal(blank.added, 1);
   assert.equal(blank.index, 1);
   assert.deepEqual((await call("read_doc", { blockIds: [objectId] })).blocks[0].tableData,
-    [["Heading"], [""], ["First"], ["Second"]]);
+    [["New heading"], [""], ["First"], ["Second"]]);
+
+  const flatId = "flat-table-with-legacy-maps";
+  const flatTable = seedBlock(flatId, "affine:table");
+  flatTable.set("prop:rows", new Y.Map());
+  flatTable.set("prop:columns", new Y.Map());
+  flatTable.set("prop:cells", new Y.Map());
+  flatTable.set("prop:rows.header.order", "a0");
+  flatTable.set("prop:columns.column.order", "a0");
+  flatTable.set("prop:columns.column.width", 240);
+  flatTable.set("prop:cells.header:column.text", new Y.Text("Flat heading"));
+  const readFlat = async () => (await call("read_doc", { blockIds: [flatId] })).blocks[0];
+  assert.deepEqual((await readFlat()).tableColumnWidths, [240]);
+  await call("update_table_cell", { blockId: flatId, row: 0, column: 0, text: "Edited flat heading" });
+  await call("update_table_column_widths", { blockId: flatId, widths: [300] });
+  assert.deepEqual((await readFlat()).tableData, [["Edited flat heading"]]);
+  assert.deepEqual((await readFlat()).tableColumnWidths, [300]);
   console.log("PASS: native table mutations, rich text, widths, revisions, larger tables and header-only tables");
 } finally {
   for (const socket of wss.clients) socket.terminate();
