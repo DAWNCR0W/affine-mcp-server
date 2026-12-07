@@ -460,7 +460,7 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `export_doc_markdown` | Export document content as Markdown | Preserves supported inline rich text and equations (as `$$...$$` and `$...$`), exports images as `![caption](affine://blob/<key>)` and attachments as `[name](affine://blob/<key>)` links, and safely escapes untrusted Markdown contexts, URLs, tables, code fences, and optional frontmatter. Attachment exports report fidelity loss because re-import creates bookmarks and drops attachment metadata. |
+| `export_doc_markdown` | Export document content as Markdown | Preserves supported inline rich text and equations (as `$$...$$` and `$...$`), exports images as `![caption](affine://blob/<key>)` and attachments as `[name](affine://blob/<key>)` links, and safely escapes untrusted Markdown contexts, URLs, tables, code fences, and optional frontmatter. Attachment exports report fidelity loss because re-import cannot restore attachment blocks or their metadata from links. |
 | `export_with_fidelity_report` | Export a document with a machine-readable fidelity report | Reports unsupported inline attributes and native block loss while using the same safe serializer |
 
 ## Database blocks

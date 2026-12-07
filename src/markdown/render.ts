@@ -611,7 +611,7 @@ function renderBlock(
         return { lines: [], isList: false };
       }
       state.unsupportedCount += 1;
-      addWarning(state, `Attachment block '${blockId}' was exported as a link. Markdown re-import creates a bookmark and loses attachment metadata.`);
+      addWarning(state, `Attachment block '${blockId}' was exported as a link. Markdown re-import cannot restore the attachment block or its metadata.`);
       return { lines: [markdownLink], isList: false };
     }
 

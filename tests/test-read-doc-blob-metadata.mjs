@@ -25,7 +25,7 @@ function renderSingle(block) {
   const rendered = renderSingle({ id: 'a1', flavour: 'affine:attachment', sourceId: attachmentKey, name: 'Report [final].pdf' });
   assert.equal(rendered.markdown, `[Report \\[final\\].pdf](${attachmentUri})`);
   assert.equal(rendered.lossy, true);
-  assert.match(rendered.warnings.join('\n'), /Attachment block 'a1'.*bookmark/);
+  assert.match(rendered.warnings.join('\n'), /Attachment block 'a1'.*re-import cannot restore the attachment block/);
   assert.equal(
     renderSingle({ id: 'a2', flavour: 'affine:attachment', sourceId: 'k', name: '', caption: 'Signed copy' }).markdown,
     '[Signed copy](affine://blob/k)',
