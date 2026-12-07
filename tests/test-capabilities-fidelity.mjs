@@ -216,8 +216,8 @@ async function main() {
     expectEqual(fidelity?.exists, true, 'analyze_doc_fidelity exists');
     expectTruthy(['medium', 'high'].includes(fidelity?.overallRisk), 'overallRisk should indicate loss risk');
     expectArray(fidelity?.unsupportedBlocks, 'unsupportedBlocks');
-    if (!fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:attachment')) {
-      throw new Error('unsupportedBlocks should include affine:attachment');
+    if (fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:attachment')) {
+      throw new Error('attachments export natively and must not be listed in unsupportedBlocks');
     }
     if (!fidelity.unsupportedBlocks.some(block => block?.flavour === 'affine:frame')) {
       throw new Error('unsupportedBlocks should include affine:frame');

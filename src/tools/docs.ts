@@ -23,6 +23,7 @@ import {
   toDocumentMoveResult,
 } from "../util/mutationSafety.js";
 import {
+  blobSourceIdToUrl,
   isSafeBlobSourceIdInput,
   isSafeIframeUrlInput,
   isSafeUrlInput,
@@ -656,6 +657,7 @@ const MARKDOWN_EXPORT_SUPPORTED_FLAVOURS = new Set<string>([
   "affine:embed-loom",
   "affine:embed-iframe",
   "affine:image",
+  "affine:attachment",
   "affine:table",
   "affine:callout",
   "affine:latex",
@@ -3903,6 +3905,36 @@ export function registerDocTools(
     return null;
   }
 
+  /** The get_blob reference for a stored sourceId, or null when it has no usable key. */
+  function blobUriOrNull(sourceId: string | null): string | null {
+    if (!sourceId?.trim()) return null;
+    try {
+      return blobSourceIdToUrl(sourceId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Blob handle and file metadata of an attachment block, as written by
+   * append_block and by the AFFiNE editor. Upstream: BlockSuite
+   * blocksuite/affine/model/src/blocks/attachment/attachment-model.ts
+   * (name, size, type = MIME type, sourceId, caption, embed).
+   */
+  function readAttachmentFields(raw: Y.Map<any>) {
+    const sourceId = asStringOrNull(raw.get("prop:sourceId"));
+    const embed = raw.get("prop:embed");
+    return {
+      sourceId,
+      blobUri: blobUriOrNull(sourceId),
+      name: asStringOrNull(raw.get("prop:name")),
+      size: asNumberOrNull(raw.get("prop:size")),
+      mimeType: asStringOrNull(raw.get("prop:type")),
+      caption: asStringOrNull(raw.get("prop:caption")),
+      embed: typeof embed === "boolean" ? embed : null,
+    };
+  }
+
   function mapEntries(value: unknown): Array<[string, any]> {
     if (value instanceof Y.Map) {
       const entries: Array<[string, any]> = [];
@@ -4153,6 +4185,7 @@ export function registerDocTools(
         url: asStringOrNull(block.get("prop:url")),
         sourceId: asStringOrNull(block.get("prop:sourceId")),
         caption: asStringOrNull(block.get("prop:caption")),
+        name: asStringOrNull(block.get("prop:name")),
         tableData: table?.tableData ?? null,
         tableCellDeltas: table?.tableCellDeltas ?? null,
         latex: asStringOrNull(block.get("prop:latex")),
@@ -4266,6 +4299,14 @@ export function registerDocTools(
           id: block.id,
           flavour: block.flavour,
           reason: "Image block has no sourceId; markdown export will skip it.",
+        });
+      }
+
+      if (block.flavour === "affine:attachment" && !block.hasSourceId) {
+        conditionallyRiskyBlocks.push({
+          id: block.id,
+          flavour: block.flavour,
+          reason: "Attachment block has no sourceId; markdown export will skip it.",
         });
       }
 
@@ -6532,6 +6573,14 @@ export function registerDocTools(
         calloutIcon?: string | null;
         calloutColor?: string | null;
         childIds: string[];
+        sourceId?: string | null;
+        blobUri?: string | null;
+        caption?: string | null;
+        bounds?: ReturnType<typeof parseXywhString>;
+        name?: string | null;
+        size?: number | null;
+        mimeType?: string | null;
+        embed?: boolean | null;
       }> = [];
       let title = "";
       let totalBlockCount = 0;
@@ -6584,12 +6633,18 @@ export function registerDocTools(
             ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
             childIds,
             ...(flavour === "affine:image"
-              ? {
-                  sourceId: asStringOrNull(raw.get("prop:sourceId")),
-                  caption: asStringOrNull(raw.get("prop:caption")),
-                  bounds: parseXywhString(raw.get("prop:xywh")),
-                }
-              : {}),
+              ? (() => {
+                  const sourceId = asStringOrNull(raw.get("prop:sourceId"));
+                  return {
+                    sourceId,
+                    blobUri: blobUriOrNull(sourceId),
+                    caption: asStringOrNull(raw.get("prop:caption")),
+                    bounds: parseXywhString(raw.get("prop:xywh")),
+                  };
+                })()
+              : flavour === "affine:attachment"
+                ? readAttachmentFields(raw)
+                : {}),
           });
         }
 
@@ -6651,7 +6706,7 @@ export function registerDocTools(
     "read_doc",
     {
       title: "Read Document Content",
-      description: "Read document blocks and revision. Optional compact/outline views and block selection reduce response size; all reads include totalBlockCount. Other default fields are unchanged. Pass revision as expectedRevision on a document write to reject stale edits through a shared MCP server. Each block includes plain text and formatting-preserving deltas. Set includeMarkdown: true to also get rendered markdown, which can be lossy for unsupported inline attributes.",
+      description: "Read document blocks and revision. Optional compact/outline views and block selection reduce response size; all reads include totalBlockCount. Other default fields are unchanged. Pass revision as expectedRevision on a document write to reject stale edits through a shared MCP server. Each block includes plain text and formatting-preserving deltas. Image and attachment blocks include sourceId and blobUri (affine://blob/<key>) to pass to get_blob with the same docId; attachments also include name, size and mimeType. Set includeMarkdown: true to also get rendered markdown, which can be lossy for unsupported inline attributes.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
@@ -6659,7 +6714,7 @@ export function registerDocTools(
           .refine(ids => new Set(ids).size === ids.length, "blockIds must not contain duplicates.")
           .optional()
           .describe("Optional block IDs to return (1-200). Results keep document order; missing IDs are listed explicitly. Targeted responses include only selected blocks and selected plain text, without rendered Markdown."),
-        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. All views include the emoji icon and background color for callouts. Use a full read before editing rich text."),
+        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked, sourceId/blobUri for images and attachments (plus attachment name), and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. All views include the emoji icon and background color for callouts. Use a full read before editing rich text."),
         includePlainText: z.boolean().optional().describe("Include aggregated selected plainText. Defaults to true for full and false for compact/outline."),
         section: z.string().min(1).optional().describe("Heading block ID through the next heading of the same or higher level (exclusive). Mutually exclusive with other selectors."),
         tail: z.number().int().min(1).max(10000).optional().describe("Last N top-level content blocks (children of notes or orphan roots), including descendants. Excludes page/note/surface wrappers."),
@@ -12293,9 +12348,10 @@ export function registerDocTools(
         "affine:edgeless-text",
         "affine:note",
         "affine:image",
+        "affine:attachment",
       ]);
 
-      // Images are canvas elements only when AFFiNE attached them to the surface
+      // Images and attachments are canvas elements only when AFFiNE attached them to the surface
       // block. Images that live inside a page note stay in the document flow and
       // must not be reported as edgeless blocks.
       const surfaceBlockId = findBlockIdByFlavour(blocks, "affine:surface");
@@ -12383,7 +12439,7 @@ export function registerDocTools(
         if (!(raw instanceof Y.Map)) continue;
         const flavour = raw.get("sys:flavour");
         if (typeof flavour !== "string" || !edgelessFlavours.has(flavour)) continue;
-        if (flavour === "affine:image" && !surfaceChildIds.has(String(id))) continue;
+        if ((flavour === "affine:image" || flavour === "affine:attachment") && !surfaceChildIds.has(String(id))) continue;
         const xywhRaw = raw.get("prop:xywh");
         const bounds = parseXywhString(xywhRaw);
         const propIndex = raw.get("prop:index");
@@ -12407,11 +12463,14 @@ export function registerDocTools(
           entry.color = raw.get("prop:color") ?? null;
         } else if (flavour === "affine:image") {
           entry.sourceId = asStringOrNull(raw.get("prop:sourceId"));
+          entry.blobUri = blobUriOrNull(entry.sourceId);
           entry.caption = asText(raw.get("prop:caption")) || null;
           // Canvas images are sized by prop:xywh; keep the stored props only as
           // a fallback so the reported size never contradicts the bounds.
           entry.width = bounds?.width ?? raw.get("prop:width") ?? null;
           entry.height = bounds?.height ?? raw.get("prop:height") ?? null;
+        } else if (flavour === "affine:attachment") {
+          Object.assign(entry, readAttachmentFields(raw));
         } else if (flavour === "affine:note") {
           const lines = collectNoteText(String(id));
           entry.text = lines.length ? lines.join("\n") : null;
@@ -12829,7 +12888,7 @@ export function registerDocTools(
     {
       title: "Get Edgeless Canvas",
       description:
-        "Read the full edgeless canvas: all edgeless-positioned blocks (notes, frames, edgeless-text, images) with their xywh, plus all surface elements (shapes, connectors, text, groups). Includes aggregate bounding box and per-type element counts. Use this when you need to understand canvas layout end-to-end before placing new elements.",
+        "Read the full edgeless canvas: all edgeless-positioned blocks (notes, frames, edgeless-text, images, attachments) with their xywh (images and attachments also carry blobUri for get_blob), plus all surface elements (shapes, connectors, text, groups). Includes aggregate bounding box and per-type element counts. Use this when you need to understand canvas layout end-to-end before placing new elements.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),
