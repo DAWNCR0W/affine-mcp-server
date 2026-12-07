@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.2] - 2026-12-07
+
 ### Security
-- Update locked `cross-spawn` to 7.1.2 and pin the `ws` dependency of `engine.io-client` to 8.23.1 for source and Docker builds. See [npm dependency overrides](SECURITY.md#npm-dependency-overrides) for installs managed by another npm project.
+- Use `cross-spawn` 7.1.2 and `ws` 8.23.1 in source, Docker, and npm distributions.
 
 ### Fixed
 - Read deep documents and cyclic workspace hierarchies safely. Keep self-linked orphans visible, skip confirmed dangling links during move validation, and clean up duplicate metadata for deleted documents.
@@ -1200,4 +1202,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.16.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.16.0
 [3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
 [3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.1...HEAD
+[3.17.2]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.2
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.2...HEAD

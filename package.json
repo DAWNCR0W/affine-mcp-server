@@ -1,6 +1,6 @@
 {
   "name": "affine-mcp-server",
-  "version": "3.17.1",
+  "version": "3.17.2",
   "private": false,
   "type": "module",
   "description": "Model Context Protocol server for AFFiNE - enables AI assistants to interact with AFFiNE workspaces, documents, and collaboration features.",
@@ -102,7 +102,8 @@
     "test:markdown-rich-text-import": "node tests/test-markdown-rich-text-import.mjs",
     "test:playwright": "npx playwright test --config tests/playwright/playwright.config.ts",
     "measure:responses": "node scripts/measure-response-sizes.mjs",
-    "pack:check": "npm pack --dry-run",
+    "pack:check": "node scripts/pack-release.mjs --dry-run",
+    "pack:artifact": "node scripts/pack-release.mjs",
     "release:verify": "node scripts/verify-release.mjs",
     "ci": "npm test && npm run pack:check",
     "prepublishOnly": "npm run ci",
