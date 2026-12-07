@@ -233,6 +233,7 @@ minimal write receipts to keep large documents and edits manageable.
 | Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
+| Attach a file to a database row | `upload_blob`, then pass `{ sourceId, name, mimeType, size? }` to an `attachment` cell |
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
 

@@ -623,7 +623,7 @@ const DatabaseIntent = z.enum(DATABASE_INTENT_VALUES);
 type DatabaseIntentSeedRow = Record<string, unknown>;
 type DatabaseIntentColumnSpec = {
   name: string;
-  type: "rich-text" | "select" | "multi-select" | "number" | "checkbox" | "link" | "date";
+  type: "rich-text" | "select" | "multi-select" | "number" | "checkbox" | "link" | "date" | "attachment";
   options?: string[];
   width?: number;
 };
@@ -634,7 +634,7 @@ type DatabaseIntentPreset = {
   extraColumns: DatabaseIntentColumnSpec[];
   starterRows: DatabaseIntentSeedRow[];
 };
-const DATABASE_COLUMN_TYPE_VALUES = ["title", "rich-text", "select", "multi-select", "number", "checkbox", "link", "date"] as const;
+const DATABASE_COLUMN_TYPE_VALUES = ["title", "rich-text", "select", "multi-select", "number", "checkbox", "link", "date", "attachment"] as const;
 
 const MARKDOWN_IMPORT_KNOWN_LOSSES = [
   "Markdown images are converted into bookmark blocks unless blobs are uploaded separately.",
@@ -9089,6 +9089,65 @@ export function registerDocTools(
     return deltas;
   }
 
+  type DatabaseAttachmentValue = {
+    sourceId: string;
+    name: string;
+    mimeType: string;
+    size?: number;
+  };
+
+  function normalizeDatabaseAttachmentValue(value: unknown, columnName: string): DatabaseAttachmentValue[] {
+    if (value == null) return [];
+    const values = Array.isArray(value) ? value : [value];
+    return values.map((entry, index) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) || entry instanceof Y.AbstractType) {
+        throw new Error(`Column "${columnName}": attachment ${index + 1} must be an object.`);
+      }
+
+      const attachment = entry as Record<string, unknown>;
+      const unexpected = Object.keys(attachment).filter(key =>
+        !["sourceId", "name", "mimeType", "size"].includes(key)
+      );
+      if (unexpected.length) {
+        throw new Error(`Column "${columnName}": unsupported attachment fields: ${unexpected.join(", ")}.`);
+      }
+      if (typeof attachment.sourceId !== "string" || !attachment.sourceId.trim()
+        || !isSafeBlobSourceIdInput(attachment.sourceId)) {
+        throw new Error(`Column "${columnName}": attachment ${index + 1} requires a valid AFFiNE blob sourceId.`);
+      }
+      if (typeof attachment.name !== "string" || !attachment.name.trim()) {
+        throw new Error(`Column "${columnName}": attachment ${index + 1} requires a file name.`);
+      }
+      if (typeof attachment.mimeType !== "string" || !attachment.mimeType.trim()) {
+        throw new Error(`Column "${columnName}": attachment ${index + 1} requires a MIME type.`);
+      }
+      if (attachment.size !== undefined
+        && (typeof attachment.size !== "number" || !Number.isSafeInteger(attachment.size) || attachment.size < 0)) {
+        throw new Error(`Column "${columnName}": attachment ${index + 1} size must be a non-negative integer.`);
+      }
+
+      return {
+        sourceId: attachment.sourceId,
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        ...(attachment.size === undefined ? {} : { size: attachment.size }),
+      };
+    });
+  }
+
+  function databaseCellJsonValue(value: unknown): unknown {
+    if (value instanceof Y.Text) return value.toString();
+    if (value instanceof Y.Map) {
+      return Object.fromEntries([...value.entries()].map(([key, entry]) => [key, databaseCellJsonValue(entry)]));
+    }
+    if (value instanceof Y.Array) return value.toArray().map(databaseCellJsonValue);
+    if (Array.isArray(value)) return value.map(databaseCellJsonValue);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, databaseCellJsonValue(entry)]));
+    }
+    return value;
+  }
+
   function resolveDatabaseTitleValue(
     cells: Record<string, unknown>,
     lookup: DatabaseColumnLookup,
@@ -9330,6 +9389,8 @@ export function registerDocTools(
       }
       case "link":
         return { ...base, value: rawValue == null ? null : String(rawValue) };
+      case "attachment":
+        return { ...base, value: databaseCellJsonValue(rawValue) ?? [] };
       default:
         return {
           ...base,
@@ -9402,6 +9463,13 @@ export function registerDocTools(
       case "link":
         cellValue.set("value", String(value ?? ""));
         break;
+      case "attachment": {
+        const attachments = normalizeDatabaseAttachmentValue(value, col.name);
+        const storedAttachments = new Y.Array<DatabaseAttachmentValue>();
+        if (attachments.length) storedAttachments.push(attachments);
+        cellValue.set("value", storedAttachments);
+        break;
+      }
       default:
         if (typeof value === "string") {
           cellValue.set("value", makeText(value));
@@ -9497,7 +9565,7 @@ export function registerDocTools(
     }
   }
 
-  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
+  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. Attachment values accept one { sourceId, name, mimeType, size? } object or an array of them; use upload_blob first and pass its blob key as sourceId. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
 
   const addDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowValues) => {
     const [rowBlockId] = await addDatabaseRows(parsed, [parsed]);
@@ -9513,12 +9581,12 @@ export function registerDocTools(
     "add_database_row",
     {
       title: "Add Database Row",
-      description: "Add a row to an AFFiNE database block. Provide cell values mapped by column name or column ID. Title column text is stored on the row paragraph block. Select columns auto-create options by label.",
+      description: "Add a row to an AFFiNE database block. Provide cell values mapped by column name or column ID. Title column text is stored on the row paragraph block. Select columns auto-create options by label. Attachment cells accept one or more uploaded AFFiNE blob references.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
-        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to cell value. Rich-text and title values accept strings or delta arrays. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. For select columns, pass the display label (option auto-created if new).'),
+        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to cell value. Rich-text and title values accept strings or delta arrays. Attachment values accept one { sourceId, name, mimeType, size? } object or an array of them; use upload_blob first and pass its blob key as sourceId. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. For select columns, pass the display label (option auto-created if new).'),
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
@@ -9750,7 +9818,7 @@ export function registerDocTools(
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockIds: z.array(z.string().min(1)).optional().describe("Optional row block ID filter. Omit to return all rows."),
         columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter. Filtering and sorting may use unselected columns."),
-        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cells keyed by column name with display values (select labels, UTC ISO dates, numbers, text). Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}."),
+        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cells keyed by column name with display values (select labels, UTC ISO dates, numbers, text, and attachment references). Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}."),
         where: z.array(z.object({
           column: z.string().min(1),
           op: z.enum(["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "empty"]),
@@ -9886,14 +9954,14 @@ export function registerDocTools(
     "update_database_row",
     {
       title: "Update Database Row",
-      description: "Batch update multiple cells on an existing AFFiNE database row. Include `title` in the cells map to update the Kanban row title. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
+      description: "Batch update multiple cells on an existing AFFiNE database row. Include `title` in the cells map to update the Kanban row title. Attachment cells accept one or more uploaded AFFiNE blob references; pass [] to clear them. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
       inputSchema: {
         return: ReturnMode,
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockId: z.string().min(1).describe("Row paragraph block ID"),
-        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to new cell value. Rich-text and title values accept strings or delta arrays. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. Use `title` for the built-in row title.'),
+        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to new cell value. Rich-text and title values accept strings or delta arrays. Attachment values accept one { sourceId, name, mimeType, size? } object or an array of them; use upload_blob first and pass its blob key as sourceId. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. Use `title` for the built-in row title.'),
         createOption: z.boolean().optional().describe("For select and multi-select columns, create the option label if it does not exist (default true)"),
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
@@ -10075,7 +10143,7 @@ export function registerDocTools(
         seedRows: z.array(z.record(z.unknown())).optional().describe("Optional starter rows keyed by column name (`title` for the title column). If omitted, the preset starter rows are used."),
         columns: z.array(z.object({
           name: z.string().trim().min(1),
-          type: z.enum(["rich-text", "select", "multi-select", "number", "checkbox", "link", "date"]),
+          type: z.enum(["rich-text", "select", "multi-select", "number", "checkbox", "link", "date", "attachment"]),
           options: z.array(z.string()).optional(),
           width: z.number().optional(),
         })).optional().describe('Required for intent "table": columns to add after the automatic Title column.'),
@@ -10262,7 +10330,7 @@ export function registerDocTools(
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         name: z.string().trim().min(1).describe("Column display name"),
-        type: z.enum(DATABASE_COLUMN_TYPE_VALUES).default("rich-text").describe("Column type"),
+        type: z.enum(DATABASE_COLUMN_TYPE_VALUES).default("rich-text").describe("Column type, including attachment"),
         options: z.array(z.string()).optional().describe("Predefined options for select/multi-select columns"),
         width: z.number().optional().describe("Column width in pixels (default 200)"),
       },

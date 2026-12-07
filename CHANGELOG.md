@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Update locked `jose` from 6.2.18 to 6.2.19 (#540).
 - Update development-only `@types/node` from 24.19.2 to 24.19.4 (#541).
 
+### Added
+- Support attachment database columns and attachment cell reads/writes using uploaded AFFiNE blob references.
+
 ## [3.17.0] - 2026-12-03
 
 ### Changed

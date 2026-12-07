@@ -239,6 +239,7 @@ async function main() {
       { key: 'Done', name: 'Done', type: 'checkbox' },
       { key: 'Due', name: 'Due', type: 'date' },
       { key: 'Link', name: 'Link', type: 'link' },
+      { key: 'Attachments', name: 'Attachments', type: 'attachment' },
     ];
 
     for (const column of columns) {
@@ -376,6 +377,97 @@ async function main() {
       rowBlockId: primitiveRowBlockId,
     });
     await settle(1200);
+
+    await expectToolFailure('add_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      cells: {
+        title: 'Rejected attachment row',
+        Attachments: [{ sourceId: '\n', name: 'invalid.pdf', mimeType: 'application/pdf' }],
+      },
+    }, 'valid AFFiNE blob sourceId');
+    const rowsAfterRejectedAttachment = await call('read_database_cells', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+    });
+    expectEqual(rowsAfterRejectedAttachment.rows.length, 0, 'rejected attachment row does not persist');
+
+    const attachmentValues = [
+      { sourceId: 'test-blob-pdf', name: 'spec.pdf', mimeType: 'application/pdf', size: 128 },
+      { sourceId: 'test-blob-image', name: 'diagram.png', mimeType: 'image/png' },
+    ];
+    const attachmentRow = await call('add_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      cells: { title: 'Attachment cell test', Attachments: attachmentValues[0] },
+    });
+    await settle();
+    const attachmentAfterAdd = await call('read_database_cells', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockIds: [attachmentRow.rowBlockId],
+    });
+    expectArrayEqual(attachmentAfterAdd.rows[0]?.cells.Attachments.value, [attachmentValues[0]], 'attachment cell after add_database_row');
+
+    await call('update_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockId: attachmentRow.rowBlockId,
+      cells: { Attachments: attachmentValues },
+    });
+    await settle();
+    await expectToolFailure('update_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockId: attachmentRow.rowBlockId,
+      cells: { Attachments: [{ sourceId: 'test-blob-invalid', name: 'invalid.pdf', mimeType: '' }] },
+    }, 'requires a MIME type');
+    const attachmentsAfterRejectedUpdate = await call('read_database_cells', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockIds: [attachmentRow.rowBlockId],
+    });
+    expectArrayEqual(attachmentsAfterRejectedUpdate.rows[0]?.cells.Attachments.value, attachmentValues, 'rejected attachment update preserves prior values');
+
+    const attachmentAfterUpdate = await call('read_database_cells', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockIds: [attachmentRow.rowBlockId],
+      compact: true,
+    });
+    expectArrayEqual(attachmentAfterUpdate.rows[0]?.cells.Attachments, attachmentValues, 'compact attachment cell after update_database_row');
+
+    await call('update_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockId: attachmentRow.rowBlockId,
+      cells: { Attachments: [] },
+    });
+    await settle();
+    const clearedAttachment = await call('read_database_cells', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockIds: [attachmentRow.rowBlockId],
+    });
+    expectArrayEqual(clearedAttachment.rows[0]?.cells.Attachments.value, [], 'cleared attachment cell');
+
+    await call('delete_database_row', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      databaseBlockId: state.databaseBlockId,
+      rowBlockId: attachmentRow.rowBlockId,
+    });
+    await settle();
 
     const rowInputs = [
       {
