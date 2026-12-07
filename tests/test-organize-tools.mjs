@@ -254,12 +254,22 @@ async function main() {
       width: 500,
       height: 300,
     });
-    const readFrame = async () => {
-      const canvas = await call('get_edgeless_canvas', { workspaceId, docId: destinationDoc.docId });
-      return canvas.edgelessBlocks.find(block => block.id === frame.blockId);
-    };
-    const frameBeforeMove = await readFrame();
+    const groupedEmbed = await call('append_block', {
+      workspaceId, docId: destinationDoc.docId, type: 'embed_synced_doc', pageId: childDocId,
+    });
+    const keptShape = await call('add_surface_element', {
+      workspaceId, docId: destinationDoc.docId, type: 'shape', x: 700, y: 150,
+    });
+    const group = await call('add_surface_element', {
+      workspaceId, docId: destinationDoc.docId, type: 'group', title: 'Move reference group',
+      children: [groupedEmbed.blockId, keptShape.elementId],
+    });
+    const readCanvas = () => call('get_edgeless_canvas', { workspaceId, docId: destinationDoc.docId });
+    const canvasBeforeMove = await readCanvas();
+    const frameBeforeMove = canvasBeforeMove.edgelessBlocks.find(block => block.id === frame.blockId);
     expectEqual(frameBeforeMove?.childElementIds?.sort().join(','), [movedSyncedEmbed.blockId, keptSyncedEmbed.blockId].sort().join(','), 'both synced embeds persisted in frame');
+    const groupBeforeMove = canvasBeforeMove.surfaceElements.find(element => element.id === group.elementId);
+    expectEqual(Object.keys(groupBeforeMove?.children ?? {}).sort().join(','), [groupedEmbed.blockId, keptShape.elementId].sort().join(','), 'synced embed and shape persisted in group');
 
     const movedBack = await call('move_doc', {
       workspaceId,
@@ -273,9 +283,13 @@ async function main() {
     const remainingEmbeds = await readPersistedDocumentEmbedTargets(workspaceId, destinationDoc.docId);
     expectEqual(remainingEmbeds.filter(pageId => pageId === childDocId).length, 0, 'source embeds removed');
     expectEqual(remainingEmbeds.filter(pageId => pageId === parentDocId).length, 1, 'unrelated synced embed unchanged');
-    const frameAfterMove = await readFrame();
+    const canvasAfterMove = await readCanvas();
+    const frameAfterMove = canvasAfterMove.edgelessBlocks.find(block => block.id === frame.blockId);
     expectEqual(frameAfterMove?.childElementIds?.join(','), keptSyncedEmbed.blockId, 'persisted frame retains only the unrelated embed');
     expectEqual(frameAfterMove?.xywh, frameBeforeMove.xywh, 'frame geometry unchanged');
+    const groupAfterMove = canvasAfterMove.surfaceElements.find(element => element.id === group.elementId);
+    expectEqual(Object.keys(groupAfterMove?.children ?? {}).join(','), keptShape.elementId, 'persisted group retains only the unrelated shape');
+    expectEqual(groupAfterMove.children[keptShape.elementId], true, 'remaining group membership preserved');
     const childAfterMove = await call('read_doc', { workspaceId, docId: childDocId, view: 'compact' });
     expectTruthy(JSON.stringify(childAfterMove).includes('organize child body'), 'moved document content preserved');
 

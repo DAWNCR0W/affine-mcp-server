@@ -423,6 +423,21 @@ function pruneFromFrameChildElementIds(blocks: Y.Map<any>, deletedIds: string[])
   }
 }
 
+function pruneFromSurfaceGroupChildren(surface: Y.Map<any>, deletedIds: ReadonlySet<string>): void {
+  const wrapper = surface.get("prop:elements");
+  const elements = wrapper instanceof Y.Map ? wrapper.get("value") : undefined;
+  if (!(elements instanceof Y.Map)) return;
+
+  for (const element of elements.values()) {
+    if (!(element instanceof Y.Map) || element.get("type") !== "group") continue;
+    const children = element.get("children");
+    if (!(children instanceof Y.Map)) continue;
+    for (const id of deletedIds) {
+      if (children.has(id)) children.delete(id);
+    }
+  }
+}
+
 /** Remove every duplicate embed block that links to the requested document. */
 export function removeEmbeddedLinkedDocumentBlocks(
   blocks: Y.Map<any>,
@@ -440,6 +455,9 @@ export function removeEmbeddedLinkedDocumentBlocks(
 
   for (const [, raw] of blocks) {
     if (!(raw instanceof Y.Map)) continue;
+    if (raw.get("sys:flavour") === "affine:surface") {
+      pruneFromSurfaceGroupChildren(raw, matchingBlockIds);
+    }
     const children = raw.get("sys:children");
     if (!(children instanceof Y.Array)) continue;
     for (let index = children.length - 1; index >= 0; index -= 1) {
