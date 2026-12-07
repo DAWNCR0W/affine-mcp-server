@@ -1,5 +1,16 @@
 # Release Notes
 
+## Version 3.17.1 (2026-12-07)
+
+### Fixed
+- When `move_doc` removes an embedded document link from its source canvas, it also removes that embed's references from native edgeless groups. The other group members stay in place.
+
+### Updated
+- Update locked `jose` to 6.2.19 for stricter JWT audience option validation (#540).
+- Update development-only `@types/node` to 24.19.4 (#541).
+
+Pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.1` or upgrade the npm package, then restart the MCP server.
+
 ## Version 3.17.0 (2026-12-03)
 
 ### Highlights
