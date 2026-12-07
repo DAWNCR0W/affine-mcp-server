@@ -1518,13 +1518,11 @@ export function registerDocTools(
   }
 
   /**
-   * Extract inline LinkedPage reference IDs from a Y.Text value. AFFiNE stores
-   * references as sentinel text deltas whose page id lives in attributes.
+   * Extract inline LinkedPage reference IDs from native text or normalized
+   * legacy deltas. AFFiNE stores the page ID in the sentinel delta's attributes.
    */
-  function extractLinkedPageRefs(propText: unknown): string[] {
-    if (!(propText instanceof Y.Text)) return [];
-    const delta = propText.toDelta();
-    if (!Array.isArray(delta)) return [];
+  function extractLinkedPageRefs(propText: unknown, legacyDeltas: TextDelta[] = []): string[] {
+    const delta = propText instanceof Y.Text ? propText.toDelta() : legacyDeltas;
     const refs: string[] = [];
     for (const d of delta) {
       const reference = d.attributes?.reference;
@@ -6555,10 +6553,10 @@ export function registerDocTools(
             : parentFromChildren(blockId);
           const type = raw.get("prop:type");
           const propText = raw.get("prop:text");
-          const textValue = asText(propText);
+          const textValue = asBlockText(propText);
           const deltas = richTextValueToDeltas(propText) ?? [];
           const table = flavour === "affine:table" ? extractTableData(raw) : null;
-          const linkedDocIds = extractLinkedPageRefs(propText);
+          const linkedDocIds = extractLinkedPageRefs(propText, deltas);
           const language = raw.get("prop:language");
           const preview = raw.get("prop:preview");
           const checked = raw.get("prop:checked");
@@ -8519,6 +8517,7 @@ export function registerDocTools(
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     let socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     let createdDocForRecovery: Pick<CreateDocResult, "workspaceId" | "docId" | "title"> | null = null;
+    let syncingTags = false;
 
     try {
       await joinWorkspace(socket, workspaceId);
@@ -8573,7 +8572,9 @@ export function registerDocTools(
         });
         createdDocForRecovery = created;
         if (preserveTags && rawTags.length > 0) {
+          syncingTags = true;
           await syncRawTagsToWorkspacePage({ workspaceId, docId: created.docId, tags: rawTags });
+          syncingTags = false;
         }
         return text({
           ...created,
@@ -8648,11 +8649,13 @@ export function registerDocTools(
       await pushPageDocUpdate(socket, workspaceId, created.docId, Buffer.from(delta).toString("base64"));
 
       if (preserveTags && rawTags.length > 0) {
+        syncingTags = true;
         await syncRawTagsToWorkspacePage({
           workspaceId,
           docId: created.docId,
           tags: rawTags,
         });
+        syncingTags = false;
       }
 
       let linkedToParent = false;
@@ -8687,9 +8690,18 @@ export function registerDocTools(
         rootBlockIds: nativeSummary.rootBlockIds.map(blockId => blockIdMap.get(blockId) ?? blockId),
       });
     } catch (error) {
-      const creationError = createdDocForRecovery
-        ? documentCreationMaterializationError(createdDocForRecovery, error)
-        : error;
+      let creationError = error;
+      if (createdDocForRecovery) {
+        creationError = syncingTags
+          ? new DocumentCreationError({
+              ...createdDocForRecovery,
+              stage: "tags",
+              contentPersisted: true,
+              metadataPersisted: true,
+              cause: error,
+            })
+          : documentCreationMaterializationError(createdDocForRecovery, error);
+      }
       const failure = documentCreationToolResult(creationError, "doc.instantiate_template_native");
       if (failure) return failure;
       throw error;

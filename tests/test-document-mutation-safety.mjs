@@ -738,6 +738,27 @@ for (const permanentError of [
   assert.equal(partialResponse.structuredContent.retryable, false);
   assert.match(partialResponse.structuredContent.recoveryGuidance, /Do not retry document creation/);
 
+  const tagsError = new DocumentCreationError({
+    workspaceId: "workspace-1",
+    docId: "already-created-template-copy",
+    title: "Template copy",
+    stage: "tags",
+    contentPersisted: true,
+    metadataPersisted: true,
+    cause: "workspace tag acknowledgement failed",
+  });
+  const tagsResponse = documentCreationToolResult(tagsError, "doc.instantiate_template_native");
+  assert.equal(tagsResponse.isError, true);
+  assert.equal(tagsResponse.structuredContent.kind, "doc.instantiate_template_native");
+  assert.equal(tagsResponse.structuredContent.code, "DOCUMENT_CREATE_PARTIAL");
+  assert.equal(tagsResponse.structuredContent.status, "partial");
+  assert.equal(tagsResponse.structuredContent.docId, "already-created-template-copy");
+  assert.equal(tagsResponse.structuredContent.stage, "tags");
+  assert.equal(tagsResponse.structuredContent.contentPersisted, true);
+  assert.equal(tagsResponse.structuredContent.metadataPersisted, true);
+  assert.equal(tagsResponse.structuredContent.retryable, false);
+  assert.match(tagsResponse.structuredContent.recoveryGuidance, /add_tag_to_doc/);
+
   const uncertainError = new DocumentCreationError({
     workspaceId: "workspace-1",
     docId: "doc-possibly-created",

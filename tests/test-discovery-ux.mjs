@@ -372,6 +372,27 @@ async function testReadDocIterationAndParents() {
     const tail = parseResult(await read({ docId: "doc-1", tail: 2 }));
     assert.deepEqual(tail.blocks.map(block => block.id), ["shared", "explicit", "second", "orphan"]);
 
+    const reference = { reference: { type: "LinkedPage", pageId: "linked-doc" } };
+    const deltas = [{ insert: "Linked content" }, { insert: " ", attributes: reference }];
+    const nativeText = new Y.Text();
+    nativeText.applyDelta(deltas);
+    fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
+      ["legacy-text", { text: deltas }],
+      ["native-text", { text: nativeText }],
+    ]));
+    const linked = parseResult(await read({ docId: "doc-1" }));
+    assert.deepEqual(linked.blocks.map(({ id, text, deltas: blockDeltas, linkedDocIds }) => ({
+      id, text, deltas: blockDeltas, linkedDocIds,
+    })), ["legacy-text", "native-text"].map(id => ({
+      id, text: "Linked content ", deltas, linkedDocIds: ["linked-doc"],
+    })));
+    assert.equal(linked.plainText, "Linked content \nLinked content ");
+    const find = fixture.registry.tools.get("find_blocks").handler;
+    const matching = parseResult(await find({ docId: "doc-1", query: "Linked content", linkedPageId: "linked-doc" }));
+    assert.deepEqual(matching.blocks.map(({ id, snippet }) => [id, snippet]), [
+      ["legacy-text", "Linked content "], ["native-text", "Linked content "],
+    ]);
+
     const chainLength = 8_000;
     fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
       ["page", { flavour: "affine:page", children: ["note"] }],

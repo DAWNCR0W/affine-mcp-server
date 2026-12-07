@@ -262,15 +262,25 @@ async function main() {
       throw new Error("get_orphan_docs still included the placed child doc");
     }
 
-    await call("append_block", {
+    async function waitForLinkedBlock(docId, linkedPageId, blockId) {
+      await waitFor(
+        "find_blocks sees the persisted document link",
+        () => call("find_blocks", { workspaceId: workspace.id, docId, linkedPageId }),
+        result => result?.blocks?.some(block => block.id === blockId),
+      );
+    }
+
+    const selfLink = await call("append_block", {
       workspaceId: workspace.id, docId: orphanDoc.docId, type: "embed_linked_doc", pageId: orphanDoc.docId,
     });
+    await waitForLinkedBlock(orphanDoc.docId, orphanDoc.docId, selfLink.blockId);
     const selfLinkedOrphans = await call("get_orphan_docs", { workspaceId: workspace.id });
     expectIncludes(selfLinkedOrphans.orphans.map(entry => entry.docId), orphanDoc.docId, "a self-link does not create a parent");
 
-    await call("append_block", {
+    const reverseLink = await call("append_block", {
       workspaceId: workspace.id, docId: childDoc.docId, type: "embed_linked_doc", pageId: parentDoc.docId,
     });
+    await waitForLinkedBlock(childDoc.docId, parentDoc.docId, reverseLink.blockId);
     const cyclicTree = await waitFor(
       "list_workspace_tree keeps linked docs with no acyclic root",
       () => call("list_workspace_tree", { workspaceId: workspace.id, depth: 3 }),

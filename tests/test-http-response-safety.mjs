@@ -37,7 +37,7 @@ async function startResponseServer() {
       // Consume request bodies so multipart callers can finish cleanly.
     }
 
-    if (request.url === "/redirect") {
+    if (request.url === "/redirect" || request.url === "/redirect/api/auth/sign-in") {
       response.writeHead(307, { Location: "/redirected-graphql" }).end();
       return;
     }
@@ -216,6 +216,11 @@ try {
     (error) => error.code === 1 && /HTTP 307/.test(error.stderr),
   );
   assert.equal(server.redirectedRequests(), 0, "runtime and CLI must use the configured endpoint");
+  await assert.rejects(
+    loginWithPassword(`${server.baseUrl}/redirect`, "fixture@example.test", "fixture-password", { "X-Tenant": "fixture" }),
+    /Sign-in request returned an HTTP 307 redirect/,
+  );
+  assert.equal(server.redirectedRequests(), 0, "sign-in must use the configured endpoint");
   await testSharedReader(server.baseUrl, undiciFetch, "Undici request");
   await testSharedReader(server.baseUrl, nodeFetch, "node-fetch request");
   await testCallersRejectDeclaredOversize(server.baseUrl);
