@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
@@ -63,6 +64,38 @@ function run(command, args, options = {}) {
     );
   }
   return result;
+}
+
+function verifyResolvedVersion(requireFromParent, dependency, minimumVersion) {
+  const entryPoint = requireFromParent.resolve(dependency);
+  let directory = path.dirname(entryPoint);
+  for (;;) {
+    const manifestPath = path.join(directory, "package.json");
+    if (fs.existsSync(manifestPath)) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (manifest.name === dependency) {
+        assert.match(manifest.version, /^\d+\.\d+\.\d+(?:\+.+)?$/, `Expected a stable ${dependency} version`);
+        const actual = manifest.version.split("+")[0].split(".").map(Number);
+        const difference = actual.map((part, index) => part - minimumVersion[index]).find(value => value !== 0) ?? 0;
+        assert.ok(difference >= 0,
+          `Installed ${dependency} resolves to ${manifest.version}, below patched version ${minimumVersion.join(".")}`);
+        return;
+      }
+    }
+    const parent = path.dirname(directory);
+    assert.notEqual(directory, parent, `Could not identify the package for ${entryPoint}`);
+    directory = parent;
+  }
+}
+
+function verifyInstalledSecurityDependencies(distEntry) {
+  const requireFromServer = createRequire(distEntry);
+  const requireFromSdk = createRequire(requireFromServer.resolve("@modelcontextprotocol/sdk/client/stdio.js"));
+  const requireFromSocketIo = createRequire(requireFromServer.resolve("socket.io-client"));
+  const requireFromEngineIo = createRequire(requireFromSocketIo.resolve("engine.io-client"));
+
+  verifyResolvedVersion(requireFromSdk, "cross-spawn", [7, 1, 1]);
+  verifyResolvedVersion(requireFromEngineIo, "ws", [8, 23, 0]);
 }
 
 async function verifyServerSurface(installedDirectory, installedManifest) {
@@ -199,6 +232,7 @@ try {
 
   const binEntry = path.join(installedDirectory, "bin", "affine-mcp");
   const distEntry = path.join(installedDirectory, "dist", "index.js");
+  verifyInstalledSecurityDependencies(distEntry);
   const binVersion = run(process.execPath, [binEntry, "--version"]);
   const distVersion = run(process.execPath, [distEntry, "--version"]);
   const help = run(process.execPath, [binEntry, "--help"]);
@@ -223,7 +257,7 @@ try {
     tarball: tarballPath,
     package: `${installedPackage.name}@${installedPackage.version}`,
     tools: installedManifest.tools.length,
-    checks: ["installed package", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "installed proxy to HTTP tools/list"],
+    checks: ["installed package", "patched runtime dependencies", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "installed proxy to HTTP tools/list"],
   }, null, 2));
 } finally {
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });

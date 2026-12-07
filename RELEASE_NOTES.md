@@ -1,5 +1,21 @@
 # Release Notes
 
+## Version 3.17.2 (2026-12-07)
+
+### Security
+- Use `cross-spawn` 7.1.2 and `ws` 8.23.1 in source, Docker, and npm distributions. See the [cross-spawn advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f) and [ws advisory](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+- Reject redirects on login, GraphQL, and multipart requests that carry configured authentication or routing headers.
+
+### Fixed
+- Read deeply nested documents and canvas notes safely. Preserve legacy rich text, inline links, and table cells. Remove stale references after deletion, moves, or Markdown replacement.
+- Preserve templates, embedded content, and literal variable values. Report a tag-sync failure with the ID of the document already created.
+- Validate database columns and cell values before saving. Prevent cycles in folders, groups, and frames, and save workspace blueprints in one update.
+- Apply comment offsets, validate collaboration and attachment responses, and keep SSE sessions active through long calls. Forward the negotiated MCP version through the stdio HTTP bridge.
+
+### Compatibility
+- The 124 MCP tools and existing tool profiles carry forward. Local integration verified calls to all 124 tools against AFFiNE 0.27.4 and 0.27.5-beta.4.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.2`, then restart the MCP server.
+
 ## Version 3.17.1 (2026-12-07)
 
 ### Fixed
