@@ -202,6 +202,9 @@ The [edgeless cookbook](docs/edgeless-canvas-cookbook.md) shows a canvas assembl
 from frames, connectors, and native notes. See the [tool reference](docs/tool-reference.md)
 for supported operations and exact arguments.
 
+Use `export_with_fidelity_report` before a Markdown migration. Attachment blob
+links become bookmarks on re-import, which drops attachment metadata.
+
 ### Control what clients see
 
 | Profile | Surface |

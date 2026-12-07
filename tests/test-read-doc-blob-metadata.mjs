@@ -24,8 +24,8 @@ function renderSingle(block) {
 {
   const rendered = renderSingle({ id: 'a1', flavour: 'affine:attachment', sourceId: attachmentKey, name: 'Report [final].pdf' });
   assert.equal(rendered.markdown, `[Report \\[final\\].pdf](${attachmentUri})`);
-  assert.equal(rendered.lossy, false);
-  assert.deepEqual(rendered.warnings, []);
+  assert.equal(rendered.lossy, true);
+  assert.match(rendered.warnings.join('\n'), /Attachment block 'a1'.*bookmark/);
   assert.equal(
     renderSingle({ id: 'a2', flavour: 'affine:attachment', sourceId: 'k', name: '', caption: 'Signed copy' }).markdown,
     '[Signed copy](affine://blob/k)',
@@ -36,7 +36,7 @@ function renderSingle(block) {
   assert.equal(missing.lossy, true);
   assert.match(missing.warnings.join('\n'), /Attachment block 'a4' had no sourceId/);
   assert.doesNotMatch(missing.warnings.join('\n'), /Unsupported AFFiNE block flavour/);
-  console.log('PASS: markdown renders attachment blocks as affine://blob links and warns without a sourceId');
+  console.log('PASS: Markdown renders attachment links and warns about lossy re-import or missing keys');
 }
 
 const fixture = await createResponseFixture();
@@ -77,18 +77,28 @@ try {
   const exported = await fixture.call('export_doc_markdown');
   assert.ok(exported.markdown.includes(`[Report.pdf](${attachmentUri})`), 'export_doc_markdown links the attachment blob');
   assert.ok(!exported.markdown.includes('unsupported: flavour=affine:attachment'));
+  const attachmentWarning = `Attachment block '${appended.blockId}'`;
+  assert.equal(exported.lossy, true);
+  assert.ok(exported.warnings.some(warning => warning.includes(attachmentWarning)));
   const withMarkdown = await fixture.call('read_doc', { includeMarkdown: true });
   assert.ok(withMarkdown.markdown.includes(`[Report.pdf](${attachmentUri})`), 'read_doc includeMarkdown links the attachment blob');
 
   const fidelity = await fixture.call('analyze_doc_fidelity');
-  assert.ok(!fidelity.unsupportedBlocks.some(block => block.flavour === 'affine:attachment'), 'attachments export natively');
+  assert.ok(!fidelity.unsupportedBlocks.some(block => block.flavour === 'affine:attachment'), 'attachments have a Markdown renderer');
+  assert.equal(fidelity.markdownLossy, true);
+  assert.equal(fidelity.recommendedPath, 'markdown_export_with_review');
+  assert.ok(fidelity.markdownWarnings.some(warning => warning.includes(attachmentWarning)));
+  const reported = await fixture.call('export_with_fidelity_report');
+  assert.ok(reported.markdown.includes(`[Report.pdf](${attachmentUri})`));
+  assert.equal(reported.fidelity.markdownLossy, true);
+  assert.equal(reported.fidelity.recommendedPath, 'markdown_export_with_review');
   fixture.docs.get(docId).getMap('blocks').get(appended.blockId).delete('prop:sourceId');
   const risky = await fixture.call('analyze_doc_fidelity');
   assert.ok(risky.conditionallyRiskyBlocks.some(block => block.id === appended.blockId), 'attachment without a key is flagged');
   const noKey = (await fixture.call('read_doc')).blocks.find(block => block.id === appended.blockId);
   assert.equal(noKey.sourceId, null);
   assert.equal(noKey.blobUri, null);
-  console.log('PASS: markdown export and fidelity report treat attachments as supported; missing keys are flagged');
+  console.log('PASS: Markdown export and fidelity report preserve attachment links and disclose loss');
 
   fixture.reset();
   const blocks = fixture.docs.get(docId).getMap('blocks');

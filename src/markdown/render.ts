@@ -610,6 +610,8 @@ function renderBlock(
         addWarning(state, `Attachment block '${blockId}' had an unsafe source URL and was skipped.`);
         return { lines: [], isList: false };
       }
+      state.unsupportedCount += 1;
+      addWarning(state, `Attachment block '${blockId}' was exported as a link. Markdown re-import creates a bookmark and loses attachment metadata.`);
       return { lines: [markdownLink], isList: false };
     }
 
