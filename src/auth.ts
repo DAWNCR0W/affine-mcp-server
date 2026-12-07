@@ -38,13 +38,13 @@ function assertNoCRLF(value: string, label: string): void {
 }
 
 /**
- * Drop authentication headers a sign-in must never carry — it establishes the
- * session cookie itself, so any inherited `Authorization`/`Cookie` is stale.
+ * Sign-in owns its JSON request framing and establishes a fresh session cookie.
  */
 function sanitizeSignInHeaders(headers?: Record<string, string>): Record<string, string> {
   if (!headers) return {};
   return Object.fromEntries(
-    Object.entries(headers).filter(([name]) => !/^(authorization|cookie)$/i.test(name)),
+    Object.entries(headers).filter(([name]) =>
+      !/^(authorization|cookie|content-type|content-length|transfer-encoding)$/i.test(name)),
   );
 }
 

@@ -696,6 +696,19 @@ try {
     ref("synthetic-legacy-reference"),
     { insert: "after\n", attributes: externalLink },
   ]);
+  assert.deepEqual((await call("find_blocks", { docId: searchDocId, query: "before after" })).blocks
+    .map(block => [block.id, block.snippet]), [["legacy-text", "Before after\n"]]);
+  assert.deepEqual((await call("find_blocks", { docId: searchDocId, linkedPageId: "synthetic-legacy-reference" })).blocks
+    .map(block => block.id), ["legacy-text"]);
+  addSearchBlock("legacy-clear", "affine:paragraph", "text", []);
+  const legacyClear = searchBlocks.get("legacy-clear");
+  const legacyClearDeltas = [{ insert: "Replace me", attributes: { italic: true } }];
+  legacyClear.set("prop:text", legacyClearDeltas);
+  const clearedLegacyText = await call("update_block", { docId: searchDocId, blockId: "legacy-clear", text: "" });
+  assert.equal(clearedLegacyText.updated, true);
+  assert.equal(clearedLegacyText.previous.text, "Replace me");
+  assert.deepEqual(clearedLegacyText.previous.deltas, legacyClearDeltas);
+  assert.equal(legacyClear.get("prop:text").toString(), "");
   await call("edit_block_text", {
     docId: searchDocId, blockId: "legacy-text",
     edits: [{ old_str: "Before", new_str: "Updated" }],

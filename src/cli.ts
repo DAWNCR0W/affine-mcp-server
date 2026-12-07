@@ -274,6 +274,7 @@ async function gql(
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      redirect: "manual",
       signal,
     }),
     { label: "Request", timeoutMs: CLI_FETCH_TIMEOUT_MS },

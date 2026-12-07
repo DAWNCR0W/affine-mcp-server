@@ -36,10 +36,12 @@ function sse(response, message, headers = {}) {
 
 async function startServer() {
   const requests = [];
+  const protocolVersions = [];
   let deleteCount = 0;
   const server = createServer(async (request, response) => {
     const authorization = request.headers.authorization;
     assert.equal(authorization, `Bearer ${TOKEN}`, "proxy must keep the bearer token in the HTTP boundary");
+    protocolVersions.push(request.headers["mcp-protocol-version"]);
 
     if (request.method === "DELETE") {
       assert.equal(request.headers["mcp-session-id"], SESSION_ID, "proxy must close its own HTTP session");
@@ -85,6 +87,7 @@ async function startServer() {
   return {
     endpoint: `http://127.0.0.1:${address.port}/mcp`,
     requests,
+    protocolVersions,
     deleteCount: () => deleteCount,
     close: () => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };
@@ -147,6 +150,8 @@ async function main() {
     const [exitCode] = await once(child, "exit");
     assert.equal(exitCode, 0, `proxy exit: ${stderr}`);
     assert.equal(stub.deleteCount(), 1, "proxy must delete its HTTP MCP session on stdio EOF");
+    assert.deepEqual(stub.protocolVersions, [undefined, "2025-03-26", "2025-03-26", "2025-03-26"],
+      "proxy must use the negotiated protocol version for each subsequent request including DELETE");
     assert.deepEqual(
       stub.requests.map((message) => message.method),
       ["initialize", "notifications/initialized", "tools/list"],

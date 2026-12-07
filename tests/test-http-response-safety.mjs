@@ -2,7 +2,10 @@
 import "./require-destructive-test-safety.mjs";
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { fetch as undiciFetch } from "undici";
 import nodeFetch from "node-fetch";
@@ -28,11 +31,32 @@ function parseToolResult(result) {
 }
 
 async function startResponseServer() {
+  let redirectedRequests = 0;
   const server = createServer(async (request, response) => {
     for await (const _chunk of request) {
       // Consume request bodies so multipart callers can finish cleanly.
     }
 
+    if (request.url === "/redirect") {
+      response.writeHead(307, { Location: "/redirected-graphql" }).end();
+      return;
+    }
+    if (request.url === "/redirected-graphql") {
+      redirectedRequests += 1;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: { currentUser: { name: "Fixture", email: "user@example.test" }, workspaces: [] } }));
+      return;
+    }
+    if (request.url === "/workspace-redirect") {
+      response.writeHead(303, { Location: "/redirected-graphql" }).end();
+      return;
+    }
+    if (request.url === "/workspace-empty-errors" || request.url === "/workspace-invalid-errors") {
+      const errors = request.url === "/workspace-empty-errors" ? [] : [{ message: " " }];
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: { createWorkspace: { id: "fixture-workspace" } }, errors }));
+      return;
+    }
     if (request.url === "/ok") {
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end('{"ok":true}');
@@ -74,6 +98,7 @@ async function startResponseServer() {
   const address = server.address();
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
+    redirectedRequests: () => redirectedRequests,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -142,18 +167,59 @@ async function testCallersRejectDeclaredOversize(baseUrl) {
       };
     },
   };
-  registerWorkspaceTools(registry, gql);
-  const result = await registry.tools.get("create_workspace")({ name: "Response Safety" });
+  let initializationAttempts = 0;
+  registerWorkspaceTools(registry, gql, {
+    async connectWorkspaceSocket() {
+      initializationAttempts += 1;
+      throw new Error("Fixture realtime service unavailable");
+    },
+  });
+  const create = () => registry.tools.get("create_workspace")({ name: "Response Safety" });
+  const result = await create();
   const payload = parseToolResult(result);
   assert.equal(result.isError, true);
   assert.match(payload.error, /Workspace creation request response declared 16777217 bytes/);
+
+  gql.endpoint = `${baseUrl}/workspace-redirect`;
+  const redirected = await create();
+  assert.equal(redirected.isError, true);
+  assert.match(parseToolResult(redirected).error, /HTTP 303 redirect/);
+
+  gql.endpoint = `${baseUrl}/workspace-invalid-errors`;
+  const malformed = await create();
+  assert.equal(malformed.isError, true);
+  assert.match(parseToolResult(malformed).error, /invalid GraphQL errors/);
+  assert.equal(initializationAttempts, 0, "redirected and malformed responses cannot trigger workspace sync");
+
+  gql.endpoint = `${baseUrl}/workspace-empty-errors`;
+  const created = await create();
+  assert.notEqual(created.isError, true);
+  assert.equal(parseToolResult(created).workspaceId, "fixture-workspace");
+  assert.equal(initializationAttempts, 1, "an empty GraphQL errors array permits workspace sync");
 }
 
 const server = await startResponseServer();
 try {
+  const client = new GraphQLClient({ endpoint: `${server.baseUrl}/redirect` });
+  await assert.rejects(client.request("query { __typename }"), /GraphQL endpoint returned redirect 307/);
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [fileURLToPath(new URL("../dist/index.js", import.meta.url)), "status", "--json"], {
+      timeout: 5_000,
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: `/tmp/affine-mcp-http-response-${process.pid}`,
+        AFFINE_BASE_URL: server.baseUrl,
+        AFFINE_GRAPHQL_PATH: "/redirect",
+        AFFINE_API_TOKEN: "example-test-token",
+      },
+    }),
+    (error) => error.code === 1 && /HTTP 307/.test(error.stderr),
+  );
+  assert.equal(server.redirectedRequests(), 0, "runtime and CLI must use the configured endpoint");
   await testSharedReader(server.baseUrl, undiciFetch, "Undici request");
   await testSharedReader(server.baseUrl, nodeFetch, "node-fetch request");
   await testCallersRejectDeclaredOversize(server.baseUrl);
+  assert.equal(server.redirectedRequests(), 0, "workspace creation must use the configured endpoint");
 } finally {
   await server.close();
 }

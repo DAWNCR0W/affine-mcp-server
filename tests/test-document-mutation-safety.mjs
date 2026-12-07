@@ -617,6 +617,19 @@ for (const permanentError of [
   assert.deepEqual(firstPage.edges[0].node.tags, ["important"]);
   assert.equal(firstPage.pageInfo.hasNextPage, true);
 
+  const malformedDates = buildWorkspaceListDocsFallbackConnection(
+    "workspace-1",
+    [
+      { ...pages[0], createdAt: 8_640_000_000_000_001, updatedAt: Infinity },
+      { ...pages[1], createdAt: 8_640_000_000_000_000, updatedAt: 0 },
+    ],
+    { first: 2 },
+  );
+  assert.deepEqual(malformedDates.edges.map(({ node }) => [node.createdAt, node.updatedAt]), [
+    [null, null],
+    [new Date(8_640_000_000_000_000).toISOString(), null],
+  ]);
+
   const secondPage = buildWorkspaceListDocsFallbackConnection("workspace-1", pages, {
     first: 5,
     after: firstPage.pageInfo.endCursor,

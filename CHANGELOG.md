@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - Update locked `cross-spawn` to 7.1.2 and pin the `ws` dependency of `engine.io-client` to 8.23.1 for source and Docker builds. See [npm dependency overrides](SECURITY.md#npm-dependency-overrides) for installs managed by another npm project.
 
+### Fixed
+- Read deep documents and cyclic workspace hierarchies safely. Keep self-linked orphans visible, skip confirmed dangling links during move validation, and clean up duplicate metadata for deleted documents.
+- Preserve legacy rich text and table cells during edits. Clean up canvas membership on deletion and Markdown replacement, prevent frame and group cycles, and measure nested groups when fitting a frame. Keep canvas notes readable when their nested preview exceeds the response depth limit.
+- Preserve native template embeds, membership, tags, and literal variable values. Honor an explicitly empty semantic section list.
+- Reject ambiguous database column names and invalid numeric or date cells. Preserve special column names in results and skip writes for empty row edits.
+- Save workspace blueprints in one update, prevent folder cycles, and evaluate collection rules without loading content for metadata-only predicates.
+- Honor comment offsets, keep notification response fields consistent with their schemas, and reject malformed attachment and collaboration acknowledgements.
+- Preserve configured login headers, return a clear authentication error for an empty current user, and keep legacy SSE sessions active while tools run. Forward the negotiated MCP protocol version through the stdio HTTP bridge.
+
 ## [3.17.1] - 2026-12-07
 
 ### Fixed

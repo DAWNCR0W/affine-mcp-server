@@ -226,6 +226,7 @@ export class GraphQLClient {
         method: "POST",
         headers,
         body: JSON.stringify({ query, variables }),
+        redirect: "manual",
         signal,
       }),
       { label: "GraphQL request", timeoutMs: GQL_FETCH_TIMEOUT_MS },

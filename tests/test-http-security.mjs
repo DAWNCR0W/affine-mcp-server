@@ -294,7 +294,10 @@ async function testRemoteBindPolicy() {
     "Refusing to bind the HTTP MCP server to non-loopback host",
   );
 
-  const local = await startHealthyServer();
+  const local = await startHealthyServer({
+    AFFINE_MCP_HTTP_ALLOWED_ORIGINS: "",
+    AFFINE_MCP_HTTP_ALLOW_ALL_ORIGINS: "false",
+  });
   try {
     const health = await fetch(`${local.baseUrl}/healthz`);
     assertEqual(health.status, 200, "local unauthenticated health status");
@@ -303,6 +306,21 @@ async function testRemoteBindPolicy() {
     const mcp = await fetch(`${local.baseUrl}/mcp`);
     assertEqual(mcp.status, 400, "local unauthenticated MCP reaches protocol handler");
     assertEqual((await readJson(mcp)).jsonrpc, "2.0", "local MCP protocol response");
+
+    for (const origin of ["http://127.0.0.1:8080", "http://[::1]:8080"]) {
+      const preflight = await fetch(`${local.baseUrl}/mcp`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "content-type,mcp-session-id,mcp-protocol-version",
+        },
+      });
+      assertEqual(preflight.status, 204, `loopback preflight for ${origin}`);
+      assertEqual(preflight.headers.get("access-control-allow-origin"), origin, "loopback CORS origin");
+      const headers = preflight.headers.get("access-control-allow-headers")?.toLowerCase().split(/\s*,\s*/);
+      assert(headers?.includes("mcp-protocol-version"), "preflight should allow the MCP protocol version");
+    }
   } finally {
     await local.close();
   }

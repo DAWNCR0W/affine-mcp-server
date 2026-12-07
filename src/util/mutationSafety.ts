@@ -13,8 +13,8 @@ export interface DocumentMoveOutcome {
 }
 
 export interface SafeDocumentMoveDependencies {
-  assertResourcesExist: () => Promise<void>;
-  wouldCreateCycle: () => Promise<boolean>;
+  assertResourcesExist: () => Promise<ReadonlySet<string>>;
+  wouldCreateCycle: (registeredDocs: ReadonlySet<string>) => Promise<boolean>;
   isLinkedToNewParent: () => Promise<boolean>;
   addToNewParent: () => Promise<void>;
   removeFromOldParent: () => Promise<boolean | "unverified">;
@@ -62,7 +62,7 @@ export async function executeSafeDocumentMove(
     throw new Error("A document cannot be moved under itself.");
   }
 
-  await dependencies.assertResourcesExist();
+  const registeredDocs = await dependencies.assertResourcesExist();
 
   if (input.fromParentDocId === input.toParentDocId) {
     const linkedToNewParent = await dependencies.isLinkedToNewParent();
@@ -80,7 +80,7 @@ export async function executeSafeDocumentMove(
     };
   }
 
-  if (await dependencies.wouldCreateCycle()) {
+  if (await dependencies.wouldCreateCycle(registeredDocs)) {
     throw new Error(
       `Moving document "${input.docId}" under "${input.toParentDocId}" would create a document cycle.`,
     );

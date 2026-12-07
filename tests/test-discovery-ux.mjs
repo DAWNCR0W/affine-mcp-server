@@ -14,6 +14,8 @@ process.env.AFFINE_WS_ACK_TIMEOUT_MS = "1000";
 const { registerDocTools } = await import("../dist/tools/docs.js");
 const { registerWorkspaceTools } = await import("../dist/tools/workspaces.js");
 const { registerPropertyTools } = await import("../dist/tools/properties.js");
+const { registerOrganizeTools } = await import("../dist/tools/organize.js");
+const { buildMultipartHeaders } = await import("../dist/util/multipart.js");
 
 class ToolRegistry {
   tools = new Map();
@@ -65,6 +67,26 @@ function encodePropertyRecords(records) {
   } finally { doc.destroy(); }
 }
 
+function encodeDocBlocks(entries) {
+  const doc = new Y.Doc();
+  try {
+    const blocks = doc.getMap("blocks");
+    doc.transact(() => {
+      for (const [id, { flavour = "affine:paragraph", children, parentId, pageId, text }] of entries) {
+        const block = new Y.Map();
+        block.set("sys:id", id);
+        block.set("sys:flavour", flavour);
+        block.set("sys:parent", parentId ?? null);
+        if (children) block.set("sys:children", Y.Array.from(children));
+        if (pageId) block.set("prop:pageId", pageId);
+        if (text !== undefined) block.set("prop:text", text);
+        blocks.set(id, block);
+      }
+    });
+    return Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+  } finally { doc.destroy(); }
+}
+
 function readPropertyRecords(snapshot) {
   const doc = new Y.Doc();
   try {
@@ -76,6 +98,8 @@ function readPropertyRecords(snapshot) {
 async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapshot } = {}) {
   let currentRootSnapshot = rootSnapshot;
   const documentSnapshots = new Map();
+  const documentLoadErrors = new Map();
+  const documentLoads = [];
   let pushMode = "success";
   let pushSnapshotOverride;
   let pushCount = 0;
@@ -137,6 +161,12 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
       }
       if (event !== "space:load-doc") return;
 
+      documentLoads.push(payload.docId);
+      const readError = documentLoadErrors.get(payload.docId);
+      if (readError) {
+        socket.send(`43${ackId}${JSON.stringify([{ error: readError }])}`);
+        return;
+      }
       const snapshot = payload.docId === workspaceId
         ? currentRootSnapshot
         : documentSnapshots.get(payload.docId);
@@ -168,14 +198,20 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
   const registry = new ToolRegistry();
   registerDocTools(registry, gql, { workspaceId });
   registerPropertyTools(registry, gql, { workspaceId });
+  registerOrganizeTools(registry, gql, { workspaceId });
 
   return {
     registry,
+    documentLoads,
     setRootSnapshot(snapshot) {
       currentRootSnapshot = snapshot;
     },
     setDocumentSnapshot(docId, snapshot) {
       documentSnapshots.set(docId, snapshot);
+    },
+    setDocumentLoadError(docId, error) {
+      if (error) documentLoadErrors.set(docId, error);
+      else documentLoadErrors.delete(docId);
     },
     documentSnapshot(docId) {
       return documentSnapshots.get(docId);
@@ -230,7 +266,7 @@ async function testMissingAndEmptyWorkspaceRoots() {
       ["list_docs_by_tag", { workspaceId: "workspace-ux", tag: "urgent" }, result => result.totalDocs === 0 && result.docs.length === 0],
       ["list_workspace_tree", { workspaceId: "workspace-ux" }, result => result.totalDocs === 0 && result.tree.length === 0],
       ["get_orphan_docs", { workspaceId: "workspace-ux" }, result => result.count === 0 && result.orphans.length === 0],
-      ["list_children", { workspaceId: "workspace-ux", docId: "doc-1" }, result => result.children.length === 0],
+      ["list_children", { workspaceId: "workspace-ux", docId: "doc-1" }, result => result.count === 0 && result.children.length === 0],
     ];
     for (const [name, args, isEmpty] of emptyResults) {
       const result = parseResult(await fixture.registry.tools.get(name).handler(args));
@@ -258,6 +294,186 @@ async function testUpdateDocTitleRejectsMissingDoc() {
   } finally {
     await fixture.close();
   }
+}
+
+async function testWorkspaceTreeCyclesAndLimits() {
+  const links = new Map([
+    ["root", ["left", "right"]],
+    ["left", ["right"]],
+    ["right", ["left"]],
+    ["self", ["self"]],
+    ["closed-first", ["closed-second"]],
+    ["closed-second", ["closed-first"]],
+  ]);
+  const pages = ids => [...ids].map(id => ({ id, title: id }));
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot(pages(links.keys())) });
+  const setLinks = (id, targets) => fixture.setDocumentSnapshot(id, encodeDocBlocks(
+    targets.map((pageId, index) => [`embed-${index}`, { flavour: "affine:embed-linked-doc", pageId }]),
+  ));
+
+  try {
+    for (const [id, targets] of links) setLinks(id, targets);
+    const list = fixture.registry.tools.get("list_workspace_tree").handler;
+    const tree = parseResult(await list({ depth: 20 }));
+    assert.equal(tree.totalDocs, 6);
+    assert.equal(tree.rootCount, 3);
+    assert.equal(tree.truncated, undefined);
+    assert.deepEqual(tree.tree.map(node => node.docId), ["root", "self", "closed-first"]);
+    const [root, self, closed] = tree.tree;
+    assert.deepEqual(root.children.map(node => node.docId), ["left", "right"]);
+    assert.equal(root.children[0].children[0].docId, "right");
+    assert.deepEqual(root.children[0].children[0].children, []);
+    assert.deepEqual(self.children, []);
+    assert.equal(closed.children[0].docId, "closed-second");
+    assert.deepEqual(closed.children[0].children, []);
+    const orphans = parseResult(await fixture.registry.tools.get("get_orphan_docs").handler({}));
+    assert.deepEqual(orphans.orphans.map(node => node.docId), ["root", "self"]);
+
+    const layers = Array.from({ length: 13 }, (_, index) => [`layer-${index}-left`, `layer-${index}-right`]);
+    fixture.setRootSnapshot(encodeWorkspaceRoot(pages(["root", ...layers.flat()])));
+    setLinks("root", layers[0]);
+    layers.forEach((layer, index) => {
+      for (const id of layer) setLinks(id, layers[index + 1] ?? []);
+    });
+    const bounded = parseResult(await list({ depth: 20 }));
+    assert.equal(bounded.truncated, true);
+    const pending = [...bounded.tree];
+    let nodes = 0;
+    while (pending.length) {
+      const node = pending.pop();
+      nodes++;
+      pending.push(...node.children);
+    }
+    assert.equal(nodes, 10_000);
+    assert.equal(bounded.totalDocs, 27);
+  } finally { await fixture.close(); }
+}
+
+async function testReadDocIterationAndParents() {
+  const fixture = await createRealtimeFixture({
+    rootSnapshot: encodeWorkspaceRoot([{ id: "doc-1", title: "Blocks" }]),
+  });
+  try {
+    const read = fixture.registry.tools.get("read_doc").handler;
+    fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
+      ["page", { flavour: "affine:page", children: ["note"] }],
+      ["note", { flavour: "affine:note", children: [["first", "second"], "explicit"] }],
+      ["second", { children: [["shared"]] }],
+      ["first", { children: ["shared", "explicit"] }],
+      ["shared", {}],
+      ["explicit", { parentId: "second" }],
+      ["orphan", {}],
+    ]));
+    const result = parseResult(await read({ docId: "doc-1" }));
+    assert.deepEqual(result.blocks.map(block => [block.id, block.parentId]), [
+      ["page", null], ["note", "page"], ["first", "note"], ["shared", "second"],
+      ["explicit", "second"], ["second", "note"], ["orphan", null],
+    ]);
+    const tail = parseResult(await read({ docId: "doc-1", tail: 2 }));
+    assert.deepEqual(tail.blocks.map(block => block.id), ["shared", "explicit", "second", "orphan"]);
+
+    const chainLength = 8_000;
+    fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
+      ["page", { flavour: "affine:page", children: ["note"] }],
+      ["note", { flavour: "affine:note", children: ["0"] }],
+      ...Array.from({ length: chainLength }, (_, index) => [
+        String(index), { children: index + 1 < chainLength ? [String(index + 1)] : [] },
+      ]),
+    ]));
+    const limited = parseResult(await read({ docId: "doc-1", limit: 1 }));
+    assert.equal(limited.totalBlockCount, chainLength + 2);
+    assert.deepEqual(limited.blocks.map(block => [block.id, block.parentId]), [["0", "note"]]);
+  } finally { await fixture.close(); }
+}
+
+async function testMoveDocWithDanglingLinks() {
+  const workspace = ids => encodeWorkspaceRoot(ids.map(id => ({ id, title: id })));
+  const linkedTo = pageId => encodeDocBlocks([
+    ["embed", { flavour: "affine:embed-linked-doc", pageId }],
+  ]);
+  const fixture = await createRealtimeFixture({ rootSnapshot: workspace(["moving", "destination"]) });
+  const missing = { name: "DOC_NOT_FOUND", message: "Document was not found." };
+  fixture.setDocumentSnapshot("moving", linkedTo("descendant"));
+  fixture.setDocumentSnapshot("destination", linkedTo("moving"));
+
+  try {
+    const move = fixture.registry.tools.get("move_doc").handler;
+    const args = { docId: "moving", toParentDocId: "destination" };
+    fixture.setDocumentLoadError("descendant", missing);
+    const result = parseResult(await move(args));
+    assert.equal(result.status, "linked");
+    assert.equal(result.addedToNewParent, false);
+
+    fixture.setRootSnapshot(workspace(["moving", "destination", "descendant"]));
+    await assert.rejects(move(args), /Document descendant was not found/, "registered missing doc must not be skipped");
+    fixture.setRootSnapshot(workspace(["moving", "destination"]));
+
+    fixture.setDocumentLoadError("descendant", { name: "ACCESS_DENIED", message: "Permission denied." });
+    await assert.rejects(move(args), /Permission denied/, "denied reads must not be skipped");
+    fixture.setDocumentLoadError("descendant", null);
+    await assert.rejects(move(args), /Document descendant was not found/, "ambiguous empty reads must not be skipped");
+
+    fixture.setDocumentSnapshot("descendant", linkedTo("destination"));
+    await assert.rejects(move(args), /would create a document cycle/, "existing unregistered descendants still participate in cycle checks");
+    assert.equal(fixture.pushCount, 0);
+
+    const reference = pageId => ({ type: "LinkedPage", pageId });
+    const inlineLink = pageId => [{ insert: " ", attributes: { reference: reference(pageId) } }];
+    fixture.setRootSnapshot(workspace(["moving", "destination", "source"]));
+    fixture.setDocumentSnapshot("moving", encodeDocBlocks([["paragraph", { text: inlineLink("destination") }]]));
+    await assert.rejects(move(args), /would create a document cycle/, "legacy inline references participate in cycle checks");
+    assert.equal(fixture.pushCount, 0);
+
+    fixture.setDocumentSnapshot("moving", encodeDocBlocks([]));
+    const destinationSnapshot = encodeDocBlocks([["paragraph", { text: inlineLink("moving") }]]);
+    fixture.setDocumentSnapshot("destination", destinationSnapshot);
+    fixture.setDocumentSnapshot("source", encodeDocBlocks([
+      ["paragraph", { text: [
+        { insert: "Leading " },
+        ...inlineLink("moving"),
+        { insert: "Kept label", attributes: { reference: reference("moving"), bold: true } },
+        ...inlineLink("another"),
+      ] }],
+      ["single-delta", { text: inlineLink("moving")[0] }],
+    ]));
+    const moved = parseResult(await move({ ...args, fromParentDocId: "source" }));
+    assert.equal(moved.addedToNewParent, false, "existing legacy destination references prevent duplicate links");
+    assert.equal(moved.removedFromParent, true);
+    const saved = new Y.Doc();
+    try {
+      Y.applyUpdate(saved, Buffer.from(fixture.documentSnapshot("source"), "base64"));
+      const blocks = saved.getMap("blocks");
+      assert.deepEqual(blocks.get("paragraph").get("prop:text"), [
+        { insert: "Leading " },
+        { insert: "Kept label", attributes: { bold: true } },
+        ...inlineLink("another"),
+      ]);
+      assert.equal(blocks.get("single-delta").get("prop:text"), "");
+    } finally { saved.destroy(); }
+    assert.equal(fixture.documentSnapshot("destination"), destinationSnapshot);
+  } finally { await fixture.close(); }
+}
+
+async function testMarkdownReplacementRejectsRootReferences() {
+  const fixture = await createRealtimeFixture({
+    rootSnapshot: encodeWorkspaceRoot([{ id: "doc-1", title: "Blocked replacement" }]),
+  });
+  try {
+    const replace = fixture.registry.tools.get("replace_doc_with_markdown").handler;
+    for (const target of ["page", "surface", "note", "other-note"]) {
+      const snapshot = encodeDocBlocks([
+        ["page", { flavour: "affine:page", children: ["note", "other-note", "surface"] }],
+        ["note", { flavour: "affine:note", children: ["paragraph"] }],
+        ["paragraph", { text: "Before replacement", children: [target] }],
+        ["other-note", { flavour: "affine:note" }],
+        ["surface", { flavour: "affine:surface" }],
+      ]);
+      fixture.setDocumentSnapshot("doc-1", snapshot);
+      await assert.rejects(replace({ docId: "doc-1", markdown: "", allowEmpty: true }), /descendants reference a document root or note/);
+      assert.equal(fixture.documentSnapshot("doc-1"), snapshot);
+    }
+    assert.equal(fixture.pushCount, 0);
+  } finally { await fixture.close(); }
 }
 
 async function testDocPropertyToolsRejectMissingDoc() {
@@ -304,6 +520,152 @@ async function testCheckboxPropertyRejectsUnrecognizedValues() {
       /checkbox property requires true or false, got "on"/,
       "an unrecognized checkbox value must not be stored as false",
     );
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function testCustomPropertyRecordIdentity() {
+  const docId = "doc-1";
+  const fixture = await createRealtimeFixture({
+    rootSnapshot: encodeWorkspaceRoot([{ id: docId, title: "Task" }]),
+  });
+  const propertiesId = "db$workspace-ux$docProperties";
+  const definitionsId = "db$workspace-ux$docCustomPropertyInfo";
+  const call = (name, args) => fixture.registry.tools.get(name).handler(args);
+  fixture.setDocumentSnapshot(definitionsId, encodePropertyRecords({
+    "legacy-key": { id: "amount-id", name: "Amount", type: "number", index: "a0Z" },
+    "later-id": { id: "later-id", name: "Later", type: "text", index: "a0a" },
+  }));
+  try {
+    for (const value of ["", " \t"]) {
+      await assert.rejects(call("set_doc_property", { docId, property: "Amount", value }),
+        /number property requires a numeric value/);
+    }
+    for (const [record, expectedError] of [
+      [{ id: "another-doc", "custom:amount-id": "2" }, /conflicting id property/],
+      [{ id: docId, "custom:amount-id": "2", "$$DELETED": true }, /deleted properties record/],
+    ]) {
+      const snapshot = encodePropertyRecords({ [docId]: record });
+      fixture.setDocumentSnapshot(propertiesId, snapshot);
+      await assert.rejects(call("set_doc_property", { docId, property: "Amount", value: 3 }), expectedError);
+      await assert.rejects(call("clear_doc_property", { docId, property: "Amount" }), expectedError);
+      assert.equal(fixture.documentSnapshot(propertiesId), snapshot);
+    }
+    const listed = parseResult(await call("list_doc_properties", { docId }));
+    assert.deepEqual(listed.definitions.map(definition => definition.id), ["amount-id", "later-id"]);
+    assert.ok(listed.definitions.every(definition => !Object.hasOwn(definition, "key")));
+    assert.ok(listed.properties.every(row => row.set === false && row.value === null));
+    assert.equal(fixture.pushCount, 0, "invalid edits and reads leave the property records untouched");
+
+    const deleted = parseResult(await call("delete_custom_property", { property: "Amount" }));
+    assert.equal(deleted.propertyId, "amount-id");
+    const stored = readPropertyRecords(fixture.documentSnapshot(definitionsId));
+    assert.equal(stored["legacy-key"].isDeleted, true);
+    assert.equal(stored["amount-id"], undefined);
+    assert.deepEqual(parseResult(await call("list_doc_properties", { docId })).definitions.map(definition => definition.id), ["later-id"]);
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function testTemplateVariablesTagsAndCanvasOwnership() {
+  const fixture = await createRealtimeFixture({ rootSnapshot: emptyWorkspaceRoot() });
+  const call = async (name, args) => parseResult(await fixture.registry.tools.get(name).handler(args));
+  try {
+    const source = await call("create_doc", {
+      title: "Template",
+      content: "Hello {{name}} and {{constructor}}.",
+    });
+    fixture.setRootSnapshot(encodeWorkspaceRoot([{ id: source.docId, title: "Template", tags: ["template-tag"] }]));
+    const document = new Y.Doc();
+    try {
+      Y.applyUpdate(document, Buffer.from(fixture.documentSnapshot(source.docId), "base64"));
+      const blocks = document.getMap("blocks");
+      const blockByFlavour = (all, flavour) => [...all.values()].find(block => block.get("sys:flavour") === flavour);
+      const page = blockByFlavour(blocks, "affine:page");
+      const noteId = blockByFlavour(blocks, "affine:note").get("sys:id");
+      const surface = blockByFlavour(blocks, "affine:surface");
+      const sourceText = blockByFlavour(blocks, "affine:paragraph").get("prop:text");
+      sourceText.insertEmbed(sourceText.length, { referencedBlockId: noteId }, { bold: true });
+      surface.get("prop:elements").get("value").set("group-source", new Y.Map([
+        ["id", "group-source"],
+        ["type", "group"],
+        ["children", new Y.Map([[noteId, true]])],
+      ]));
+      blocks.set("frame-source", new Y.Map([
+        ["sys:id", "frame-source"],
+        ["sys:flavour", "affine:frame"],
+        ["prop:childElementIds", new Y.Map([[noteId, true], ["group-source", true]])],
+      ]));
+      surface.get("sys:children").push(["frame-source"]);
+      fixture.setDocumentSnapshot(source.docId, Buffer.from(Y.encodeStateAsUpdate(document)).toString("base64"));
+      assert.equal((await call("inspect_template_structure", { templateDocId: source.docId })).nativeCloneSupported, true);
+      const native = await call("instantiate_template_native", {
+        templateDocId: source.docId,
+        variables: { name: "$&" },
+        preserveTags: false,
+      });
+      assert.equal(native.mode, "native");
+      assert.ok(native.unresolvedVariables.includes("{{constructor}}"));
+      assert.match((await call("read_doc", { docId: native.docId })).plainText, /Hello \$& and \{\{constructor\}\}\./);
+      const cloneDoc = new Y.Doc();
+      try {
+        Y.applyUpdate(cloneDoc, Buffer.from(fixture.documentSnapshot(native.docId), "base64"));
+        const clonedBlocks = cloneDoc.getMap("blocks");
+        const clonedNoteId = blockByFlavour(clonedBlocks, "affine:note").get("sys:id");
+        const clonedFrame = blockByFlavour(clonedBlocks, "affine:frame");
+        const clonedGroup = blockByFlavour(clonedBlocks, "affine:surface")
+          .get("prop:elements").get("value").get("group-source");
+        assert.notEqual(clonedNoteId, noteId);
+        assert.deepEqual(clonedFrame.get("prop:childElementIds").toJSON(), { [clonedNoteId]: true, "group-source": true });
+        assert.deepEqual(clonedGroup.get("children").toJSON(), { [clonedNoteId]: true });
+        const clonedText = blockByFlavour(clonedBlocks, "affine:paragraph").get("prop:text");
+        assert.deepEqual(clonedText.toDelta().at(-1), {
+          insert: { referencedBlockId: clonedNoteId },
+          attributes: { bold: true },
+        });
+      } finally {
+        cloneDoc.destroy();
+      }
+      page.set("prop:opaque", new Uint8Array([1, 2]));
+      fixture.setDocumentSnapshot(source.docId, Buffer.from(Y.encodeStateAsUpdate(document)).toString("base64"));
+    } finally {
+      document.destroy();
+    }
+    assert.equal((await call("inspect_template_structure", { templateDocId: source.docId })).nativeCloneSupported, false);
+    for (const preserveTags of [true, false]) {
+      const clone = await call("instantiate_template_native", {
+        templateDocId: source.docId,
+        variables: { name: "$&", constructor: "Account" },
+        preserveTags,
+      });
+      assert.equal(clone.mode, "markdown_fallback");
+      assert.deepEqual(clone.unfilledVariables, []);
+      assert.deepEqual(clone.preservedTags, preserveTags ? ["template-tag"] : []);
+      const content = await call("read_doc", { docId: clone.docId });
+      assert.match(content.plainText, /Hello \$& and Account\./);
+      assert.deepEqual(content.tags, preserveTags ? ["template-tag"] : []);
+    }
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function testSemanticPageExplicitlyEmptySections() {
+  const fixture = await createRealtimeFixture({ rootSnapshot: emptyWorkspaceRoot() });
+  const call = async (name, args) => parseResult(await fixture.registry.tools.get(name).handler(args));
+  try {
+    const blank = await call("create_semantic_page", { title: "Blank page", sections: [] });
+    assert.equal(blank.sectionCount, 0);
+    assert.deepEqual(blank.sectionHeadingIds, []);
+    assert.ok(fixture.documentSnapshot(blank.docId), "the page content was stored");
+    const content = await call("read_doc", { docId: blank.docId });
+    assert.equal(content.title, "Blank page");
+    assert.ok(content.blocks.every(block => block.type !== "h2"));
+
+    const defaults = await call("create_semantic_page", { pageType: "meeting_notes" });
+    assert.equal(defaults.sectionCount, 4);
   } finally {
     await fixture.close();
   }
@@ -496,11 +858,45 @@ async function testSearchContinuationAndBrowserUrls() {
   }
 }
 
+async function testDiscoveryWithMalformedWorkspaceTimestamps() {
+  const boundary = 8_640_000_000_000_000;
+  const pages = [
+    { id: "invalid-update", title: "Task", createDate: 1000, updatedDate: boundary + 1 },
+    { id: "invalid-dates", title: "Task", createDate: -boundary - 1, updatedDate: Infinity },
+    { id: "boundary", title: "Task", createDate: boundary, updatedDate: NaN },
+  ];
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot(pages) });
+  try {
+    const workspaceId = "workspace-ux";
+    const search = fixture.registry.tools.get("search_docs").handler;
+    const result = parseResult(await search({ workspaceId, query: "Task", sortBy: "updatedAt" }));
+    assert.deepEqual(result.results.map(({ docId, updatedAt }) => [docId, updatedAt]), [
+      ["boundary", new Date(boundary).toISOString()],
+      ["invalid-update", new Date(1000).toISOString()],
+      ["invalid-dates", null],
+    ]);
+
+    const find = fixture.registry.tools.get("find_doc_by_title").handler;
+    const exact = parseResult(await find({ workspaceId, title: "Task" }));
+    assert.deepEqual(exact.matches.map(({ id, createdAt, updatedAt }) => [id, createdAt, updatedAt]), [
+      ["invalid-update", new Date(1000).toISOString(), new Date(1000).toISOString()],
+      ["invalid-dates", null, null],
+      ["boundary", new Date(boundary).toISOString(), new Date(boundary).toISOString()],
+    ]);
+  } finally {
+    await fixture.close();
+  }
+}
+
 async function testPartialWorkspaceRecoveryReceipt() {
   let createRequests = 0;
   let currentUser = null;
+  let requestHeaders;
   const server = createServer(async (_request, response) => {
-    createRequests += 1;
+    if (_request.method === "POST") {
+      createRequests += 1;
+      requestHeaders = _request.headers;
+    }
     for await (const _chunk of _request) {
       // Consume the multipart request before returning the GraphQL result.
     }
@@ -532,7 +928,10 @@ async function testPartialWorkspaceRecoveryReceipt() {
       return { currentUser };
     },
     async getConnectionAuth() {
-      return { endpoint, cookie: "", bearer: "", headers: {} };
+      return {
+        endpoint, cookie: "", bearer: "",
+        headers: { "Content-Type": "application/json", "x-affine-version": "test-version" },
+      };
     },
   };
   const registry = new ToolRegistry();
@@ -544,6 +943,8 @@ async function testPartialWorkspaceRecoveryReceipt() {
     assert.equal(createRequests, 0, "identity lookup failure must not create a workspace");
     currentUser = { id: "workspace-creator" };
     const result = await registry.tools.get("create_workspace").handler({ name: "UX recovery" });
+    assert.match(requestHeaders["content-type"], /^multipart\/form-data; boundary=[^,]+$/);
+    assert.equal(requestHeaders["x-affine-version"], "test-version");
     const receipt = parseResult(result);
     assert.equal(result.isError, undefined, "partial workspace creation must remain an OK receipt");
     assert.equal(receipt.ok, true);
@@ -561,6 +962,139 @@ async function testPartialWorkspaceRecoveryReceipt() {
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
+}
+
+async function testCollectionRulesOnlyReadRequiredLegacyTitles() {
+  const workspaceId = "workspace-ux";
+  const fixture = await createRealtimeFixture({
+    rootSnapshot: encodeWorkspaceRoot([
+      { id: "canonical", title: "Current title", tags: ["Reviewed"] },
+      { id: "legacy", title: null, tags: ["Reviewed"] },
+      { id: "inaccessible", title: null, tags: ["Draft"] },
+      { id: "untitled", title: "", tags: ["Reviewed"] },
+    ]),
+  });
+  for (const id of ["canonical", "inaccessible", "untitled"]) {
+    fixture.setDocumentLoadError(id, { name: "ACCESS_DENIED", message: "Snapshot is unavailable" });
+  }
+  const legacyDoc = new Y.Doc();
+  legacyDoc.getMap("meta").set("title", "Legacy title");
+  fixture.setDocumentSnapshot("legacy", Buffer.from(Y.encodeStateAsUpdate(legacyDoc)).toString("base64"));
+  legacyDoc.destroy();
+
+  const call = async (name, input) => parseResult(await fixture.registry.tools.get(name).handler(input));
+  const tag = { field: "tag", operator: "equals", value: "Reviewed" };
+  const title = { field: "title", operator: "contains", value: "title" };
+  try {
+    const { id: collectionId } = await call("create_collection", { name: "Reviewed docs" });
+    const update = (match, filters) => call("update_collection_rules", { collectionId, rules: { match, filters } });
+
+    fixture.documentLoads.length = 0;
+    const byTagAndId = await update("all", [
+      tag, { field: "docId", operator: "in", value: ["canonical", "legacy"] },
+    ]);
+    assert.deepEqual(byTagAndId.allowList, ["canonical", "legacy"]);
+    assert.deepEqual(fixture.documentLoads, [workspaceId]);
+
+    fixture.documentLoads.length = 0;
+    assert.deepEqual((await update("all", [])).allowList, []);
+    assert.deepEqual(fixture.documentLoads, [workspaceId]);
+
+    fixture.documentLoads.length = 0;
+    assert.deepEqual((await update("all", [tag, title])).allowList, ["canonical", "legacy"]);
+    assert.deepEqual(fixture.documentLoads, [workspaceId, "legacy"]);
+
+    fixture.documentLoads.length = 0;
+    const inaccessibleId = { field: "docId", operator: "equals", value: "inaccessible" };
+    assert.deepEqual((await update("any", [inaccessibleId, tag, title])).allowList,
+      ["canonical", "legacy", "inaccessible", "untitled"]);
+    assert.deepEqual(fixture.documentLoads, [workspaceId]);
+
+    fixture.documentLoads.length = 0;
+    const beforeFailure = fixture.pushCount;
+    await assert.rejects(() => update("all", [title]), /snapshot is unavailable/i);
+    assert.deepEqual(fixture.documentLoads, [workspaceId, "legacy", "inaccessible"]);
+    assert.equal(fixture.pushCount, beforeFailure, "required but unavailable title must not partially change the allow-list");
+    const stored = await call("get_collection", { collectionId });
+    assert.deepEqual(stored.allowList, ["canonical", "legacy", "inaccessible", "untitled"]);
+  } finally { await fixture.close(); }
+}
+
+async function testTagMutationSurvivesUnavailableDocumentSnapshot() {
+  const fixture = await createRealtimeFixture({
+    rootSnapshot: encodeWorkspaceRoot([{ id: "doc-1", title: "Task" }]),
+  });
+  const args = { docId: "doc-1", tag: "Reviewed" };
+  const call = async (tool, input) => parseResult(await fixture.registry.tools.get(tool).handler(input));
+  fixture.setDocumentLoadError("doc-1", { name: "ACCESS_DENIED", message: "Snapshot is unavailable" });
+  try {
+    const added = await call("add_tag_to_doc", args);
+    assert.equal(added.added, true);
+    assert.equal(added.docMetaSynced, false);
+    assert.match(added.warning, /snapshot could not be read/);
+    assert.deepEqual(added.tags, ["Reviewed"]);
+    assert.equal((await call("list_docs_by_tag", { tag: args.tag })).docs[0].id, args.docId);
+
+    const removed = await call("remove_tag_from_doc", args);
+    assert.equal(removed.removed, true);
+    assert.equal(removed.docMetaSynced, false);
+    assert.match(removed.warning, /snapshot could not be read/);
+    assert.deepEqual(removed.tags, []);
+    assert.equal((await call("list_docs_by_tag", { tag: args.tag })).totalDocs, 0);
+    assert.equal(fixture.pushCount, 2);
+  } finally { await fixture.close(); }
+}
+
+async function testWorkspaceBlueprintCommitsOneCompleteSubtree() {
+  const fixture = await createRealtimeFixture();
+  const create = fixture.registry.tools.get("create_workspace_blueprint").handler;
+  const list = fixture.registry.tools.get("list_organize_nodes").handler;
+  const request = { rootFolderName: "Plan", childFolderNames: ["Second", "First", "Second"] };
+  const storageDocId = "db$workspace-ux$folders";
+  try {
+    fixture.setPushMode("error");
+    const failure = parseResult(await create(request));
+    assert.equal(failure.ok, false);
+    assert.equal(failure.retryable, false);
+    assert.match(failure.recoveryGuidance, /list_organize_nodes/);
+    assert.equal(failure.storageDocId, storageDocId);
+    assert.equal(typeof failure.rootFolderId, "string");
+    assert.equal(fixture.pushCount, 1);
+    assert.deepEqual(parseResult(await list({})).nodes, [], "a rejected write leaves no partial root");
+
+    fixture.setPushMode("success");
+    const result = parseResult(await create(request));
+    assert.equal(fixture.pushCount, 2, "a successful blueprint needs only one additional write");
+    assert.equal(result.storageDocId, storageDocId);
+    assert.equal(result.childFolderCount, 2);
+    assert.deepEqual(result.childFolders.map(child => child.data), ["Second", "First"]);
+    const nodes = parseResult(await list({})).nodes;
+    assert.equal(nodes.length, 3);
+    assert.deepEqual(nodes.filter(node => node.parentId === result.rootFolderId).map(node => node.data), ["Second", "First"]);
+
+    fixture.setPushMode("applied-error");
+    const uncertain = parseResult(await create({ ...request, rootFolderName: "Second Plan" }));
+    assert.equal(uncertain.ok, false);
+    assert.equal(uncertain.retryable, false);
+    assert.equal(fixture.pushCount, 3, "an unconfirmed write must never retry automatically");
+    const after = parseResult(await list({})).nodes;
+    assert.equal(after.find(node => node.id === uncertain.rootFolderId)?.data, "Second Plan");
+    assert.deepEqual(after.filter(node => node.parentId === uncertain.rootFolderId).map(node => node.data), ["Second", "First"]);
+  } finally { await fixture.close(); }
+}
+
+function testMultipartHeaderFramingIsCaseInsensitive() {
+  assert.deepEqual(buildMultipartHeaders({
+    Authorization: "Bearer test",
+    "X-Trace": "request",
+    "CoNtEnT-Length": "1",
+    "Content-Type": "application/json",
+    "Transfer-Encoding": "chunked",
+  }, { "content-type": "multipart/form-data; boundary=generated" }), {
+    Authorization: "Bearer test",
+    "X-Trace": "request",
+    "content-type": "multipart/form-data; boundary=generated",
+  });
 }
 
 async function testDatabaseRowCreators() {
@@ -798,12 +1332,24 @@ async function testDatabaseNativeCreationCells() {
 await testDatabaseNativeCreationCells();
 await testDatabaseRowCreators();
 await testMissingAndEmptyWorkspaceRoots();
+await testWorkspaceTreeCyclesAndLimits();
+await testReadDocIterationAndParents();
+await testMoveDocWithDanglingLinks();
+await testMarkdownReplacementRejectsRootReferences();
 await testUpdateDocTitleRejectsMissingDoc();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
+await testCustomPropertyRecordIdentity();
+await testTemplateVariablesTagsAndCanvasOwnership();
+await testSemanticPageExplicitlyEmptySections();
 await testNativeJournalRoundTrip();
 await testNativeJournalFailsClosed();
 await testNativeJournalWriteAcknowledgements();
 await testSearchContinuationAndBrowserUrls();
+await testTagMutationSurvivesUnavailableDocumentSnapshot();
+await testWorkspaceBlueprintCommitsOneCompleteSubtree();
+await testCollectionRulesOnlyReadRequiredLegacyTitles();
+testMultipartHeaderFramingIsCaseInsensitive();
+await testDiscoveryWithMalformedWorkspaceTimestamps();
 await testPartialWorkspaceRecoveryReceipt();
 console.log("Discovery UX tests passed");

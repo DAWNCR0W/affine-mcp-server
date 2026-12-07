@@ -124,6 +124,22 @@ try {
   await stale("update_surface_elements", { expectedRevision: beforeUpdate, updates: [{ elementId: shapeA.elementId, x: 999 }] });
   assert.equal(JSON.parse(values.get(shapeA.elementId).get("xywh"))[0], 20);
 
+  // Invalid coordinates cannot persist a malformed xywh or part of a batch.
+  const overflowNumber = JSON.parse("1e309");
+  await rejected("add_surface_element", { type: "shape", width: 0 }, /width .*positive/);
+  await rejected("add_surface_elements", { elements: [{ type: "shape" }, { type: "text", height: -5 }] }, /height .*positive/);
+  await rejected("update_surface_element", { elementId: shapeA.elementId, height: 0 }, /height .*positive/);
+  await rejected("update_surface_elements", { updates: [
+    { elementId: shapeA.elementId, x: 999 },
+    { elementId: shapeB.elementId, y: overflowNumber },
+  ] }, /y .*finite/);
+  await rejected("update_edgeless_block", { blockId: "existing-canvas-text", width: -1 }, /width .*positive/);
+  await rejected("update_edgeless_block", { blockId: "note", y: overflowNumber }, /y .*finite/);
+  await rejected("add_surface_element", { type: "connector", sourceId: shapeA.elementId,
+    targetPosition: [0, overflowNumber] }, /targetPosition .*finite/);
+  await rejected("update_surface_element", { elementId: connector.elementId,
+    sourcePosition: [overflowNumber, 0] }, /sourcePosition .*finite/);
+
   // All single/batch add/update entry points reject malformed ordering keys.
   for (const index of ["~", "a", "a00", "a0/", "a0é", "a0_"]) {
     await rejected("add_surface_element", { type: "shape", index }, /fractional-index/);
@@ -273,6 +289,17 @@ try {
     assert.equal(Object.hasOwn(item, "labelStyle"), false);
     assert.equal(Object.hasOwn(item, "stroke"), false, "compact geometry does not reintroduce style payloads");
   }
+
+  const positioned = await call("add_surface_element", { type: "shape", x: 120, y: 180, width: 40, height: 20 });
+  const innerGroup = await call("add_surface_element", { type: "group", children: [positioned.elementId, "existing-image"] });
+  const outerGroup = await call("add_surface_element", { type: "group", children: [innerGroup.elementId] });
+  const frame = await call("append_block", { type: "frame", childElementIds: [outerGroup.elementId] });
+  assert.equal(blocks.get(frame.blockId).get("prop:xywh"), "[80,-100,360,340]", "new frame fits the members of its nested group");
+  const existingFrame = await call("append_block", { type: "frame", x: 0, y: 0, width: 40, height: 40 });
+  const resized = await call("update_frame_children", { blockId: existingFrame.blockId, childElementIds: [outerGroup.elementId] });
+  assert.deepEqual(resized.xywh, { x: 80, y: -100, width: 360, height: 340 });
+  assert.equal(blocks.get(existingFrame.blockId).get("prop:xywh"), "[80,-100,360,340]");
+
   console.log("PASS: surface batch revisions, valid keys, group/connector membership, compact label geometry and atomic rejection");
 } finally {
   for (const socket of wss.clients) socket.terminate();

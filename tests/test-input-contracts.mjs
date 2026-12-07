@@ -509,6 +509,60 @@ console.log("Input contract tests passed");
   });
 }
 
+// The supported AFFiNE comment resolvers paginate by cursor and ignore a raw offset.
+{
+  const comments = new ToolRegistry();
+  const requests = [];
+  let cursorOverride;
+  registerCommentTools(comments, {
+    async request(query, variables) {
+      requests.push({ query, ...variables });
+      const start = variables.after ? Number(variables.after.slice(8)) : 0;
+      const end = Math.min(start + Math.min(variables.first, 100), 260);
+      const edges = Array.from({ length: end - start }, (_, index) => ({
+        cursor: "",
+        node: { id: `comment-${start + index + 1}` },
+      }));
+      return { workspace: { comments: {
+        totalCount: 260,
+        pageInfo: { hasNextPage: edges.length > 0, endCursor: cursorOverride === undefined ? `comment-${end}` : cursorOverride },
+        edges,
+      } } };
+    },
+  }, { workspaceId: "workspace-1" });
+  const list = comments.tools.get("list_comments").handler;
+  const page = parseResult(await list({ docId: "doc-1", offset: 202, first: 2, includeContent: false }));
+  assert.deepEqual(page.edges.map(({ node }) => node.id), ["comment-203", "comment-204"]);
+  assert.equal(page.totalCount, 260);
+  assert.deepEqual(page.pageInfo, { hasNextPage: true, endCursor: "comment-204" });
+  assert.deepEqual(requests.map(({ first, after }) => [first, after]), [
+    [200, undefined], [102, "comment-100"], [2, "comment-200"], [2, "comment-202"],
+  ]);
+  assert.ok(requests.slice(0, -1).every(({ query }) => !/\bcontent\b/.test(query)), "offset skipping does not fetch comment bodies");
+  assert.equal(requests.at(-1).includeContent, false);
+
+  requests.length = 0;
+  const end = parseResult(await list({ docId: "doc-1", offset: 300, first: 2 }));
+  assert.deepEqual(end, { totalCount: 260, pageInfo: { hasNextPage: false, endCursor: null }, edges: [] });
+  assert.equal(requests.length, 1, "an offset at or beyond the server total stops navigation");
+
+  requests.length = 0;
+  cursorOverride = "comment-100";
+  await assert.rejects(list({ docId: "doc-1", offset: 150, first: 2 }), /did not advance/i);
+  assert.equal(requests.length, 2, "a repeating cursor cannot create an endless walk");
+
+  requests.length = 0;
+  cursorOverride = null;
+  await assert.rejects(list({ docId: "doc-1", offset: 1, first: 2 }), /did not advance/i);
+  assert.equal(requests.length, 1, "a missing cursor cannot silently repeat the first page");
+
+  requests.length = 0;
+  cursorOverride = undefined;
+  const cursorPage = parseResult(await list({ docId: "doc-1", offset: 200, after: "comment-1", first: 2 }));
+  assert.deepEqual(cursorPage.edges.map(({ node }) => node.id), ["comment-2", "comment-3"]);
+  assert.deepEqual(requests.map(({ first, after }) => [first, after]), [[2, "comment-1"]]);
+}
+
 // Comment API acknowledgements alone do not establish renderable editor content.
 {
   const calls = [];

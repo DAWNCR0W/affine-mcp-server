@@ -522,8 +522,12 @@ class ComprehensiveRunner {
     }, parsed => {
       this.blobKey = parsed?.key || parsed?.id || null;
     });
+    await this.callTool('append_block', {
+      workspaceId, docId, type: 'attachment', sourceId: this.blobKey,
+      name: 'test.txt', mimeType: 'text/plain', size: Buffer.byteLength('Blob data from test'),
+    });
     const expectedBlobSha256 = createHash('sha256').update('Blob data from test').digest('hex');
-    await this.callTool('get_blob', { workspaceId, key: this.blobKey || 'missing-blob-key' }, parsed => {
+    await this.callTool('get_blob', { workspaceId, docId, key: this.blobKey || 'missing-blob-key' }, parsed => {
       if (parsed?.sha256 !== expectedBlobSha256) {
         throw new Error('get_blob content did not match the uploaded blob');
       }
@@ -547,8 +551,12 @@ class ComprehensiveRunner {
           throw new Error('filePath upload did not return the expected file receipt');
         }
       });
+      await this.callTool('append_block', {
+        workspaceId, docId, type: 'attachment', sourceId: fileBlobKey,
+        name: 'binary-fixture.bin', mimeType: 'application/octet-stream', size: fileBytes.length,
+      });
       const fileSha256 = createHash('sha256').update(fileBytes).digest('hex');
-      await this.callTool('get_blob', { workspaceId, key: fileBlobKey || 'missing-file-blob-key' }, parsed => {
+      await this.callTool('get_blob', { workspaceId, docId, key: fileBlobKey || 'missing-file-blob-key' }, parsed => {
         if (parsed?.sha256 !== fileSha256 || parsed?.size !== fileBytes.length) {
           throw new Error('get_blob content did not match the filePath upload');
         }

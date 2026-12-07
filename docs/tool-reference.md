@@ -512,7 +512,7 @@ AFFiNE's edgeless doc has two layers: top-level edgeless blocks (`note`, `frame`
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `get_edgeless_canvas` | Read the full canvas: edgeless blocks (note/frame/edgeless-text/image) + surface elements with parsed `{x,y,width,height}`, aggregate `bounds`, per-type `elementCounts` | Image entries include `sourceId`, `caption`, `width`, and `height`, so a reader can map a block to its blob and fetch it with `get_blob`. Only images attached to the surface block are listed; images inside page notes are excluded from canvas results and remain available through `read_doc`. Deterministic z-order (fractional-index sorted). Frame entries also include `presentationIndex`: sort by this separate key to obtain the presentation sequence; frames appended in sequence receive increasing presentation keys while remaining behind their contents in layer order. Note entries carry a structured `children` array of their block descendants (`flavour`, `type`, `text`, `language`, `checked`) so markdown-seeded content round-trips faithfully. `compact: true` returns only id, type, index, geometry, text and links per surface element. |
+| `get_edgeless_canvas` | Read the full canvas: edgeless blocks (note/frame/edgeless-text/image) + surface elements with parsed `{x,y,width,height}`, aggregate `bounds`, per-type `elementCounts` | Image entries include `sourceId`, `caption`, `width`, and `height`, so a reader can map a block to its blob and fetch it with `get_blob`. Only images attached to the surface block are listed; images inside page notes are excluded from canvas results and remain available through `read_doc`. Deterministic z-order (fractional-index sorted). Frame entries also include `presentationIndex`: sort by this separate key to obtain the presentation sequence; frames appended in sequence receive increasing presentation keys while remaining behind their contents in layer order. Note entries carry a structured `children` array of their block descendants (`flavour`, `type`, `text`, `language`, `checked`) so markdown-seeded content round-trips faithfully. Notes whose structured children exceed 512 levels report `childrenTruncated: true`. Their flat `text` still includes the deeper text. `compact: true` returns only id, type, index, geometry, text and links per surface element. |
 | `add_surface_element` | Add a `shape`, `connector`, `text`, or `group` to the surface | Shapes: rect/ellipse/diamond/triangle with fill, stroke, and text. Each connector endpoint requires an ID or explicit position: `sourceId`/`sourcePosition` and `targetId`/`targetPosition`. Bound endpoints accept relative `[x,y]` positions in `[0,1]`; unbound endpoints use absolute positions. When both endpoints are bound by id and neither position is supplied, they auto-snap to BlockSuite's four tangent-carrying side-midpoints based on relative bounds. Creates the surface block if the doc doesn't have one. |
 | `update_surface_elements` | Partially update many surface elements in one atomic write | Items take the `update_surface_element` fields; a missing element rejects the whole call. Supports `expectedRevision`. |
 | `add_surface_elements` | Add many shapes/connectors/text/groups in one atomic write | Items take the `add_surface_element` fields plus an optional `key`; later connectors may use a `key` as `sourceId`/`targetId`, so a whole diagram is one call. Supports `expectedRevision`. |
@@ -550,7 +550,7 @@ When the new block is a frame/note/edgeless_text on the canvas, `append_block` a
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `list_comments` | List comments on a document | Set `includeContent: false` to return thread and reply metadata without their rich content (default `true`) |
+| `list_comments` | List comments on a document | Set `includeContent: false` to return thread and reply metadata without their rich content (default `true`). Use `pageInfo.endCursor` as `after` for the next page. A positive `offset` walks earlier pages when `after` is omitted. |
 | `create_comment` | Create a comment on a document | Plain text or a native AFFiNE `{ snapshot }` payload |
 | `update_comment` | Update comment content | Same content format as `create_comment` |
 | `delete_comment` | Delete a comment | Destructive |
@@ -589,7 +589,7 @@ Plain strings and legacy `{ text: "..." }` comment objects are converted to Bloc
 - `counts.fetchedPageCount`, `unreadOnFetchedPageCount`, and `returnedCount`: explicit page-level counts
 - `filter.scope`: `fetched_page` when `unreadOnly=true`, otherwise `none`
 
-`unreadOnly` is intentionally a client-side filter over the fetched server page. It does not rewrite `serverTotalCount` or `pageInfo`; continue pagination to inspect unread notifications beyond the current page.
+`unreadOnly` filters the fetched server page and leaves `serverTotalCount` and `pageInfo` intact. Continue pagination to inspect unread notifications beyond the current page. AFFiNE 0.27.4 and 0.27.5-beta.4 expose unread notifications from this endpoint, even when the MCP filter is off.
 
 ## Blob storage
 

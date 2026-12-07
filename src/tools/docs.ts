@@ -115,6 +115,12 @@ export type WorkspaceListDocMetadata = {
   inTrash: boolean;
 };
 
+function normalizeWorkspacePageTimestamp(value: unknown): number | null {
+  return typeof value === "number" && Math.abs(value) <= 8_640_000_000_000_000
+    ? value
+    : null;
+}
+
 export type WorkspaceListDocsConnection = {
   totalCount: number;
   pageInfo: { hasNextPage: boolean; endCursor: string | null };
@@ -124,6 +130,7 @@ export type WorkspaceListDocsConnection = {
 const MAX_WORKSPACE_LIST_DOCS_PAGE_SIZE = 200;
 const DEFAULT_WORKSPACE_LIST_DOCS_PAGE_SIZE = 50;
 const MAX_WORKSPACE_LIST_DOCS_OFFSET = 1_000_000;
+const MAX_WORKSPACE_TREE_NODES = 10_000;
 const WORKSPACE_LIST_DOCS_CURSOR_PREFIX = "affine-mcp:list-docs:v1:";
 const WORKSPACE_LIST_DOCS_PERMISSION_DENIED_MESSAGE =
   /(?:^|:\s*)You do not have permission to access Space \S+\.?(?:\s|$)/i;
@@ -185,6 +192,8 @@ export function buildWorkspaceListDocsFallbackConnection(
   const page = visiblePages.slice(start, start + first);
   const edges = page.map((entry, pageIndex) => {
     const index = start + pageIndex;
+    const createdAt = normalizeWorkspacePageTimestamp(entry.createdAt);
+    const updatedAt = normalizeWorkspacePageTimestamp(entry.updatedAt);
     return {
       cursor: workspaceListDocsCursor(workspaceId, index),
       node: {
@@ -194,8 +203,8 @@ export function buildWorkspaceListDocsFallbackConnection(
         summary: null,
         public: null,
         defaultRole: null,
-        createdAt: entry.createdAt && entry.createdAt > 0 ? new Date(entry.createdAt).toISOString() : null,
-        updatedAt: entry.updatedAt && entry.updatedAt > 0 ? new Date(entry.updatedAt).toISOString() : null,
+        createdAt: createdAt && createdAt > 0 ? new Date(createdAt).toISOString() : null,
+        updatedAt: updatedAt && updatedAt > 0 ? new Date(updatedAt).toISOString() : null,
         tags: [...entry.tags],
         inTrash: entry.inTrash,
       },
@@ -363,15 +372,11 @@ export function collectLinkedChildIds(blocks: Y.Map<any>): string[] {
     if (embeddedId) ids.push(embeddedId);
     if (databaseRowIds.has(String(blockId))) continue;
     const propText = raw.get("prop:text");
-    if (propText instanceof Y.Text) {
-      const delta = propText.toDelta();
-      if (Array.isArray(delta)) {
-        for (const d of delta) {
-          const reference = (d as any).attributes?.reference;
-          if (reference?.type === "LinkedPage" && typeof reference.pageId === "string" && reference.pageId) {
-            ids.push(reference.pageId);
-          }
-        }
+    const deltas = propText instanceof Y.Text ? propText.toDelta() : richTextValueToDeltas(propText);
+    for (const delta of deltas ?? []) {
+      const reference = delta.attributes?.reference;
+      if (reference?.type === "LinkedPage" && typeof reference.pageId === "string" && reference.pageId) {
+        ids.push(reference.pageId);
       }
     }
   }
@@ -385,7 +390,24 @@ export function removeInlineLinkedDocumentReferences(blocks: Y.Map<any>, docId: 
   for (const [blockId, raw] of blocks) {
     if (!(raw instanceof Y.Map) || databaseRowIds.has(blockId)) continue;
     const text = raw.get("prop:text");
-    if (!(text instanceof Y.Text)) continue;
+    if (!(text instanceof Y.Text)) {
+      const entries = Array.isArray(text) ? text : [text];
+      let changed = false;
+      const retained = entries.flatMap((entry: unknown) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [entry];
+        const delta = richTextValueToDeltas(entry)?.[0];
+        if (!delta?.attributes) return [entry];
+        const reference = delta.attributes.reference as { type?: unknown; pageId?: unknown } | undefined;
+        if (reference?.type !== "LinkedPage" || reference.pageId !== docId) return [entry];
+        removed += 1;
+        changed = true;
+        if (/^[ \u200b]+$/.test(delta.insert)) return [];
+        const { reference: _, ...attributes } = delta.attributes;
+        return [{ ...(entry as Record<string, unknown>), attributes }];
+      });
+      if (changed) raw.set("prop:text", Array.isArray(text) ? retained : retained[0] ?? "");
+      continue;
+    }
 
     // Work backwards so removing a placeholder cannot shift a remaining delta.
     let offset = text.length;
@@ -409,12 +431,14 @@ export function removeInlineLinkedDocumentReferences(blocks: Y.Map<any>, docId: 
   return removed;
 }
 
-function pruneFromFrameChildElementIds(blocks: Y.Map<any>, deletedIds: string[]): void {
+function pruneDeletedCanvasOwnership(blocks: Y.Map<any>, deletedIds: string[]): void {
   if (deletedIds.length === 0) return;
   const idSet = new Set(deletedIds);
   for (const [, value] of blocks) {
     if (!(value instanceof Y.Map)) continue;
-    if (value.get("sys:flavour") !== "affine:frame") continue;
+    const flavour = value.get("sys:flavour");
+    if (flavour === "affine:surface") pruneFromSurfaceGroupChildren(value, idSet);
+    if (flavour !== "affine:frame") continue;
     const owned = value.get("prop:childElementIds");
     if (!(owned instanceof Y.Map)) continue;
     for (const id of idSet) {
@@ -438,6 +462,40 @@ function pruneFromSurfaceGroupChildren(surface: Y.Map<any>, deletedIds: Readonly
   }
 }
 
+function removeDeletedBlockReferences(blocks: Y.Map<any>, deletedIds: ReadonlySet<string>): void {
+  for (const block of blocks.values()) {
+    const children = block instanceof Y.Map ? block.get("sys:children") : undefined;
+    if (!(children instanceof Y.Array)) continue;
+    const entries = children.toArray();
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (typeof entry === "string" && deletedIds.has(entry)) {
+        children.delete(index, 1);
+      } else if (Array.isArray(entry)) {
+        const remaining = entry.filter(child => typeof child !== "string" || !deletedIds.has(child));
+        if (remaining.length === entry.length) continue;
+        children.delete(index, 1);
+        if (remaining.length > 0) children.insert(index, [remaining]);
+      }
+    }
+  }
+}
+
+function pruneBoundSurfaceConnectors(surfaceElements: Y.Map<any>, deletedIds: ReadonlySet<string>): string[] {
+  const pruned: string[] = [];
+  for (const [id, element] of surfaceElements) {
+    if (!(element instanceof Y.Map) || element.get("type") !== "connector") continue;
+    const endpoints = [element.get("source"), element.get("target")];
+    const isBoundToDeletedId = endpoints.some(endpoint => {
+      const targetId = endpoint instanceof Y.Map ? endpoint.get("id") : endpoint?.id;
+      return typeof targetId === "string" && deletedIds.has(targetId);
+    });
+    if (isBoundToDeletedId) pruned.push(id);
+  }
+  for (const id of pruned) surfaceElements.delete(id);
+  return pruned;
+}
+
 /** Remove every duplicate embed block that links to the requested document. */
 export function removeEmbeddedLinkedDocumentBlocks(
   blocks: Y.Map<any>,
@@ -453,25 +511,11 @@ export function removeEmbeddedLinkedDocumentBlocks(
 
   if (matchingBlockIds.size === 0) return 0;
 
-  for (const [, raw] of blocks) {
-    if (!(raw instanceof Y.Map)) continue;
-    if (raw.get("sys:flavour") === "affine:surface") {
-      pruneFromSurfaceGroupChildren(raw, matchingBlockIds);
-    }
-    const children = raw.get("sys:children");
-    if (!(children instanceof Y.Array)) continue;
-    for (let index = children.length - 1; index >= 0; index -= 1) {
-      const childId = children.get(index);
-      if (typeof childId === "string" && matchingBlockIds.has(childId)) {
-        children.delete(index, 1);
-      }
-    }
-  }
-
   for (const blockId of matchingBlockIds) {
     blocks.delete(blockId);
   }
-  pruneFromFrameChildElementIds(blocks, [...matchingBlockIds]);
+  removeDeletedBlockReferences(blocks, matchingBlockIds);
+  pruneDeletedCanvasOwnership(blocks, [...matchingBlockIds]);
   return matchingBlockIds.size;
 }
 
@@ -722,6 +766,7 @@ type UpdateTableColumnWidthsInput = {
 
 export const TABLE_COLUMN_MIN_WIDTH = 60;
 export const TABLE_COLUMN_MAX_WIDTH = 4096;
+type TableStorage = "nested" | "flat";
 
 /** Narrow unknown JSON values to plain records without matching Yjs shared types. */
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -743,9 +788,10 @@ export function totalTableColumnWidth(
 export function readTableColumnWidth(
   block: Y.Map<any>,
   columnId: string,
+  storage?: TableStorage,
 ): number | null {
   const columns = block.get("prop:columns");
-  if (columns instanceof Y.Map) {
+  if (storage !== "flat" && columns instanceof Y.Map) {
     const column = columns.get(columnId);
     const width = column instanceof Y.Map
       ? column.get("width")
@@ -755,7 +801,7 @@ export function readTableColumnWidth(
     return typeof width === "number" && Number.isFinite(width) ? width : null;
   }
 
-  if (isPlainObjectRecord(columns)) {
+  if (storage !== "flat" && isPlainObjectRecord(columns)) {
     const column = columns[columnId];
     const width = isPlainObjectRecord(column)
       ? column.width
@@ -772,9 +818,10 @@ export function writeTableColumnWidth(
   block: Y.Map<any>,
   columnId: string,
   width: number | null,
+  storage?: TableStorage,
 ): void {
   const columns = block.get("prop:columns");
-  if (columns instanceof Y.Map) {
+  if (storage !== "flat" && columns instanceof Y.Map) {
     const column = columns.get(columnId);
     if (column instanceof Y.Map) {
       if (width === null) column.delete("width");
@@ -791,7 +838,7 @@ export function writeTableColumnWidth(
     throw new Error(`Table column '${columnId}' has an unsupported storage shape.`);
   }
 
-  if (isPlainObjectRecord(columns)) {
+  if (storage !== "flat" && isPlainObjectRecord(columns)) {
     const currentColumns = columns;
     const column = currentColumns[columnId];
     if (!isPlainObjectRecord(column)) {
@@ -944,16 +991,19 @@ export async function deleteDocFromWorkspace(
 
   const workspaceDoc = new Y.Doc();
   Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
-  const pages = workspaceDoc.getMap("meta").get("pages") as Y.Array<Y.Map<any>> | undefined;
-  let metadataIndex = -1;
-  pages?.forEach((page: Y.Map<any>, index: number) => {
-    if (metadataIndex < 0 && page instanceof Y.Map && page.get("id") === docId) {
-      metadataIndex = index;
+  const pages = workspaceDoc.getMap("meta").get("pages");
+  if (pages != null && !(pages instanceof Y.Array)) {
+    throw new Error(`Workspace metadata document ${workspaceId} has an invalid pages list.`);
+  }
+  const metadataIndexes: number[] = [];
+  pages?.forEach((page, index) => {
+    if (page instanceof Y.Map && page.get("id") === docId) {
+      metadataIndexes.push(index);
     }
   });
 
   const contentSnapshot = await loadDoc(socket, workspaceId, docId);
-  const metadataExisted = metadataIndex >= 0;
+  const metadataExisted = metadataIndexes.length > 0;
   const contentExisted = typeof contentSnapshot.missing === "string";
   if (!contentExisted && contentSnapshot.notFound !== true) {
     throw new ToolFailure(
@@ -982,7 +1032,11 @@ export async function deleteDocFromWorkspace(
   let metadataRemoved = false;
   if (metadataExisted && pages) {
     const pendingUpdate = captureDocUpdate(workspaceDoc);
-    pages.delete(metadataIndex, 1);
+    workspaceDoc.transact(() => {
+      for (let index = metadataIndexes.length - 1; index >= 0; index -= 1) {
+        pages.delete(metadataIndexes[index], 1);
+      }
+    });
     const workspaceDelta = pendingUpdate.finish();
     try {
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
@@ -1495,6 +1549,12 @@ export function registerDocTools(
     return "";
   }
 
+  function asBlockText(value: unknown): string {
+    return value instanceof Y.Text || typeof value === "string"
+      ? asText(value)
+      : richTextValueToString(value);
+  }
+
   function childIdsFrom(value: unknown): string[] {
     if (!(value instanceof Y.Array)) return [];
     const childIds: string[] = [];
@@ -1549,9 +1609,10 @@ export function registerDocTools(
   }
 
   function linkedPageTextOffset(value: unknown, pageId: string): number {
-    if (!(value instanceof Y.Text)) return -1;
+    const deltas = value instanceof Y.Text ? value.toDelta() : richTextValueToDeltas(value);
+    if (!deltas) return -1;
     let offset = 0;
-    for (const { insert, attributes } of value.toDelta()) {
+    for (const { insert, attributes } of deltas) {
       if (attributes?.reference?.type === "LinkedPage" && attributes.reference.pageId === pageId) return offset;
       if (typeof insert === "string") offset += insert.length;
     }
@@ -1956,8 +2017,6 @@ export function registerDocTools(
         return;
       }
       const title = value.get("title");
-      const createDate = value.get("createDate");
-      const updatedDate = value.get("updatedDate");
       const inTrashRaw = value.get("inTrash");
       const trashRaw = value.get("trash");
       const trashDate = value.get("trashDate");
@@ -1969,8 +2028,8 @@ export function registerDocTools(
         index,
         id,
         title: typeof title === "string" ? title : null,
-        createDate: typeof createDate === "number" ? createDate : null,
-        updatedDate: typeof updatedDate === "number" ? updatedDate : null,
+        createDate: normalizeWorkspacePageTimestamp(value.get("createDate")),
+        updatedDate: normalizeWorkspacePageTimestamp(value.get("updatedDate")),
         inTrash,
         entry: value,
         tagsArray: getTagArray(value),
@@ -2705,14 +2764,14 @@ export function registerDocTools(
     const rawChecked = block.get("prop:checked");
     const rawLanguage = block.get("prop:language");
     const rawPreview = block.get("prop:preview");
-    const hasRichText = rawText instanceof Y.Text || typeof rawText === "string";
+    const deltas = richTextValueToDeltas(rawText);
     return {
       id: blockId,
       parentId: resolveBlockParentId(blocks, blockId),
       flavour: typeof rawFlavour === "string" ? rawFlavour : null,
       type: typeof rawType === "string" ? rawType : null,
-      text: hasRichText ? asText(rawText) : null,
-      deltas: hasRichText ? richTextValueToDeltas(rawText) ?? [] : [],
+      text: deltas === null ? null : asBlockText(rawText),
+      deltas: deltas ?? [],
       checked: typeof rawChecked === "boolean" ? rawChecked : null,
       language: typeof rawLanguage === "string" ? rawLanguage : null,
       preview: typeof rawPreview === "boolean" ? rawPreview : null,
@@ -2731,20 +2790,6 @@ export function registerDocTools(
     if (type === "quote") return "quote";
     if (typeof type === "string" && /^h[1-6]$/.test(type)) return "heading";
     return "paragraph";
-  }
-
-  function removeBlockFromParents(blocks: Y.Map<any>, blockId: string): void {
-    for (const [, candidate] of blocks) {
-      if (!(candidate instanceof Y.Map)) continue;
-      const children = candidate.get("sys:children");
-      if (!(children instanceof Y.Array)) continue;
-      const values = children.toArray();
-      for (let index = values.length - 1; index >= 0; index -= 1) {
-        if (values[index] === blockId) {
-          children.delete(index, 1);
-        }
-      }
-    }
   }
 
   function createDatabaseViewColumn(columnId: string, width: number = 200, hide: boolean = false): Y.Map<any> {
@@ -3880,6 +3925,7 @@ export function registerDocTools(
     rowIds: string[];
     columnIds: string[];
     columnWidths: Array<number | null>;
+    storage: TableStorage;
   } | null {
     const compareOrder = (left: string, right: string) => {
       if (left < right) return -1;
@@ -3917,6 +3963,7 @@ export function registerDocTools(
       .sort((a, b) => compareOrder(a.order, b.order));
 
     let cells = new Map<string, { text: string; deltas: TextDelta[] }>();
+    let storage: TableStorage = "nested";
 
     if (rowEntries.length === 0 || columnEntries.length === 0) {
       // Fallback: AFFiNE self-hosted stores table props as flat dot-notation keys
@@ -3949,6 +3996,7 @@ export function registerDocTools(
       });
 
       if (flatRows.size > 0 && flatColumns.size > 0) {
+        storage = "flat";
         rowEntries = Array.from(flatRows.entries())
           .map(([rowId, order]) => ({ rowId, order }))
           .sort((a, b) => compareOrder(a.order, b.order));
@@ -3956,7 +4004,7 @@ export function registerDocTools(
           .map(([columnId, order]) => ({
             columnId,
             order,
-            width: readTableColumnWidth(block, columnId),
+            width: readTableColumnWidth(block, columnId, storage),
           }))
           .sort((a, b) => compareOrder(a.order, b.order));
         cells = flatCells;
@@ -4012,6 +4060,7 @@ export function registerDocTools(
       rowIds: rowEntries.map(({ rowId }) => rowId),
       columnIds: columnEntries.map(({ columnId }) => columnId),
       columnWidths: columnEntries.map(({ width }) => width),
+      storage,
     };
   }
 
@@ -4020,24 +4069,24 @@ export function registerDocTools(
     rowId: string,
     columnId: string,
     nextText: Y.Text,
+    storage: TableStorage,
   ): void {
-    const currentCells = block.get("prop:cells");
-    const rowsAreNested = block.get("prop:rows") instanceof Y.Map;
-    const columnsAreNested = block.get("prop:columns") instanceof Y.Map;
-    if (!rowsAreNested && !columnsAreNested && !(currentCells instanceof Y.Map)) {
+    if (storage === "flat") {
       block.set(`prop:cells.${rowId}:${columnId}.text`, nextText);
       return;
     }
 
-    const cells = currentCells instanceof Y.Map
+    const currentCells = block.get("prop:cells");
+    const cells: Y.Map<any> = currentCells instanceof Y.Map
       ? currentCells
-      : ensureYMap(block, "prop:cells");
+      : new Y.Map(isPlainObjectRecord(currentCells) ? Object.entries(currentCells) : []);
+    if (cells !== currentCells) block.set("prop:cells", cells);
     const cellKey = `${rowId}:${columnId}`;
     const existing = cells.get(cellKey);
     if (existing instanceof Y.Map) {
       existing.set("text", nextText);
     } else {
-      const cell = new Y.Map<any>();
+      const cell = new Y.Map(isPlainObjectRecord(existing) ? Object.entries(existing) : []);
       cell.set("text", nextText);
       cells.set(cellKey, cell);
     }
@@ -4321,13 +4370,12 @@ export function registerDocTools(
 
   function substituteTemplateVariables(input: string, ctx: NativeTemplateCloneContext): string {
     return input.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (match, key: string) => {
-      const value = ctx.variables[key];
-      if (value === undefined) {
+      if (!Object.hasOwn(ctx.variables, key)) {
         ctx.unresolvedVariables.add(match);
         return match;
       }
       ctx.replacedVariableCount += 1;
-      return value;
+      return ctx.variables[key];
     });
   }
 
@@ -4336,7 +4384,12 @@ export function registerDocTools(
     return substituteTemplateVariables(remapped, ctx);
   }
 
-  function cloneNativeTemplateValue(value: unknown, ctx: NativeTemplateCloneContext, path: string): unknown {
+  function cloneNativeTemplateValue(
+    value: unknown,
+    ctx: NativeTemplateCloneContext,
+    path: string,
+    remapMemberKeys = false
+  ): unknown {
     if (typeof value === "string") {
       return remapTemplateString(value, ctx);
     }
@@ -4354,6 +4407,10 @@ export function registerDocTools(
         if (typeof insert === "string") {
           next.insert(offset, insert, (attributes && typeof attributes === "object") ? attributes as any : {});
           offset += insert.length;
+        } else if (insert && typeof insert === "object") {
+          const embed = cloneNativeTemplateValue(insert, ctx, `${path}.insert`) as object;
+          next.insertEmbed(offset, embed, attributes && typeof attributes === "object" ? attributes : undefined);
+          offset += 1;
         } else if (insert !== undefined) {
           const text = String(insert);
           next.insert(offset, text, (attributes && typeof attributes === "object") ? attributes as any : {});
@@ -4372,7 +4429,12 @@ export function registerDocTools(
     if (value instanceof Y.Map) {
       const next = new Y.Map<any>();
       for (const [key, entry] of value) {
-        next.set(String(key), cloneNativeTemplateValue(entry, ctx, `${path}.${String(key)}`));
+        const remapChildren = (key === "prop:childElementIds" && value.get("sys:flavour") === "affine:frame")
+          || (key === "children" && value.get("type") === "group");
+        next.set(
+          remapMemberKeys ? ctx.blockIdMap.get(key) ?? key : key,
+          cloneNativeTemplateValue(entry, ctx, `${path}.${key}`, remapChildren)
+        );
       }
       return next;
     }
@@ -4388,11 +4450,10 @@ export function registerDocTools(
     if (typeof value === "object") {
       const proto = Object.getPrototypeOf(value);
       if (proto === Object.prototype || proto === null) {
-        const next: Record<string, unknown> = {};
-        for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-          next[key] = cloneNativeTemplateValue(entry, ctx, `${path}.${key}`);
-        }
-        return next;
+        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+          remapMemberKeys ? ctx.blockIdMap.get(key) ?? key : key,
+          cloneNativeTemplateValue(entry, ctx, `${path}.${key}`),
+        ]));
       }
       throw new Error(`Unsupported native template value at ${path}: ${value.constructor?.name || "unknown"}.`);
     }
@@ -4408,6 +4469,9 @@ export function registerDocTools(
     }
     if (value instanceof Y.Text) {
       for (const delta of value.toDelta()) {
+        if (delta?.insert && typeof delta.insert === "object") {
+          scanNativeTemplateValue(delta.insert, `${path}.insert`, issues, seen);
+        }
         if (delta?.attributes && typeof delta.attributes === "object") {
           scanNativeTemplateValue(delta.attributes, `${path}.attributes`, issues, seen);
         }
@@ -4581,21 +4645,32 @@ export function registerDocTools(
       const noteChildren = ensureChildrenArray(noteBlock);
       const existingChildren = childIdsFrom(noteChildren);
       const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
+      for (const id of descendantBlockIds) {
+        const flavour = findBlockById(blocks, id)?.get("sys:flavour");
+        if (flavour === "affine:page" || flavour === "affine:surface" || flavour === "affine:note") {
+          throw new Error("Cannot replace the main note because its descendants reference a document root or note.");
+        }
+      }
+      const deletedIds = new Set<string>();
       for (const descendantId of descendantBlockIds) {
         const descendant = findBlockById(blocks, descendantId);
-        if (descendant) {
-          removedCount += 1;
-          if (
-            descendant.get("sys:flavour") === "affine:paragraph" &&
-            asText(descendant.get("prop:text")).length === 0
-          ) {
-            removedEmptyParagraphCount += 1;
-          }
+        if (!descendant) continue;
+        if (
+          descendant.get("sys:flavour") === "affine:paragraph" &&
+          asBlockText(descendant.get("prop:text")).length === 0
+        ) {
+          removedEmptyParagraphCount += 1;
         }
+        deletedIds.add(descendantId);
         blocks.delete(descendantId);
       }
+      removedCount = deletedIds.size;
       if (noteChildren.length > 0) {
         noteChildren.delete(0, noteChildren.length);
+      }
+      if (removedCount > 0) {
+        removeDeletedBlockReferences(blocks, deletedIds);
+        pruneDeletedCanvasOwnership(blocks, [...deletedIds]);
       }
     }
 
@@ -4997,7 +5072,7 @@ export function registerDocTools(
     pageType: SemanticPageType | undefined,
     sections: SemanticSectionInput[] | undefined
   ): SemanticSectionInput[] {
-    const source = sections?.length ? sections : defaultSemanticSections(pageType ?? "wiki_page");
+    const source = sections ?? defaultSemanticSections(pageType ?? "wiki_page");
     return source.map((section) => ({
       title: section.title.trim(),
       paragraphs: section.paragraphs?.map((paragraph) => paragraph.trim()).filter(Boolean),
@@ -6093,6 +6168,26 @@ export function registerDocTools(
     createTagHandler as any
   );
 
+  // The workspace page entry is the canonical tag state. The legacy receipt
+  // also reports whether the document snapshot was available as a courtesy.
+  async function getTagSnapshotReceipt(
+    socket: WorkspaceSocket,
+    workspaceId: string,
+    docId: string,
+  ): Promise<{ docMetaSynced: boolean; warning: string | null }> {
+    try {
+      const snapshot = await loadDoc(socket, workspaceId, docId);
+      return snapshot.missing
+        ? { docMetaSynced: true, warning: null }
+        : { docMetaSynced: false, warning: `Document ${docId} snapshot not found; workspace tag map was updated only.` };
+    } catch {
+      return {
+        docMetaSynced: false,
+        warning: `Document ${docId} snapshot could not be read; workspace tag metadata remains authoritative.`,
+      };
+    }
+  }
+
   const addTagToDocHandler = async (parsed: { workspaceId?: string; docId: string; tag: string }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -6129,15 +6224,6 @@ export function registerDocTools(
         await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(wsDelta).toString("base64"));
       }
 
-      let docMetaSynced = false;
-      let warning: string | null = null;
-      const docSnapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!docSnapshot.missing) {
-        warning = `Document ${parsed.docId} snapshot not found; workspace tag map was updated only.`;
-      } else {
-        docMetaSynced = true;
-      }
-
       const { byId } = getWorkspaceTagOptionMaps(wsMeta);
 
       return text({
@@ -6146,8 +6232,7 @@ export function registerDocTools(
         tag,
         added: !pageSync.existed,
         tags: resolveTagLabels(getStringArray(pageTags), byId),
-        docMetaSynced,
-        warning,
+        ...await getTagSnapshotReceipt(socket, workspaceId, parsed.docId),
       });
     } finally {
       socket.disconnect();
@@ -6203,15 +6288,6 @@ export function registerDocTools(
         await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(wsDelta).toString("base64"));
       }
 
-      let docMetaSynced = false;
-      let warning: string | null = null;
-      const docSnapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!docSnapshot.missing) {
-        warning = `Document ${parsed.docId} snapshot not found; workspace tag map was updated only.`;
-      } else {
-        docMetaSynced = true;
-      }
-
       const { byId } = getWorkspaceTagOptionMaps(wsMeta);
 
       return text({
@@ -6220,8 +6296,7 @@ export function registerDocTools(
         tag,
         removed: pageRemoved,
         tags: resolveTagLabels(getStringArray(pageTags), byId),
-        docMetaSynced,
-        warning,
+        ...await getTagSnapshotReceipt(socket, workspaceId, parsed.docId),
       });
     } finally {
       socket.disconnect();
@@ -6429,6 +6504,19 @@ export function registerDocTools(
       const pageId = findBlockIdByFlavour(blocks, "affine:page");
       const noteId = findBlockIdByFlavour(blocks, "affine:note");
       const visited = new Set<string>();
+      let parentByChild: Map<string, string> | undefined;
+      const parentFromChildren = (blockId: string): string | null => {
+        if (!parentByChild) {
+          parentByChild = new Map();
+          for (const [parentId, block] of blocks) {
+            if (!(block instanceof Y.Map)) continue;
+            for (const childId of childIdsFrom(block.get("sys:children"))) {
+              if (!parentByChild.has(childId)) parentByChild.set(childId, parentId);
+            }
+          }
+        }
+        return parentByChild.get(blockId) ?? null;
+      };
       const blockRows: Array<{
         id: string;
         parentId: string | null;
@@ -6450,18 +6538,21 @@ export function registerDocTools(
       let title = "";
       let totalBlockCount = 0;
 
-      const visit = (blockId: string) => {
-        if (visited.has(blockId)) return;
+      const visit = (blockId: string): string[] => {
+        if (visited.has(blockId)) return [];
         visited.add(blockId);
 
         const raw = blocks.get(blockId);
-        if (!(raw instanceof Y.Map)) return;
+        if (!(raw instanceof Y.Map)) return [];
 
         totalBlockCount++;
         const childIds = childIdsFrom(raw.get("sys:children"));
         if (requestedBlockIds === undefined || requestedBlockIds.delete(blockId)) {
           const flavour = raw.get("sys:flavour");
-          const parentId = resolveBlockParentId(blocks, blockId);
+          const explicitParent = raw.get("sys:parent");
+          const parentId = typeof explicitParent === "string" && explicitParent.trim()
+            ? explicitParent
+            : parentFromChildren(blockId);
           const type = raw.get("prop:type");
           const propText = raw.get("prop:text");
           const textValue = asText(propText);
@@ -6504,20 +6595,28 @@ export function registerDocTools(
           });
         }
 
-        for (const childId of childIds) {
-          visit(childId);
+        return childIds;
+      };
+
+      const visitFrom = (rootId: string) => {
+        const pending = [rootId];
+        while (pending.length > 0) {
+          const childIds = visit(pending.pop()!);
+          for (let index = childIds.length - 1; index >= 0; index--) {
+            pending.push(childIds[index]);
+          }
         }
       };
 
       if (pageId) {
-        visit(pageId);
+        visitFrom(pageId);
       } else if (noteId) {
-        visit(noteId);
+        visitFrom(noteId);
       }
       for (const [id] of blocks) {
         const blockId = String(id);
         if (!visited.has(blockId)) {
-          visit(blockId);
+          visitFrom(blockId);
         }
       }
 
@@ -6610,7 +6709,7 @@ export function registerDocTools(
         const flavour = asStringOrNull(block.get("sys:flavour"));
         const type = asStringOrNull(block.get("prop:type"));
         const propText = block.get("prop:text");
-        const blockText = asText(propText);
+        const blockText = asBlockText(propText);
         const blockType = editableBlockType(block);
         if (headingText !== undefined) {
           if (blockType === "heading") {
@@ -6857,12 +6956,11 @@ export function registerDocTools(
     analyzeDocFidelityHandler as any
   );
 
-  async function loadExistingDocumentBlocks(
-    socket: any,
+  function decodeExistingDocumentBlocks(
+    snapshot: Awaited<ReturnType<typeof loadDoc>>,
     workspaceId: string,
     docId: string,
-  ): Promise<Y.Map<any>> {
-    const snapshot = await loadDoc(socket, workspaceId, docId);
+  ): Y.Map<any> {
     if (!snapshot.missing) {
       throw new Error(`Document ${docId} was not found in workspace ${workspaceId}.`);
     }
@@ -6875,7 +6973,7 @@ export function registerDocTools(
     socket: any,
     workspaceId: string,
     docIds: string[],
-  ): Promise<void> {
+  ): Promise<ReadonlySet<string>> {
     const snapshot = await loadDoc(socket, workspaceId, workspaceId);
     if (!snapshot.missing) {
       throw new Error(`Workspace metadata could not be loaded for ${workspaceId}.`);
@@ -6892,6 +6990,7 @@ export function registerDocTools(
         `Document move aborted because these workspace documents do not exist: ${missingIds.join(", ")}.`,
       );
     }
+    return existingIds;
   }
 
   async function wouldCreateDocumentCycle(
@@ -6899,6 +6998,7 @@ export function registerDocTools(
     workspaceId: string,
     docId: string,
     toParentDocId: string,
+    registeredDocs: ReadonlySet<string>,
   ): Promise<boolean> {
     const pending = [docId];
     const visited = new Set<string>();
@@ -6914,7 +7014,11 @@ export function registerDocTools(
         );
       }
 
-      const blocks = await loadExistingDocumentBlocks(socket, workspaceId, currentId);
+      const snapshot = await loadDoc(socket, workspaceId, currentId);
+      // An explicitly absent, unregistered target is a stale link. A document
+      // with readable content can still link back, even without registration.
+      if (!snapshot.missing && snapshot.notFound && !registeredDocs.has(currentId)) continue;
+      const blocks = decodeExistingDocumentBlocks(snapshot, workspaceId, currentId);
       for (const childId of collectLinkedChildIds(blocks)) {
         if (childId === toParentDocId) return true;
         if (!visited.has(childId)) pending.push(childId);
@@ -6930,7 +7034,8 @@ export function registerDocTools(
     parentDocId: string,
     docId: string,
   ): Promise<boolean> {
-    const blocks = await loadExistingDocumentBlocks(socket, workspaceId, parentDocId);
+    const snapshot = await loadDoc(socket, workspaceId, parentDocId);
+    const blocks = decodeExistingDocumentBlocks(snapshot, workspaceId, parentDocId);
     return collectLinkedChildIds(blocks).includes(docId);
   }
 
@@ -6996,11 +7101,12 @@ export function registerDocTools(
             (value): value is string => Boolean(value),
           ),
         ),
-        wouldCreateCycle: () => wouldCreateDocumentCycle(
+        wouldCreateCycle: registeredDocs => wouldCreateDocumentCycle(
           socket,
           workspaceId,
           parsed.docId,
           parsed.toParentDocId,
+          registeredDocs,
         ),
         isLinkedToNewParent: () => parentContainsLinkedDocument(
           socket,
@@ -7297,7 +7403,7 @@ export function registerDocTools(
   }) => {
     // Drop `text` when `markdown` is set so markdown-parsed children don't
     // sit next to a stale one-paragraph echo.
-    const shouldApplyMarkdown = parsed.type === "note" && !!parsed.markdown;
+    const shouldApplyMarkdown = parsed.type.trim().toLowerCase() === "note" && !!parsed.markdown;
     const coreParsed = shouldApplyMarkdown ? { ...parsed, text: undefined } : parsed;
     const parsedMarkdown = shouldApplyMarkdown ? parseMarkdownToOperations(parsed.markdown!) : undefined;
     const result = await appendBlockInternal(coreParsed, parsedMarkdown);
@@ -7765,13 +7871,14 @@ export function registerDocTools(
       Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
       const collected = collectDocForMarkdown(doc, new Map(), workspaceTags);
       const rendered = renderBlocksToMarkdown({ rootBlockIds: collected.rootBlockIds, blocksById: collected.blocksById });
-      let markdown = rendered.markdown;
       const vars = parsed.variables ?? {};
-      for (const [key, value] of Object.entries(vars)) {
-        const pattern = new RegExp(`\\{\\{\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\}}`, "g");
-        markdown = markdown.replace(pattern, value);
-      }
-      const unfilled = [...markdown.matchAll(/\{\{\s*[\w.-]+\s*\}\}/g)].map(match => match[0]);
+      const unfilled: string[] = [];
+      const markdown = rendered.markdown.replace(/\{\{([^{}]+)\}\}/g, (match, token: string) => {
+        const key = token.trim();
+        if (Object.hasOwn(vars, key)) return vars[key];
+        if (/^[\w.-]+$/.test(key)) unfilled.push(match);
+        return match;
+      });
       socket.disconnect();
       const created = await createDocFromMarkdownCore({ workspaceId, title: parsed.title, markdown, parentDocId: parsed.parentDocId });
       return {
@@ -7919,7 +8026,7 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
-        markdown: MarkdownContent.describe("Markdown content to replace with"),
+        markdown: z.string().describe("Markdown content to replace with. An empty string requires allowEmpty."),
         strict: z.boolean().optional(),
         allowEmpty: z.boolean().optional().describe("Set true to explicitly allow clearing the main note when Markdown produces no blocks."),
       },
@@ -8040,29 +8147,72 @@ export function registerDocTools(
         const doc = new Y.Doc();
         Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
         const blocks = doc.getMap("blocks") as Y.Map<any>;
-        const kids: string[] = [];
-        for (const pid of collectLinkedChildIds(blocks)) {
-          if (titleById.has(pid) && !kids.includes(pid)) {
-            kids.push(pid);
-            allChildren.add(pid);
-          }
-        }
+        const kids = [...new Set(collectLinkedChildIds(blocks))]
+          .filter(id => id !== page.id && titleById.has(id));
+        for (const id of kids) allChildren.add(id);
         if (kids.length) childrenOf.set(page.id, kids);
       }
       const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
       const roots = pages.filter(p => !allChildren.has(p.id)).map(p => p.id);
-      const buildNode = (id: string, depth: number): any => ({
-        docId: id, title: titleById.get(id) ?? "Untitled",
-        url: `${baseUrl}/workspace/${workspaceId}/${id}`,
-        inTrash: trashById.get(id) ?? false,
-        children: depth < maxDepth ? (childrenOf.get(id) ?? []).map(cid => buildNode(cid, depth + 1)) : [],
-      });
-      return text({ workspaceId, totalDocs: pages.length, rootCount: roots.length, tree: roots.map(id => buildNode(id, 0)) });
+      const reachable = new Set<string>();
+      const markReachable = (root: string) => {
+        const pending = [root];
+        while (pending.length > 0) {
+          const id = pending.pop()!;
+          if (reachable.has(id)) continue;
+          reachable.add(id);
+          for (const childId of childrenOf.get(id) ?? []) pending.push(childId);
+        }
+      };
+      for (const id of roots) markReachable(id);
+      // Existing cyclic link graphs can have no natural root.
+      for (const { id } of pages) {
+        if (reachable.has(id)) continue;
+        roots.push(id);
+        markReachable(id);
+      }
+
+      type TreeNode = { docId: string; title: string; url: string; inTrash: boolean; children: TreeNode[] };
+      const ancestors = new Set<string>();
+      let remaining = MAX_WORKSPACE_TREE_NODES;
+      let truncated = false;
+      const buildNode = (id: string, depth: number): TreeNode | null => {
+        if (remaining === 0) {
+          truncated = true;
+          return null;
+        }
+        remaining--;
+        const children: TreeNode[] = [];
+        if (depth < maxDepth) {
+          ancestors.add(id);
+          for (const childId of childrenOf.get(id) ?? []) {
+            if (ancestors.has(childId)) continue;
+            const child = buildNode(childId, depth + 1);
+            if (!child) break;
+            children.push(child);
+          }
+          ancestors.delete(id);
+        }
+        return {
+          docId: id,
+          title: titleById.get(id) ?? "Untitled",
+          url: `${baseUrl}/workspace/${workspaceId}/${id}`,
+          inTrash: trashById.get(id) ?? false,
+          children,
+        };
+      };
+      const tree: TreeNode[] = [];
+      for (const id of roots) {
+        const node = buildNode(id, 0);
+        if (!node) break;
+        tree.push(node);
+      }
+      return text({ workspaceId, totalDocs: pages.length, rootCount: roots.length, tree, ...(truncated ? { truncated: true } : {}) });
     } finally { socket.disconnect(); }
   };
   server.registerTool("list_workspace_tree", {
     title: "List Workspace Tree",
-    description: "Returns the full document hierarchy as a tree (roots → children → grandchildren). Use depth to limit nesting (default: 3). Note: loads all docs — may be slow on large workspaces. Each node includes an inTrash flag.",
+    description: "Returns the document hierarchy as a tree (roots → children → grandchildren). Use depth to limit nesting (default: 3). Cycles are not expanded; existing linked groups without a natural root still appear. Returns truncated: true if the response would exceed 10,000 nodes. Loads all docs; each node includes inTrash.",
     inputSchema: {
       workspaceId: z.string().optional(),
       depth: BoundedTreeDepth.optional().describe("Max nesting depth to return (default: 3, maximum: 20)."),
@@ -8092,7 +8242,7 @@ export function registerDocTools(
         Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
         const blocks = doc.getMap("blocks") as Y.Map<any>;
         for (const pageId of collectLinkedChildIds(blocks)) {
-          allChildren.add(pageId);
+          if (pageId !== page.id) allChildren.add(pageId);
         }
       }
       const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
@@ -8134,7 +8284,7 @@ export function registerDocTools(
         if (page.title) titleById.set(page.id, page.title);
       }
       const snap = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snap.missing) return text({ docId: parsed.docId, children: [] });
+      if (!snap.missing) return text({ docId: parsed.docId, count: 0, children: [] });
       const doc = new Y.Doc();
       Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
       const blocks = doc.getMap("blocks") as Y.Map<any>;
@@ -8421,10 +8571,15 @@ export function registerDocTools(
           variables: parsed.variables,
           parentDocId: parsed.parentDocId,
         });
+        createdDocForRecovery = created;
+        if (preserveTags && rawTags.length > 0) {
+          await syncRawTagsToWorkspacePage({ workspaceId, docId: created.docId, tags: rawTags });
+        }
         return text({
           ...created,
           mode: "markdown_fallback",
           nativeCloneSupported: false,
+          preservedTags: preserveTags ? resolvedTags : [],
           warnings: mergeWarnings(
             created.warnings ?? [],
             nativeSummary.fallbackReasons,
@@ -8872,7 +9027,7 @@ export function registerDocTools(
     lookup: DatabaseColumnLookup,
   ): string | TextDelta[] {
     if (lookup.titleCol) {
-      const value = cells[lookup.titleCol.name] ?? cells[lookup.titleCol.id];
+      const value = databaseRecordValue(cells, lookup.titleCol.name) ?? databaseRecordValue(cells, lookup.titleCol.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
       }
@@ -8886,7 +9041,7 @@ export function registerDocTools(
 
     const namedTitleColumn = lookup.colByNameLower.get("title");
     if (namedTitleColumn) {
-      const value = cells[namedTitleColumn.name] ?? cells[namedTitleColumn.id];
+      const value = databaseRecordValue(cells, namedTitleColumn.name) ?? databaseRecordValue(cells, namedTitleColumn.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
       }
@@ -9133,7 +9288,7 @@ export function registerDocTools(
         break;
       case "number": {
         const num = Number(value);
-        if (Number.isNaN(num)) {
+        if (!Number.isFinite(num)) {
           throw new Error(`Column "${col.name}": expected a number, got ${JSON.stringify(value)}`);
         }
         // Repair number columns created without property data (older server
@@ -9171,7 +9326,7 @@ export function registerDocTools(
         const numericValue = typeof value === "number"
           ? value
           : Number.isNaN(Number(value)) ? Date.parse(String(value)) : Number(value);
-        if (!Number.isFinite(numericValue)) {
+        if (!Number.isFinite(new Date(numericValue).getTime())) {
           throw new Error(`Column "${col.name}": expected a timestamp-compatible value, got ${JSON.stringify(value)}`);
         }
         cellValue.set("value", numericValue);
@@ -9427,7 +9582,7 @@ export function registerDocTools(
         const titleValue = rowBlock.get("prop:text");
         const title = richTextValueToString(titleValue) || null;
         const rowCells = ctx.cellsMap.get(rowBlockId);
-        const cells: Record<string, Record<string, unknown>> = {};
+        const cells: Record<string, Record<string, unknown>> = Object.create(null);
 
         for (const col of ctx.columnDefs) {
           if (ctx.titleCol && col.id === ctx.titleCol.id) {
@@ -9599,7 +9754,7 @@ export function registerDocTools(
     createOption: boolean,
   ) {
     const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, databaseBlockId, row.rowBlockId);
-    const rowCells = ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
+    let rowCells: Y.Map<any> | undefined;
     let titleValue: string | TextDelta[] | null = null;
 
     for (const [key, value] of Object.entries(row.cells)) {
@@ -9612,6 +9767,7 @@ export function registerDocTools(
         throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(ctx)}`);
       }
 
+      rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption);
       if (col.type === "title" || isTitleAliasKey(col.name)) {
         titleValue = normalizeDatabaseRichTextValue(value);
@@ -9640,8 +9796,10 @@ export function registerDocTools(
           applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, createOption);
         }
       });
-      const delta = ctx.pendingUpdate.finish();
-      await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+      if (ctx.pendingUpdate.hasChanges) {
+        const delta = ctx.pendingUpdate.finish();
+        await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
+      }
       return rowBlockIds;
     } finally {
       ctx.doc.destroy();
@@ -9931,9 +10089,11 @@ export function registerDocTools(
       const columns = dbBlock.get("prop:columns");
       if (!(columns instanceof Y.Array)) throw new Error("Database has no columns array");
 
-      // Check for duplicate name
       const existingDefs = readColumnDefs(dbBlock);
-      if (existingDefs.some(c => c.name === parsed.name)) {
+      if (existingDefs.some(c => c.id === parsed.name)) {
+        throw new Error(`Column name '${parsed.name}' matches another column's ID.`);
+      }
+      if (existingDefs.some(c => c.name.trim().toLowerCase() === parsed.name.toLowerCase())) {
         throw new Error(`Column '${parsed.name}' already exists`);
       }
       if (parsed.type === "title" && existingDefs.some(c => c.type === "title")) {
@@ -10034,7 +10194,7 @@ export function registerDocTools(
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
-        name: z.string().min(1).describe("Column display name"),
+        name: z.string().trim().min(1).describe("Column display name"),
         type: z.enum(DATABASE_COLUMN_TYPE_VALUES).default("rich-text").describe("Column type"),
         options: z.array(z.string()).optional().describe("Predefined options for select/multi-select columns"),
         width: z.number().optional().describe("Column width in pixels (default 200)"),
@@ -10362,10 +10522,10 @@ export function registerDocTools(
   ): { kind: "surface" | "block" | "missing"; bound: Bound | null } {
     const surfaceEl = surfaceValueMap.get(id);
     if (surfaceEl instanceof Y.Map) {
-      const xywh = parseXywhString(surfaceEl.get("xywh"));
+      const bound = resolveConnectorEndpointBoundAsBound(surfaceValueMap, blocks, id);
       return {
         kind: "surface",
-        bound: xywh ? { x: xywh.x, y: xywh.y, w: xywh.width, h: xywh.height } : null,
+        bound: bound ?? (surfaceEl.get("type") === "group" ? resolveUnpositionedGroupBound(surfaceValueMap, blocks, id) : null),
       };
     }
     const block = blocks.get(id);
@@ -10377,6 +10537,31 @@ export function registerDocTools(
       };
     }
     return { kind: "missing", bound: null };
+  }
+
+  /** Native groups without their own xywh take their bounds from their members. */
+  function resolveUnpositionedGroupBound(
+    surfaceValueMap: Y.Map<any>,
+    blocks: Y.Map<any>,
+    id: string,
+  ): Bound | null {
+    const pending = [id];
+    const visited = new Set<string>();
+    const bounds: Bound[] = [];
+    while (pending.length > 0) {
+      const childId = pending.pop()!;
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      const child = surfaceValueMap.get(childId);
+      const members = child instanceof Y.Map && child.get("type") === "group" ? child.get("children") : null;
+      if (members instanceof Y.Map && members.size > 0) {
+        for (const memberId of members.keys()) pending.push(memberId);
+      } else {
+        const bound = resolveConnectorEndpointBoundAsBound(surfaceValueMap, blocks, childId);
+        if (bound) bounds.push(bound);
+      }
+    }
+    return encloseBounds(bounds, { padding: 0, titleBand: 0 });
   }
 
   function resolveConnectorEndpointCenter(
@@ -10527,6 +10712,7 @@ export function registerDocTools(
     index: string,
     input: SurfaceElementFields
   ): { elementId: string; data: Record<string, any> } {
+    if (type === "shape" || type === "text") assertCanvasGeometry(input);
     const elementId = generateId();
     const seed = secureRandomInt31();
     switch (type) {
@@ -10696,15 +10882,33 @@ export function registerDocTools(
     rearEndpointStyle:  ["connector"],
   };
 
+  function assertCanvasGeometry({ x, y, width, height }: Pick<SurfaceElementFields, "x" | "y" | "width" | "height">): void {
+    for (const [field, value] of Object.entries({ x, y })) {
+      if (value !== undefined && !Number.isFinite(value)) {
+        throw new Error(`Canvas ${field} must be finite.`);
+      }
+    }
+    for (const [field, value] of Object.entries({ width, height })) {
+      if (value !== undefined && (!Number.isFinite(value) || value <= 0)) {
+        throw new Error(`Canvas ${field} must be finite and positive.`);
+      }
+    }
+  }
+
   function assertConnectorEndpointsExist(
     valueMap: Y.Map<any>,
     blocks: Y.Map<any>,
-    params: Pick<SurfaceElementFields, "sourceId" | "targetId">
+    params: Pick<SurfaceElementFields, "sourceId" | "targetId" | "sourcePosition" | "targetPosition">
   ): void {
     for (const field of ["sourceId", "targetId"] as const) {
       const id = params[field];
       if (id && !(valueMap.get(id) instanceof Y.Map) && !(blocks.get(id) instanceof Y.Map)) {
         throw new Error(`Connector ${field} '${id}' was not found in the surface or document blocks.`);
+      }
+    }
+    for (const field of ["sourcePosition", "targetPosition"] as const) {
+      if (params[field]?.some(value => !Number.isFinite(value))) {
+        throw new Error(`Connector ${field} must use finite coordinates.`);
       }
     }
   }
@@ -10745,33 +10949,41 @@ export function registerDocTools(
         throw new Error(`Group child '${childId}' was not found or is not an eligible canvas block.`);
       }
     }
-    if (groupId !== undefined) {
-      // Mirrors canSafeAddToContainer in framework/std/src/utils/tree.ts:
-      // a group cannot acquire an ancestor as a child. Do not rewrite owners.
-      const pending = [...(children ?? [])];
-      const visited = new Set<string>();
-      while (pending.length > 0) {
-        const id = pending.pop()!;
-        if (id === groupId) throw new Error("Group children would create a cycle.");
-        if (visited.has(id)) continue;
-        visited.add(id);
-        const element = valueMap.get(id);
-        if (element instanceof Y.Map) {
-          const members = element.get("children");
-          if (members instanceof Y.Map) pending.push(...members.keys());
-        } else {
-          const block = blocks.get(id);
-          if (block instanceof Y.Map) {
-            pending.push(...childIdsFrom(block.get("sys:children")));
-            const members = block.get("prop:childElementIds");
-            if (members instanceof Y.Map) pending.push(...members.keys());
-            else if (members && (
-              Object.getPrototypeOf(members) === Object.prototype || Object.getPrototypeOf(members) === null
-            )) pending.push(...Object.keys(members));
-          }
-        }
+    if (groupId !== undefined && canvasChildrenReachOwner(valueMap, blocks, children ?? [], groupId)) {
+      throw new Error("Group children would create a cycle.");
+    }
+  }
+
+  // Mirrors BlockSuite's canSafeAddToContainer for frame and group memberships.
+  function canvasChildrenReachOwner(
+    valueMap: Y.Map<any> | undefined,
+    blocks: Y.Map<any>,
+    childIds: string[],
+    ownerId: string,
+  ): boolean {
+    const pending = [...childIds];
+    const visited = new Set<string>();
+    while (pending.length > 0) {
+      const id = pending.pop()!;
+      if (id === ownerId) return true;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const element = valueMap?.get(id);
+      if (element instanceof Y.Map) {
+        const members = element.get("children");
+        if (members instanceof Y.Map) pending.push(...members.keys());
+      } else {
+        const block = blocks.get(id);
+        if (!(block instanceof Y.Map)) continue;
+        pending.push(...childIdsFrom(block.get("sys:children")));
+        const members = block.get("prop:childElementIds");
+        if (members instanceof Y.Map) pending.push(...members.keys());
+        else if (members && (
+          Object.getPrototypeOf(members) === Object.prototype || Object.getPrototypeOf(members) === null
+        )) pending.push(...Object.keys(members));
       }
     }
+    return false;
   }
 
   /** Applies one partial update to an element of the open surface map; shared by the single and batch update tools. */
@@ -10807,6 +11019,7 @@ export function registerDocTools(
       params.height !== undefined;
     if (geomProvided) {
       if (elementType === "shape" || elementType === "text") {
+        assertCanvasGeometry(params);
         const current = parseXywhString(el.get("xywh")) ?? {
           x: 0,
           y: 0,
@@ -11043,33 +11256,22 @@ export function registerDocTools(
           ctx.value.delete(params.elementId); // Malformed map: remove the element itself only.
         }
       } else {
+        for (const candidate of ctx.value.values()) {
+          if (!(candidate instanceof Y.Map) || candidate.get("type") !== "mindmap") continue;
+          const children = candidate.get("children");
+          if (children instanceof Y.Map && children.has(params.elementId)) {
+            throw new Error("Cannot delete a native mindmap node as a surface element. Delete its owning mindmap instead.");
+          }
+        }
         ctx.value.delete(params.elementId);
       }
 
-      const prunedConnectors: string[] = [];
-      if (params.pruneConnectors) {
-        const deletedIds = new Set([params.elementId, ...deletedNodes]);
-        const toDelete: string[] = [];
-        for (const [otherId, otherVal] of ctx.value.entries()) {
-          if (!(otherVal instanceof Y.Map)) continue;
-          if (otherVal.get("type") !== "connector") continue;
-          const source = otherVal.get("source");
-          const target = otherVal.get("target");
-          const srcId =
-            source instanceof Y.Map ? source.get("id") : source && typeof source === "object" ? (source as any).id : undefined;
-          const tgtId =
-            target instanceof Y.Map ? target.get("id") : target && typeof target === "object" ? (target as any).id : undefined;
-          if (deletedIds.has(srcId) || deletedIds.has(tgtId)) {
-            toDelete.push(String(otherId));
-          }
-        }
-        for (const id of toDelete) {
-          ctx.value.delete(id);
-          prunedConnectors.push(id);
-        }
-      }
+      const deletedIds = [params.elementId, ...deletedNodes];
+      const prunedConnectors = params.pruneConnectors
+        ? pruneBoundSurfaceConnectors(ctx.value, new Set(deletedIds))
+        : [];
 
-      pruneFromFrameChildElementIds(blocks, [params.elementId, ...deletedNodes, ...prunedConnectors]);
+      pruneDeletedCanvasOwnership(blocks, [...deletedIds, ...prunedConnectors]);
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(
@@ -11119,6 +11321,9 @@ export function registerDocTools(
 
       // All-missing is legit here: it's how callers clear ownership.
       const surfaceCtx = getSurfaceElementsValueMap(blocks, { create: false });
+      if (canvasChildrenReachOwner(surfaceCtx?.value, blocks, params.childElementIds, params.blockId)) {
+        throw new Error("Frame children would create a cycle.");
+      }
       const surfaceValueMap = surfaceCtx?.value ?? new Y.Map<any>();
       const ownedIds: string[] = [];
       const missing: string[] = [];
@@ -11238,6 +11443,7 @@ export function registerDocTools(
       const ignored: string[] = [];
 
       if (params.x !== undefined || params.y !== undefined || params.width !== undefined || params.height !== undefined) {
+        assertCanvasGeometry(params);
         const prev = parseXywhString(block.get("prop:xywh")) ?? { x: 0, y: 0, width: 0, height: 0 };
         if (flavour === "affine:image") {
           // A page image can store its size in prop:width/height while xywh is
@@ -11441,7 +11647,7 @@ export function registerDocTools(
       if (textBlock) {
         const rawText = textBlock.get("prop:text");
         const textMatches = typeof params.text === "string"
-          ? asText(rawText) === params.text
+          ? asBlockText(rawText) === params.text
           : isDeepStrictEqual(richTextValueToDeltas(rawText) ?? [], canonicalTextDeltas(params.text));
         if (!textMatches) {
           textBlock.set("prop:text", makeText(params.text));
@@ -11455,7 +11661,7 @@ export function registerDocTools(
       }
       // Versions through v1.7.0 stored the body on the callout itself. Once a
       // replacement is saved in a paragraph, the old text must stop appearing in reads.
-      if (requestedType === "callout" && asText(block.get("prop:text")).length > 0) {
+      if (requestedType === "callout" && asBlockText(block.get("prop:text")).length > 0) {
         block.delete("prop:text");
         markChanged("text");
       }
@@ -11713,7 +11919,7 @@ export function registerDocTools(
         : !isDeepStrictEqual(previousDeltas, nextDeltas);
 
       if (changed) {
-        writeTableCellText(block, rowId, columnId, nextText);
+        writeTableCellText(block, rowId, columnId, nextText, table.storage);
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(
           socket,
@@ -11799,7 +12005,7 @@ export function registerDocTools(
         const previousWidth = table.columnWidths[column];
         if (previousWidth === width) return;
         const columnId = table.columnIds[column];
-        writeTableColumnWidth(block, columnId, width);
+        writeTableColumnWidth(block, columnId, width, table.storage);
         changedColumns.push({ column, columnId, previousWidth, width });
       });
 
@@ -11899,7 +12105,7 @@ export function registerDocTools(
         );
       }
 
-      removeBlockFromParents(blocks, params.blockId);
+      removeDeletedBlockReferences(blocks, new Set([params.blockId]));
       const moveType: AppendBlockCanonicalType = flavour === "affine:note"
         ? "note"
         : flavour === "affine:frame"
@@ -11999,67 +12205,26 @@ export function registerDocTools(
       const candidateIds = deleteRecursive
         ? collectDescendantBlockIds(blocks, [params.blockId])
         : [params.blockId];
+      if (candidateIds.some(id => {
+        const candidate = blocks.get(id);
+        return candidate instanceof Y.Map && candidate.get("sys:flavour") === "affine:page";
+      })) {
+        throw new Error("Refusing to delete a block with a descendant reference to the page root.");
+      }
       const deletedBlocks = candidateIds
         .map(id => blockSnapshot(blocks, id))
         .filter((entry): entry is Record<string, unknown> => entry !== null);
       const deletedBlock = deletedBlocks.find(entry => entry.id === params.blockId) ?? null;
-      const deletedIds: string[] = [];
-      const walk = (id: string) => {
-        const b = blocks.get(id);
-        if (!(b instanceof Y.Map)) return;
-        if (deleteRecursive) {
-          const children = b.get("sys:children");
-          if (children instanceof Y.Array) {
-            for (const c of children.toArray()) {
-              if (typeof c === "string") walk(c);
-            }
-          }
-        }
-        blocks.delete(id);
-        deletedIds.push(id);
-      };
-      walk(params.blockId);
-
-      for (const [, maybeParent] of blocks.entries()) {
-        if (!(maybeParent instanceof Y.Map)) continue;
-        const kids = maybeParent.get("sys:children");
-        if (!(kids instanceof Y.Array)) continue;
-        const arr = kids.toArray();
-        for (let i = arr.length - 1; i >= 0; i--) {
-          if (typeof arr[i] === "string" && deletedIds.includes(arr[i] as string)) {
-            kids.delete(i, 1);
-          }
-        }
-      }
+      const deletedIds = candidateIds.filter(id => blocks.get(id) instanceof Y.Map).reverse();
+      for (const id of deletedIds) blocks.delete(id);
+      const deletedIdSet = new Set(deletedIds);
+      removeDeletedBlockReferences(blocks, deletedIdSet);
 
       // Mirror delete_surface_element's pruneConnectors semantics.
-      const prunedConnectors: string[] = [];
-      if (params.pruneConnectors) {
-        const ctx = getSurfaceElementsValueMap(blocks, { create: false });
-        if (ctx) {
-          const toDelete: string[] = [];
-          for (const [otherId, otherVal] of ctx.value.entries()) {
-            if (!(otherVal instanceof Y.Map)) continue;
-            if (otherVal.get("type") !== "connector") continue;
-            const source = otherVal.get("source");
-            const target = otherVal.get("target");
-            const srcId = source && typeof source === "object" ? (source as any).id : undefined;
-            const tgtId = target && typeof target === "object" ? (target as any).id : undefined;
-            if (
-              (typeof srcId === "string" && deletedIds.includes(srcId)) ||
-              (typeof tgtId === "string" && deletedIds.includes(tgtId))
-            ) {
-              toDelete.push(String(otherId));
-            }
-          }
-          for (const id of toDelete) {
-            ctx.value.delete(id);
-            prunedConnectors.push(id);
-          }
-        }
-      }
+      const ctx = params.pruneConnectors ? getSurfaceElementsValueMap(blocks, { create: false }) : null;
+      const prunedConnectors = ctx ? pruneBoundSurfaceConnectors(ctx.value, deletedIdSet) : [];
 
-      pruneFromFrameChildElementIds(blocks, [...deletedIds, ...prunedConnectors]);
+      pruneDeletedCanvasOwnership(blocks, [...deletedIds, ...prunedConnectors]);
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(
@@ -12133,38 +12298,47 @@ export function registerDocTools(
       const collectNoteText = (rootId: string): string[] => {
         const out: string[] = [];
         const seen = new Set<string>();
-        const visit = (id: string) => {
-          if (seen.has(id)) return;
-          seen.add(id);
-          const b = blocks.get(id);
-          if (!(b instanceof Y.Map)) return;
-          const t = asText(b.get("prop:text"));
-          if (t) out.push(t);
-          for (const childId of childIdsFrom(b.get("sys:children"))) {
-            visit(childId);
+        const pending: string[] = [];
+        const root = blocks.get(rootId);
+        if (!(root instanceof Y.Map)) return out;
+        const pushChildren = (block: Y.Map<any>) => {
+          const children = childIdsFrom(block.get("sys:children"));
+          for (let index = children.length - 1; index >= 0; index--) {
+            pending.push(children[index]);
           }
         };
-        const root = blocks.get(rootId);
-        if (root instanceof Y.Map) {
-          for (const childId of childIdsFrom(root.get("sys:children"))) {
-            visit(childId);
-          }
+        pushChildren(root);
+        while (pending.length > 0) {
+          const id = pending.pop()!;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const block = blocks.get(id);
+          if (!(block instanceof Y.Map)) continue;
+          const line = asText(block.get("prop:text"));
+          if (line) out.push(line);
+          pushChildren(block);
         }
         return out;
       };
 
       // Structured tree rather than flat-joined text so markdown-seeded notes
       // round-trip with heading/paragraph/list structure intact.
-      const collectNoteChildren = (rootId: string): Array<Record<string, any>> => {
+      const maxNoteChildrenDepth = 512;
+      const collectNoteChildren = (rootId: string) => {
         const result: Array<Record<string, any>> = [];
         const seen = new Set<string>();
-        const visit = (id: string): Record<string, any> | null => {
+        let truncated = false;
+        const visit = (id: string, depth: number): Record<string, any> | null => {
           if (seen.has(id)) return null;
-          seen.add(id);
           const b = blocks.get(id);
           if (!(b instanceof Y.Map)) return null;
           const childFlavour = b.get("sys:flavour");
           if (typeof childFlavour !== "string") return null;
+          if (depth > maxNoteChildrenDepth) {
+            truncated = true;
+            return null;
+          }
+          seen.add(id);
           const entry: Record<string, any> = { id, flavour: childFlavour };
           const t = asText(b.get("prop:text"));
           if (t) entry.text = t;
@@ -12176,7 +12350,7 @@ export function registerDocTools(
           if (typeof language === "string" && language.length > 0) entry.language = language;
           const subChildren: Array<Record<string, any>> = [];
           for (const childId of childIdsFrom(b.get("sys:children"))) {
-            const c = visit(childId);
+            const c = visit(childId, depth + 1);
             if (c) subChildren.push(c);
           }
           if (subChildren.length) entry.children = subChildren;
@@ -12185,11 +12359,11 @@ export function registerDocTools(
         const root = blocks.get(rootId);
         if (root instanceof Y.Map) {
           for (const childId of childIdsFrom(root.get("sys:children"))) {
-            const c = visit(childId);
+            const c = visit(childId, 1);
             if (c) result.push(c);
           }
         }
-        return result;
+        return { children: result, truncated };
       };
 
       const edgelessBlocks: Record<string, any>[] = [];
@@ -12230,7 +12404,9 @@ export function registerDocTools(
           const lines = collectNoteText(String(id));
           entry.text = lines.length ? lines.join("\n") : null;
           // `text` is the flat-join legacy view; `children` carries structure.
-          entry.children = collectNoteChildren(String(id));
+          const { children, truncated } = collectNoteChildren(String(id));
+          entry.children = children;
+          if (truncated) entry.childrenTruncated = true;
           entry.displayMode = raw.get("prop:displayMode") ?? null;
           const bg = raw.get("prop:background");
           entry.background = bg instanceof Y.Map ? bg.toJSON() : bg ?? null;
