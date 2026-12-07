@@ -1091,6 +1091,22 @@ function dependencies(overrides = {}) {
   frame.set("prop:childElementIds", frameMembers);
   blocks.set("frame", frame);
 
+  const groupMembers = new Y.Map([["embed-1", true], ["unrelated-embed", true], ["nested-group", true]]);
+  const nestedMembers = new Y.Map([["embed-2", true]]);
+  const unrelatedMembers = new Y.Map([["embed-2", true]]);
+  const surface = new Y.Map([
+    ["sys:flavour", "affine:surface"],
+    ["prop:elements", new Y.Map([
+      ["type", "$blocksuite:internal:native$"],
+      ["value", new Y.Map([
+        ["group", new Y.Map([["type", "group"], ["children", groupMembers]])],
+        ["nested-group", new Y.Map([["type", "group"], ["children", nestedMembers]])],
+        ["mindmap", new Y.Map([["type", "mindmap"], ["children", unrelatedMembers]])],
+      ])],
+    ])],
+  ]);
+  blocks.set("surface", surface);
+
   for (const [blockId, flavour, pageId] of [
     ["embed-1", "affine:embed-linked-doc", "doc-1"],
     ["embed-2", "affine:embed-synced-doc", "doc-1"],
@@ -1110,6 +1126,9 @@ function dependencies(overrides = {}) {
   assert.deepEqual(childrenB.toArray(), ["unrelated-embed"]);
   assert.deepEqual([...frameMembers.keys()], ["unrelated-embed"]);
   assert.equal(frame.get("prop:xywh"), "[10,20,300,400]");
+  assert.deepEqual(groupMembers.toJSON(), { "unrelated-embed": true, "nested-group": true });
+  assert.deepEqual(nestedMembers.toJSON(), {});
+  assert.deepEqual(unrelatedMembers.toJSON(), { "embed-2": true });
   assert.deepEqual(collectLinkedChildIds(blocks), ["doc-2"]);
   assert.equal(removeEmbeddedLinkedDocumentBlocks(blocks, "doc-1"), 0);
 }
