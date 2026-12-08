@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.3] - 2026-12-08
+
 ### Fixed
 - Return the blob key and file metadata of attachment blocks, so their files can be downloaded with `get_blob`: `read_doc` and `get_edgeless_canvas` include `sourceId`, `blobUri`, `name`, `size`, `mimeType`, `caption`, and `embed`, image rows also include `blobUri`, and Markdown exports render attachments as `[name](affine://blob/<key>)` links instead of an unsupported placeholder. Export also reports fidelity loss because Markdown re-import cannot restore attachment blocks or their metadata from links.
 
@@ -1206,4 +1208,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.17.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.0
 [3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
 [3.17.2]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.2
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.2...HEAD
+[3.17.3]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.3
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.3...HEAD
