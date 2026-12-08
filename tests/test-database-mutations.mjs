@@ -2,6 +2,7 @@ import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
 import * as Y from "yjs";
 import { WebSocketServer } from "ws";
+import { generateKeyBetween } from "fractional-indexing";
 import { z } from "zod/v3";
 import { coordinateTool } from "../dist/toolCoordination.js";
 import { toolOutputSchemaFor } from "../dist/toolOutputSchemas.js";
@@ -325,6 +326,126 @@ try {
     databaseBlockId, rowBlockIds: [untitled.rowBlockId, namedById.rowBlockId],
   });
   assert.deepEqual(inserted.rows.map(row => row.title), [null, "A title"]);
+
+  const attachmentDbId = "attachment-database";
+  const attachmentDb = seedBlock(attachmentDbId, "affine:database", []);
+  attachmentDb.set("prop:columns", Y.Array.from([yMap({ id: "file-column", name: "Title", type: "attachment" })]));
+  attachmentDb.set("prop:cells", new Y.Map());
+  const attachment = { sourceId: "blob-one", name: "one.pdf", mimeType: "application/pdf", size: 12 };
+  const secondAttachment = { sourceId: "blob-two", name: "two.png" };
+  const createdAttachmentRow = await call("add_database_row", {
+    databaseBlockId: attachmentDbId, cells: { Title: attachment },
+  });
+  const attachmentRowId = createdAttachmentRow.rowBlockId;
+  const attachmentCells = attachmentDb.get("prop:cells");
+  const storedValue = () => attachmentCells.get(attachmentRowId).get("file-column").get("value");
+  let nativeValue = storedValue();
+  assert.deepEqual(Object.keys(nativeValue), ["blob-one"]);
+  assert.deepEqual({ ...nativeValue["blob-one"], order: undefined }, {
+    id: "blob-one", name: "one.pdf", mime: "application/pdf", size: 12, order: undefined,
+  });
+  assert.match(nativeValue["blob-one"].order, /^[A-Za-z0-9]+0[1-9A-Za-z]{32}$/);
+  assert.doesNotThrow(() => generateKeyBetween(nativeValue["blob-one"].order.slice(0, -33), null));
+  assert.equal(blocks.get(attachmentRowId).get("prop:text").toString(), "");
+  const readAttachment = async (compact = false) => (await call("read_database_cells", {
+    databaseBlockId: attachmentDbId, rowBlockIds: [attachmentRowId], compact,
+  })).rows[0];
+  assert.deepEqual((await readAttachment()).cells.Title.value, [attachment]);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: attachmentRowId,
+    cells: { "file-column": [attachment, secondAttachment] },
+  });
+  nativeValue = storedValue();
+  assert.deepEqual(Object.keys(nativeValue), ["blob-one", "blob-two"]);
+  assert.ok(nativeValue["blob-one"].order < nativeValue["blob-two"].order);
+  assert.equal(nativeValue["blob-two"].id, "blob-two");
+  assert.equal(Object.hasOwn(nativeValue["blob-two"], "mime"), false);
+  assert.deepEqual((await readAttachment(true)).cells.Title, [attachment, secondAttachment]);
+  assert.equal(blocks.get(attachmentRowId).get("prop:text").toString(), "");
+  await rejects("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: attachmentRowId,
+    cells: { Title: [attachment, attachment] },
+  }, /duplicate attachment sourceId/);
+  const batchAttachments = await call("add_database_rows", {
+    databaseBlockId: attachmentDbId,
+    rows: [{ cells: { "file-column": secondAttachment } }, { cells: { Title: attachment } }],
+  });
+  assert.equal(batchAttachments.rowBlockIds.length, 2);
+  await call("update_database_rows", {
+    databaseBlockId: attachmentDbId,
+    rows: [{ rowBlockId: attachmentRowId, cells: { Title: [] } }],
+  });
+  assert.deepEqual(storedValue(), {});
+  assert.deepEqual((await readAttachment()).cells.Title.value, []);
+
+  attachmentCells.get(attachmentRowId).get("file-column").set("value", {
+    later: { id: "later", name: "later.txt", mime: "", order: "a1" },
+    earlier: { id: "earlier", name: "earlier.txt", mime: "text/plain", order: "a0" },
+  });
+  const nativeAttachments = (await readAttachment()).cells.Title.value;
+  assert.deepEqual(nativeAttachments, [
+    { sourceId: "earlier", name: "earlier.txt", mimeType: "text/plain" },
+    { sourceId: "later", name: "later.txt" },
+  ]);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: attachmentRowId,
+    cells: { Title: nativeAttachments },
+  });
+  assert.deepEqual((await readAttachment()).cells.Title.value, nativeAttachments);
+  assert.equal(Object.hasOwn(storedValue().later, "mime"), false, "blank native MIME is omitted on round-trip");
+
+  attachmentCells.get(attachmentRowId).get("file-column").set("value", yMap({
+    native: yMap({ id: "native", name: "native.txt", order: "a0" }),
+  }));
+  assert.deepEqual((await readAttachment()).cells.Title.value, [{ sourceId: "native", name: "native.txt" }]);
+  attachmentCells.get(attachmentRowId).get("file-column").set("value", Y.Array.from([attachment]));
+  assert.deepEqual((await readAttachment()).cells.Title.value, [attachment], "legacy array values remain readable");
+  attachmentCells.get(attachmentRowId).get("file-column").set("value", {
+    invalid: { id: "different", name: "bad.txt", order: "a0" },
+  });
+  await assert.rejects(invoke("read_database_cells", {
+    databaseBlockId: attachmentDbId, rowBlockIds: [attachmentRowId],
+  }), /invalid native attachment entry/);
+
+  attachmentDb.get("prop:columns").push([yMap({ id: "row-title", name: "Name", type: "title" })]);
+  const titledAttachmentRow = await call("add_database_row", {
+    databaseBlockId: attachmentDbId, cells: { Name: "Keep title", Title: attachment },
+  });
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: secondAttachment },
+  });
+  const titledRead = await call("read_database_cells", {
+    databaseBlockId: attachmentDbId, rowBlockIds: [titledAttachmentRow.rowBlockId],
+  });
+  assert.equal(titledRead.rows[0].title, "Keep title");
+  assert.deepEqual(titledRead.rows[0].cells.Title.value, [secondAttachment]);
+
+  const linkDbId = "link-title-alias-database";
+  const linkDb = seedBlock(linkDbId, "affine:database", []);
+  linkDb.set("prop:columns", Y.Array.from([
+    yMap({ id: "row-title", name: "Name", type: "title" }),
+    yMap({ id: "link-column", name: "Title", type: "link" }),
+  ]));
+  linkDb.set("prop:cells", new Y.Map());
+  const originalLinkTitle = "https://example.com/original";
+  const updatedLinkTitle = "https://example.com/updated";
+  const linkTitleRow = await call("add_database_row", {
+    databaseBlockId: linkDbId, cells: { Title: originalLinkTitle },
+  });
+  const readLinkTitleRow = async () => (await call("read_database_cells", {
+    databaseBlockId: linkDbId, rowBlockIds: [linkTitleRow.rowBlockId],
+  })).rows[0];
+  const originalLinkRow = await readLinkTitleRow();
+  assert.equal(originalLinkRow.title, originalLinkTitle);
+  assert.equal(originalLinkRow.cells.Title.value, originalLinkTitle);
+  await call("update_database_row", {
+    databaseBlockId: linkDbId, rowBlockId: linkTitleRow.rowBlockId,
+    cells: { Title: updatedLinkTitle },
+  });
+  const updatedLinkRow = await readLinkTitleRow();
+  assert.equal(updatedLinkRow.title, updatedLinkTitle);
+  assert.equal(updatedLinkRow.cells.Title.value, updatedLinkTitle);
 
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {

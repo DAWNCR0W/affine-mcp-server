@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Support attachment database columns and attachment cell reads/writes using uploaded AFFiNE blob references.
+
 ## [3.17.3] - 2026-12-08
 
 ### Fixed

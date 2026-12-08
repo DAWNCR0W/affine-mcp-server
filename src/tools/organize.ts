@@ -103,7 +103,7 @@ function isValidOrganizeIndex(index: string): boolean {
 }
 
 // Adapted from AFFiNE's packages/common/infra/src/utils/fractional-indexing.ts
-function generateFractionalIndexingKeyBetween(
+export function generateFractionalIndexingKeyBetween(
   a: string | null,
   b: string | null
 ): string {
