@@ -66,13 +66,25 @@ try {
     assert.equal(uploaded.source, fixture.file ? 'file' : 'content');
     assert.equal(uploaded.size, fixture.bytes.length);
     assert.equal(uploaded.filename, fixture.filename);
-    await call('append_block', {
+    const { blockId } = (await call('append_block', {
       workspaceId, docId, sourceId: key, name: fixture.filename,
       type: fixture.type === 'image' ? 'image' : 'attachment',
       mimeType: fixture.contentType, size: fixture.bytes.length,
-    });
+    })).receipt;
+    // read_doc must expose the blob reference, so a reader can download the
+    // file without knowing the upload receipt.
+    const [row] = (await call('read_doc', { workspaceId, docId, blockIds: [blockId] })).receipt.blocks;
+    const blobUri = `affine://blob/${encodeURIComponent(key)}`;
+    assert.equal(row.sourceId, key);
+    assert.equal(row.blobUri, blobUri);
+    if (fixture.type !== 'image') {
+      assert.equal(row.flavour, 'affine:attachment');
+      assert.equal(row.name, fixture.filename);
+      assert.equal(row.mimeType, fixture.contentType);
+      assert.equal(row.size, fixture.bytes.length);
+    }
     const { result, receipt } = await call('get_blob', {
-      workspaceId, docId, key: fixture.file ? `affine://blob/${encodeURIComponent(key)}` : key,
+      workspaceId, docId, key: fixture.file ? row.blobUri : key,
     });
     assert.equal(receipt.size, fixture.bytes.length);
     assert.equal(receipt.sha256, createHash('sha256').update(fixture.bytes).digest('hex'));
@@ -91,7 +103,7 @@ try {
     });
     assert.equal(saved.result.content.length, 1, `${fixture.name} outputPath returns metadata only`);
     assert.deepEqual(await readFile(outputPath), fixture.bytes);
-    console.log(`PASS blob live ${fixture.name}: upload/download bytes, MIME, size, SHA-256 and outputPath file`);
+    console.log(`PASS blob live ${fixture.name}: read_doc blob reference, upload/download bytes, MIME, size, SHA-256 and outputPath file`);
   }
 } catch (error) {
   errors.push(error);

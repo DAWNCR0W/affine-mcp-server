@@ -38,10 +38,11 @@ and [ws](https://github.com/advisories/GHSA-37g9-w4hg-h9qr). The bundle applies
 to regular npm installs and `npx --package=affine-mcp-server affine-mcp`.
 Source and Docker builds use the patched versions from the repository lockfile.
 
-For older packages and separate copies of these dependencies in a consumer
-project, npm applies dependency overrides from that project's root
-`package.json`. Merge these entries into that manifest and run `npm install`
-to refresh its lockfile.
+For older AFFiNE MCP releases, merge these overrides into the consumer project's
+root `package.json` and run `npm install` to refresh the lockfile. These entries
+apply to `cross-spawn` under `@modelcontextprotocol/sdk` and `ws` under
+`engine.io-client`. Run `npm ls cross-spawn ws` to check the versions in your
+project and identify any copies installed through other dependencies.
 
 ```json
 {

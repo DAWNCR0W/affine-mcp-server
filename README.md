@@ -6,7 +6,7 @@
 
 Search and edit documents, update databases, and build edgeless canvases with MCP.
 
-[![Release version](https://img.shields.io/badge/version-3.17.2-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.17.3-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -146,7 +146,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.17.2
+  ghcr.io/dawncr0w/affine-mcp-server:3.17.3
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -201,6 +201,9 @@ rejects MCP writes before they run. [Realtime compatibility and overrides](docs/
 The [edgeless cookbook](docs/edgeless-canvas-cookbook.md) shows a canvas assembled
 from frames, connectors, and native notes. See the [tool reference](docs/tool-reference.md)
 for supported operations and exact arguments.
+
+Use `export_with_fidelity_report` before a Markdown migration. Markdown re-import
+cannot restore attachment blocks or their metadata from blob links.
 
 ### Control what clients see
 

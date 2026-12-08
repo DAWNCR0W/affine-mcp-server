@@ -1,5 +1,17 @@
 # Release Notes
 
+## Version 3.17.3 (2026-12-08)
+
+### Fixed
+- Download an existing attachment by passing its `blobUri` and the same `docId` from `read_doc` or `get_edgeless_canvas` to `get_blob`. Full reads include the filename, size, MIME type, caption, and embed state. Compact and outline document reads retain the download reference.
+- Keep attachment blob links in Markdown exports and report fidelity loss because Markdown re-import cannot restore the original attachment blocks or their metadata.
+
+### Upgrade
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.17.3`, then restart the MCP server.
+
+### Thanks
+- Thanks to @NazarkinRoman for reporting the attachment issue and contributing the fix and download test in [#550](https://github.com/DAWNCR0W/affine-mcp-server/pull/550).
+
 ## Version 3.17.2 (2026-12-07)
 
 ### Security
