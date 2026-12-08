@@ -9179,7 +9179,7 @@ export function registerDocTools(
     return entries.map(({ id, name, mime, size }) => ({
       sourceId: id,
       name,
-      ...(mime === undefined ? {} : { mimeType: mime }),
+      ...(mime?.trim() ? { mimeType: mime } : {}),
       ...(size === undefined ? {} : { size }),
     }));
   }
@@ -9197,13 +9197,13 @@ export function registerDocTools(
 
     for (const [key, value] of Object.entries(cells)) {
       const col = findDatabaseColumn(key, lookup);
-      if (isTitleAliasKey(key) && (!col || col.type === "title" || col.type === "rich-text")) {
+      if (isTitleAliasKey(key) && col?.type !== "attachment") {
         return normalizeDatabaseRichTextValue(value);
       }
     }
 
     const namedTitleColumn = lookup.colByNameLower.get("title");
-    if (namedTitleColumn && (namedTitleColumn.type === "title" || namedTitleColumn.type === "rich-text")) {
+    if (namedTitleColumn && namedTitleColumn.type !== "attachment") {
       const value = databaseRecordValue(cells, namedTitleColumn.name) ?? databaseRecordValue(cells, namedTitleColumn.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
@@ -9950,7 +9950,7 @@ export function registerDocTools(
 
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption);
-      if (col.type === "title" || (col.type === "rich-text" && isTitleAliasKey(col.name))) {
+      if (col.type === "title" || (col.type !== "attachment" && isTitleAliasKey(col.name))) {
         titleValue = normalizeDatabaseRichTextValue(value);
       }
     }

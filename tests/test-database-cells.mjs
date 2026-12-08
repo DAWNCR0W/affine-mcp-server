@@ -424,13 +424,32 @@ async function main() {
       rowBlockIds: [attachmentRow.rowBlockId],
     });
     expectArrayEqual(attachmentAfterAdd.rows[0]?.cells.Attachments.value, [attachmentValues[0]], 'attachment cell after add_database_row');
-    const attachmentBlob = await call('get_blob', {
+    const attachmentBlobArgs = {
       workspaceId: state.workspaceId,
       docId: state.docId,
       key: attachmentAfterAdd.rows[0].cells.Attachments.value[0].sourceId,
-      metadataOnly: true,
-    });
+    };
+    if (process.env.AFFINE_REVISION === '0.27.5-beta.4') {
+      // This release rejects cell-only references and maps blob_not_referenced to HTTP 500.
+      await expectToolFailure('get_blob', attachmentBlobArgs, 'Blob download failed with HTTP 500.');
+      await call('append_block', {
+        workspaceId: state.workspaceId,
+        docId: state.docId,
+        type: 'attachment',
+        ...attachmentValues[0],
+      });
+      await settle();
+    }
+    const download = await client.callTool(
+      { name: 'get_blob', arguments: attachmentBlobArgs },
+      undefined,
+      { timeout: TOOL_TIMEOUT_MS },
+    );
+    const attachmentBlob = assertResult('get_blob', download);
     expectEqual(attachmentBlob.size, attachmentValues[0].size, 'uploaded attachment blob size');
+    const payload = download.content.find(item => item.type === 'resource');
+    assert.ok(payload?.resource?.blob, 'attachment download returns an MCP binary resource');
+    assert.deepEqual(Buffer.from(payload.resource.blob, 'base64'), Buffer.from(attachmentContents[0]));
 
     await call('update_database_row', {
       workspaceId: state.workspaceId,

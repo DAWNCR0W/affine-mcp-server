@@ -183,8 +183,9 @@ formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
 `{rowBlockId, title, linkedDocId?, cells: {columnName: value}}`. Values are select
-labels, multi-select label arrays, UTC ISO date strings, numbers, booleans, or
-plain text. Absent cells remain omitted; missing values compare as null.
+labels, multi-select label arrays, UTC ISO date strings, numbers, booleans,
+plain text, or arrays of attachment references. Absent cells remain omitted and
+compare as null.
 Computed `created-time` and `created-by` values always come from row metadata,
 even if stale stored cell entries exist for those columns.
 Reference-bearing cells use `{value, deltas}` with complete runs, and
@@ -477,9 +478,15 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 | `update_database_view` | Reorder or hide/show columns in an existing table or kanban view | `columnOrder` is a full list of IDs. `hiddenColumnIds` sets the entire hidden set. Use `[]` to show all or omit it to keep current visibility. |
 | `delete_database_row` | Delete a row by row block id | Destructive |
 | `read_database_columns` | Read schema metadata, types, options, and view mappings | Useful before edits |
-| `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas. Attachment cells return arrays of blob references, not binary content; `mimeType` and `size` are included only when present. Use `get_blob` to retrieve a file. |
+| `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas. Attachment cells return arrays of blob references. `mimeType` and `size` are included when available. See the download behavior below. |
 | `update_database_row` | Update multiple cells on a row at once | Rich-text deltas are preserved; attachment values use the same blob-reference shape as `add_database_row` and `[]` clears the cell; `createOption` defaults to `true` |
 | `update_database_rows` | Update 1–200 distinct rows in one database | Each entry accepts `rowBlockId`, `cells` and optional `linkedDocId`, with shared `createOption` and `expectedRevision`. Attachment cells use the same blob-reference shape as `update_database_row`; `[]` clears the cell. Validates the entire batch before one content write. Returns `{ updated, rowBlockIds, revision }` with row IDs in input order. |
+
+To download an attachment on AFFiNE 0.27.4, pass the cell's `sourceId` to
+`get_blob` as `key`. AFFiNE 0.27.5-beta.4 requires `docId` and a reference to the
+same blob in an attachment or image block in that document. A reference stored
+only in a database cell is rejected by that server version. Reading and
+editing the cell are still supported.
 
 To add or update one row with a batch tool, wrap the single row's fields in
 `rows: [row]`. The first row ID is `rowBlockIds[0]`, and `added` or `updated`

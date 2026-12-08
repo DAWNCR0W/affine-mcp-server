@@ -379,13 +379,21 @@ try {
   assert.deepEqual((await readAttachment()).cells.Title.value, []);
 
   attachmentCells.get(attachmentRowId).get("file-column").set("value", {
-    later: { id: "later", name: "later.txt", order: "a1" },
+    later: { id: "later", name: "later.txt", mime: "", order: "a1" },
     earlier: { id: "earlier", name: "earlier.txt", mime: "text/plain", order: "a0" },
   });
-  assert.deepEqual((await readAttachment()).cells.Title.value, [
+  const nativeAttachments = (await readAttachment()).cells.Title.value;
+  assert.deepEqual(nativeAttachments, [
     { sourceId: "earlier", name: "earlier.txt", mimeType: "text/plain" },
     { sourceId: "later", name: "later.txt" },
   ]);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: attachmentRowId,
+    cells: { Title: nativeAttachments },
+  });
+  assert.deepEqual((await readAttachment()).cells.Title.value, nativeAttachments);
+  assert.equal(Object.hasOwn(storedValue().later, "mime"), false, "blank native MIME is omitted on round-trip");
+
   attachmentCells.get(attachmentRowId).get("file-column").set("value", yMap({
     native: yMap({ id: "native", name: "native.txt", order: "a0" }),
   }));
@@ -412,6 +420,32 @@ try {
   });
   assert.equal(titledRead.rows[0].title, "Keep title");
   assert.deepEqual(titledRead.rows[0].cells.Title.value, [secondAttachment]);
+
+  const linkDbId = "link-title-alias-database";
+  const linkDb = seedBlock(linkDbId, "affine:database", []);
+  linkDb.set("prop:columns", Y.Array.from([
+    yMap({ id: "row-title", name: "Name", type: "title" }),
+    yMap({ id: "link-column", name: "Title", type: "link" }),
+  ]));
+  linkDb.set("prop:cells", new Y.Map());
+  const originalLinkTitle = "https://example.com/original";
+  const updatedLinkTitle = "https://example.com/updated";
+  const linkTitleRow = await call("add_database_row", {
+    databaseBlockId: linkDbId, cells: { Title: originalLinkTitle },
+  });
+  const readLinkTitleRow = async () => (await call("read_database_cells", {
+    databaseBlockId: linkDbId, rowBlockIds: [linkTitleRow.rowBlockId],
+  })).rows[0];
+  const originalLinkRow = await readLinkTitleRow();
+  assert.equal(originalLinkRow.title, originalLinkTitle);
+  assert.equal(originalLinkRow.cells.Title.value, originalLinkTitle);
+  await call("update_database_row", {
+    databaseBlockId: linkDbId, rowBlockId: linkTitleRow.rowBlockId,
+    cells: { Title: updatedLinkTitle },
+  });
+  const updatedLinkRow = await readLinkTitleRow();
+  assert.equal(updatedLinkRow.title, updatedLinkTitle);
+  assert.equal(updatedLinkRow.cells.Title.value, updatedLinkTitle);
 
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {
