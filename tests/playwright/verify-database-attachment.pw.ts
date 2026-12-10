@@ -61,9 +61,11 @@ test('attachment cells render and support native editor uploads and deletion', a
     const sourceId = blob.parse(await call('upload_blob', {
       workspaceId, content: 'Uploaded by MCP', filename: 'from-mcp.txt', contentType: 'text/plain',
     })).key;
+    const attachment = { sourceId, name: 'from-mcp.txt', mimeType: 'text/plain' };
+    await call('append_block', { workspaceId, docId, type: 'attachment', ...attachment });
     const rowBlockId = row.parse(await call('add_database_row', {
       workspaceId, docId, databaseBlockId: db.databaseBlockId,
-      cells: { title: 'Attachment row', Files: { sourceId, name: 'from-mcp.txt', mimeType: 'text/plain' } },
+      cells: { title: 'Attachment row', Files: attachment },
     })).rowBlockId;
     const readFiles = async () => cells.parse(await call('read_database_cells', {
       workspaceId, docId, databaseBlockId: db.databaseBlockId, rowBlockIds: [rowBlockId],
@@ -79,18 +81,19 @@ test('attachment cells render and support native editor uploads and deletion', a
     await cell.click();
     await page.keyboard.press('Enter');
     await expect(cell).toHaveAttribute('data-editing', 'true');
-    await expect(page.getByText('from-mcp.txt', { exact: true }).last()).toBeVisible();
+    const fileList = page.getByRole('dialog');
+    await expect(fileList.getByText('from-mcp.txt', { exact: true })).toBeVisible();
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser', { timeout: 15_000 }),
-      page.getByText('Add a file or image', { exact: true }).click(),
+      fileList.getByText('Add a file or image', { exact: true }).click(),
     ]);
     await chooser.setFiles({
       name: 'from-editor.txt', mimeType: 'text/plain', buffer: Buffer.from('Uploaded by AFFiNE editor'),
     });
-    await expect(page.getByText('from-editor.txt', { exact: true }).last()).toBeVisible({ timeout: 45_000 });
+    await expect(fileList.getByText('from-editor.txt', { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect.poll(async () => (await readFiles()).map(file => file.name), { timeout: 45_000 })
       .toEqual(['from-mcp.txt', 'from-editor.txt']);
-    const originalFile = page.getByRole('dialog').getByText('from-mcp.txt', { exact: true }).locator('../..');
+    const originalFile = fileList.getByText('from-mcp.txt', { exact: true }).locator('../..');
     await originalFile.locator('svg').last().click();
     await page.getByRole('menuitem', { name: 'Delete' }).click();
     await expect.poll(async () => (await readFiles()).map(file => file.name), { timeout: 45_000 })
@@ -99,6 +102,13 @@ test('attachment cells render and support native editor uploads and deletion', a
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(cell).toContainText('from-editor.txt', { timeout: 45_000 });
     await expect(cell).not.toContainText('from-mcp.txt');
+    // The native editor writes a cell-only reference. MCP can read and clear it.
+    expect((await readFiles()).map(file => file.name)).toEqual(['from-editor.txt']);
+    await call('update_database_row', {
+      workspaceId, docId, databaseBlockId: db.databaseBlockId, rowBlockId,
+      cells: { Files: [] },
+    });
+    await expect.poll(readFiles).toEqual([]);
   } finally {
     try {
       if (workspaceId) await call('delete_workspace', { id: workspaceId, confirmWorkspaceId: workspaceId });

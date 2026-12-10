@@ -410,12 +410,27 @@ async function main() {
       mimeType: 'text/plain',
       size: Buffer.byteLength(attachmentContents[index]),
     }));
-    const attachmentRow = await call('add_database_row', {
+    const attachmentDatabase = {
       workspaceId: state.workspaceId,
       docId: state.docId,
       databaseBlockId: state.databaseBlockId,
+    };
+    const attachmentRowInput = {
+      ...attachmentDatabase,
       cells: { title: 'Attachment cell test', Attachments: attachmentValues[0] },
+    };
+    const missingAttachmentBlock = 'attachment sourceId must reference an attachment or image block in the same document.';
+    await expectToolFailure('add_database_row', attachmentRowInput, missingAttachmentBlock);
+    const rowsAfterUnanchoredAdd = await call('read_database_cells', attachmentDatabase);
+    expectEqual(rowsAfterUnanchoredAdd.rows.length, 0, 'unanchored attachment does not add a row');
+
+    await call('append_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      type: 'attachment',
+      ...attachmentValues[0],
     });
+    const attachmentRow = await call('add_database_row', attachmentRowInput);
     await settle();
     const attachmentAfterAdd = await call('read_database_cells', {
       workspaceId: state.workspaceId,
@@ -429,17 +444,6 @@ async function main() {
       docId: state.docId,
       key: attachmentAfterAdd.rows[0].cells.Attachments.value[0].sourceId,
     };
-    if (process.env.AFFINE_REVISION === '0.27.5-beta.4') {
-      // This release rejects cell-only references and maps blob_not_referenced to HTTP 500.
-      await expectToolFailure('get_blob', attachmentBlobArgs, 'Blob download failed with HTTP 500.');
-      await call('append_block', {
-        workspaceId: state.workspaceId,
-        docId: state.docId,
-        type: 'attachment',
-        ...attachmentValues[0],
-      });
-      await settle();
-    }
     const download = await client.callTool(
       { name: 'get_blob', arguments: attachmentBlobArgs },
       undefined,
@@ -451,13 +455,26 @@ async function main() {
     assert.ok(payload?.resource?.blob, 'attachment download returns an MCP binary resource');
     assert.deepEqual(Buffer.from(payload.resource.blob, 'base64'), Buffer.from(attachmentContents[0]));
 
-    await call('update_database_row', {
-      workspaceId: state.workspaceId,
-      docId: state.docId,
-      databaseBlockId: state.databaseBlockId,
+    const attachmentUpdateInput = {
+      ...attachmentDatabase,
       rowBlockId: attachmentRow.rowBlockId,
       cells: { Attachments: attachmentValues },
+    };
+    await expectToolFailure('update_database_row', attachmentUpdateInput, missingAttachmentBlock);
+    const attachmentsAfterUnanchoredUpdate = await call('read_database_cells', {
+      ...attachmentDatabase,
+      rowBlockIds: [attachmentRow.rowBlockId],
     });
+    expectArrayEqual(attachmentsAfterUnanchoredUpdate.rows[0]?.cells.Attachments.value,
+      [attachmentValues[0]], 'unanchored attachment does not change the existing cell');
+
+    await call('append_block', {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      type: 'attachment',
+      ...attachmentValues[1],
+    });
+    await call('update_database_row', attachmentUpdateInput);
     await settle();
     await expectToolFailure('update_database_row', {
       workspaceId: state.workspaceId,

@@ -7,6 +7,7 @@ import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { isDeepStrictEqual } from "node:util";
 
 import { deleteNativeMindmap, registerMindmapTools } from "./mindmap.js";
+import { normalizeBlobKey } from "./blobStorage.js";
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
@@ -9096,6 +9097,35 @@ export function registerDocTools(
     size?: number;
   };
 
+  function isRawDatabaseAttachmentKey(sourceId: unknown): sourceId is string {
+    if (typeof sourceId !== "string") return false;
+    try {
+      return normalizeBlobKey(sourceId) === sourceId;
+    } catch {
+      return false;
+    }
+  }
+
+  function databaseAttachmentSourceCheck(blocks: Y.Map<any>): (sourceId: string) => boolean {
+    let sources: Set<string> | undefined;
+    return sourceId => {
+      if (!sources) {
+        sources = new Set<string>();
+        const pageId = findBlockIdByFlavour(blocks, "affine:page");
+        // Keep references reachable from the page for source-scoped downloads as well as cleanup.
+        for (const id of pageId ? collectDescendantBlockIds(blocks, [pageId]) : []) {
+          const block = findBlockById(blocks, id);
+          const flavour = block?.get("sys:flavour");
+          const key = block?.get("prop:sourceId");
+          if ((flavour === "affine:attachment" || flavour === "affine:image") && typeof key === "string") {
+            sources.add(key);
+          }
+        }
+      }
+      return sources.has(sourceId);
+    };
+  }
+
   function normalizeDatabaseAttachmentValue(value: unknown, columnName: string): DatabaseAttachmentValue[] {
     if (value == null) return [];
     const values = Array.isArray(value) ? value : [value];
@@ -9112,8 +9142,7 @@ export function registerDocTools(
       if (unexpected.length) {
         throw new Error(`Column "${columnName}": unsupported attachment fields: ${unexpected.join(", ")}.`);
       }
-      if (typeof attachment.sourceId !== "string" || !attachment.sourceId.trim()
-        || !isSafeBlobSourceIdInput(attachment.sourceId)) {
+      if (!isRawDatabaseAttachmentKey(attachment.sourceId)) {
         throw new Error(`Column "${columnName}": attachment ${index + 1} requires a valid AFFiNE blob sourceId.`);
       }
       if (typeof attachment.name !== "string" || !attachment.name.trim()) {
@@ -9162,8 +9191,8 @@ export function registerDocTools(
       throw new Error(`Column "${columnName}": invalid attachment cell value.`);
     }
     const nativeAttachment = z.object({
-      id: z.string().min(1),
-      name: z.string().min(1),
+      id: z.string().refine(isRawDatabaseAttachmentKey),
+      name: z.string().refine(name => Boolean(name.trim())),
       mime: z.string().optional(),
       order: z.string().min(1),
       size: z.number().int().nonnegative().safe().optional(),
@@ -9247,6 +9276,7 @@ export function registerDocTools(
     cells: Record<string, unknown>;
     linkedDocId?: string;
     creatorId: string;
+    hasAttachmentSource: (sourceId: string) => boolean;
   }): string {
     const rowBlockId = generateId();
     const rowBlock = new Y.Map<any>();
@@ -9275,7 +9305,7 @@ export function registerDocTools(
         }
         throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(parsed.lookup)}`);
       }
-      writeDatabaseCellValue(rowCells, col, value, true);
+      writeDatabaseCellValue(rowCells, col, value, true, parsed.hasAttachmentSource);
     }
 
     return rowBlockId;
@@ -9427,7 +9457,12 @@ export function registerDocTools(
       case "link":
         return { ...base, value: rawValue == null ? null : String(rawValue) };
       case "attachment":
-        return { ...base, value: decodeDatabaseAttachments(rawValue, col.name) };
+        try {
+          return { ...base, value: decodeDatabaseAttachments(rawValue, col.name) };
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          return { ...base, value: null, warning: error.message };
+        }
       default:
         return {
           ...base,
@@ -9443,6 +9478,7 @@ export function registerDocTools(
     col: DatabaseColumnDef,
     value: unknown,
     createOption: boolean,
+    hasAttachmentSource: (sourceId: string) => boolean,
   ) {
     const cellValue = new Y.Map<any>();
     cellValue.set("columnId", col.id);
@@ -9502,6 +9538,9 @@ export function registerDocTools(
         break;
       case "attachment": {
         const attachments = normalizeDatabaseAttachmentValue(value, col.name);
+        if (attachments.some(attachment => !hasAttachmentSource(attachment.sourceId))) {
+          throw new Error(`Column "${col.name}": attachment sourceId must reference an attachment or image block in the same document.`);
+        }
         let order: string | null = null;
         const storedAttachments = Object.fromEntries(attachments.map(attachment => {
           order = generateFractionalIndexingKeyBetween(order, null);
@@ -9591,6 +9630,7 @@ export function registerDocTools(
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
       const creatorId = await fetchCurrentUserId(gql);
+      const hasAttachmentSource = databaseAttachmentSourceCheck(ctx.blocks);
       const rowBlockIds = rows.map((row, index) => addDatabaseRowToBlock({
         blocks: ctx.blocks,
         dbBlock: ctx.dbBlock,
@@ -9601,6 +9641,7 @@ export function registerDocTools(
         cells: row.cells,
         linkedDocId: row.linkedDocId,
         creatorId,
+        hasAttachmentSource,
       }));
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
@@ -9611,7 +9652,7 @@ export function registerDocTools(
     }
   }
 
-  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. Attachment values accept one { sourceId, name, mimeType?, size? } object or an array with unique sourceIds; use upload_blob first and pass its blob key as sourceId. AFFiNE may discard size metadata. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
+  const databaseBatchCellsDescription = "Map column names or IDs to values. Use title for the row title. Rich text accepts strings or deltas. Attachment cells accept one { sourceId, name, mimeType?, size? } object or an array with unique sourceIds. Each sourceId must already belong to an attachment or image block in this document. Keep that block while the cell refers to the file. Use [] to clear a cell. AFFiNE may discard size metadata. A LinkedPage delta inserts a space with reference.type=LinkedPage and the target pageId. Selects accept option labels.";
 
   const addDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowValues) => {
     const [rowBlockId] = await addDatabaseRows(parsed, [parsed]);
@@ -9632,7 +9673,7 @@ export function registerDocTools(
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
-        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to cell value. Rich-text and title values accept strings or delta arrays. Attachment values accept one { sourceId, name, mimeType?, size? } object or an array with unique sourceIds; use upload_blob first and pass its blob key as sourceId. AFFiNE may discard size metadata. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. For select columns, pass the display label (option auto-created if new).'),
+        cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
     },
@@ -9749,8 +9790,14 @@ export function registerDocTools(
       const filters = (parsed.where ?? []).map(filter => ({ filter, col: queryColumn(filter.column) }));
       const sorting = (parsed.sort ?? []).map(sort => ({ ...sort, col: queryColumn(sort.column) }));
       const neededColumnIds = new Set([...requestedColumnIds, ...filters.map(item => item.col.id), ...sorting.map(item => item.col.id)]);
-      // Validate date operands even for an empty database or a missing cell.
+      if (sorting.some(({ col }) => col.type === "attachment")) {
+        throw new Error("Database attachment columns do not support sorting.");
+      }
+      // Validate operands even for an empty database or a missing cell.
       for (const { filter, col } of filters) {
+        if (col.type === "attachment" && filter.op !== "empty") {
+          throw new Error("Database attachment columns only support the empty filter.");
+        }
         if ((col.type === "date" || col.type === "created-time") && !["empty", "contains"].includes(filter.op)) {
           for (const operand of filter.op === "in" ? filter.value as unknown[] : [filter.value]) {
             compareValue("2000-01-01T00:00:00.000Z", operand, true);
@@ -9811,6 +9858,7 @@ export function registerDocTools(
         return displayCell(row.cells[col.name || col.id], rawValue);
       };
       if (filters.length) rows = rows.filter(row => filters.every(({ filter, col }) =>
+        !row.cells[col.name || col.id]?.warning &&
         matchesDatabaseFilter(rowValue(row, col), filter, col.type === "date" || col.type === "created-time")));
       if (sorting.length) rows.sort((left, right) => {
         for (const { col, dir } of sorting) {
@@ -9833,7 +9881,9 @@ export function registerDocTools(
             .map(col => {
               const cell = row.cells[col.name || col.id];
               const value = rowValue(row, col);
-              return [col.name || col.id, hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value];
+              const display = cell.warning ? { value, warning: cell.warning }
+                : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
+              return [col.name || col.id, display];
             }));
           return {
             rowBlockId: row.rowBlockId, title: row.title,
@@ -9864,7 +9914,7 @@ export function registerDocTools(
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockIds: z.array(z.string().min(1)).optional().describe("Optional row block ID filter. Omit to return all rows."),
         columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter. Filtering and sorting may use unselected columns."),
-        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cells keyed by column name with display values (select labels, UTC ISO dates, numbers, text, and attachment references). Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}."),
+        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cells keyed by column name with display values (select labels, UTC ISO dates, numbers, text, and attachment references). Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}. Malformed attachment cells use {value: null, warning}."),
         where: z.array(z.object({
           column: z.string().min(1),
           op: z.enum(["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "empty"]),
@@ -9875,8 +9925,8 @@ export function registerDocTools(
           } else if (filter.value === undefined || (filter.op === "in" ? !Array.isArray(filter.value) : Array.isArray(filter.value))) {
             ctx.addIssue({ code: z.ZodIssueCode.custom, message: "in requires an array value; other operators require a scalar value" });
           }
-        })).max(100).optional().describe("ANDed display-value filters by column name or ID. Text is case-sensitive; in tests scalar membership (or any multi-select label); contains tests substring or multi-select label. empty takes no value. ISO YYYY-MM-DD date comparisons use UTC days; timestamps compare instants. Missing values match empty and eq null."),
-        sort: z.array(z.object({ column: z.string().min(1), dir: z.enum(["asc", "desc"]) }).strict()).max(100).optional().describe("Sort by display values in order; stable ties and missing values last in both directions."),
+        })).max(100).optional().describe("ANDed display-value filters by column name or ID. Text is case-sensitive; in tests scalar membership (or any multi-select label); contains tests substring or multi-select label. empty takes no value and is the only attachment filter. ISO YYYY-MM-DD date comparisons use UTC days; timestamps compare instants. Missing values match empty and eq null."),
+        sort: z.array(z.object({ column: z.string().min(1), dir: z.enum(["asc", "desc"]) }).strict()).max(100).optional().describe("Sort by display values in order; stable ties and missing values last in both directions. Attachment columns cannot be sorted."),
         limit: z.number().int().min(1).max(10000).optional().describe("Maximum rows after filtering and sorting."),
       },
     },
@@ -9933,6 +9983,7 @@ export function registerDocTools(
     databaseBlockId: string,
     row: DatabaseRowEdit,
     createOption: boolean,
+    hasAttachmentSource: (sourceId: string) => boolean,
   ) {
     const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, databaseBlockId, row.rowBlockId);
     let rowCells: Y.Map<any> | undefined;
@@ -9949,7 +10000,7 @@ export function registerDocTools(
       }
 
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
-      writeDatabaseCellValue(rowCells, col, value, createOption);
+      writeDatabaseCellValue(rowCells, col, value, createOption, hasAttachmentSource);
       if (col.type === "title" || (col.type !== "attachment" && isTitleAliasKey(col.name))) {
         titleValue = normalizeDatabaseRichTextValue(value);
       }
@@ -9972,9 +10023,10 @@ export function registerDocTools(
       // Use a private snapshot so rows share newly created select options.
       // An invalid row discards the snapshot without writing.
       const createOption = parsed.createOption ?? true;
+      const hasAttachmentSource = databaseAttachmentSourceCheck(ctx.blocks);
       ctx.doc.transact(() => {
         for (const row of rows) {
-          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, createOption);
+          applyDatabaseRowEdit(ctx, parsed.databaseBlockId, row, createOption, hasAttachmentSource);
         }
       });
       if (ctx.pendingUpdate.hasChanges) {
@@ -10007,7 +10059,7 @@ export function registerDocTools(
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockId: z.string().min(1).describe("Row paragraph block ID"),
-        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to new cell value. Rich-text and title values accept strings or delta arrays. Attachment values accept one { sourceId, name, mimeType?, size? } object or an array with unique sourceIds; use upload_blob first and pass its blob key as sourceId. AFFiNE may discard size metadata. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. Use `title` for the built-in row title.'),
+        cells: z.record(z.unknown()).describe(databaseBatchCellsDescription),
         createOption: z.boolean().optional().describe("For select and multi-select columns, create the option label if it does not exist (default true)"),
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
@@ -10124,6 +10176,7 @@ export function registerDocTools(
 
       const rowBlockIds: string[] = [];
       if (creatorId !== undefined) {
+        const hasAttachmentSource = databaseAttachmentSourceCheck(blocks);
         for (const rowInput of starterRows) {
           rowBlockIds.push(addDatabaseRowToBlock({
             blocks,
@@ -10133,6 +10186,7 @@ export function registerDocTools(
             lookup: buildDatabaseColumnLookup(readColumnDefs(dbBlock)),
             cells: rowInput,
             creatorId,
+            hasAttachmentSource,
           }));
         }
       }
@@ -10186,7 +10240,7 @@ export function registerDocTools(
         docId: DocId.describe("Document ID containing the database"),
         intent: DatabaseIntent.describe("Declarative database intent to compose."),
         title: z.string().optional().describe("Optional database title. Defaults to the intent preset title."),
-        seedRows: z.array(z.record(z.unknown())).optional().describe("Optional starter rows keyed by column name (`title` for the title column). If omitted, the preset starter rows are used."),
+        seedRows: z.array(z.record(z.unknown())).optional().describe("Optional starter rows keyed by column name (`title` for the title column). Each attachment sourceId must belong to an attachment or image block in this document. If omitted, the preset starter rows are used."),
         columns: z.array(z.object({
           name: z.string().trim().min(1),
           type: z.enum(["rich-text", "select", "multi-select", "number", "checkbox", "link", "date", "attachment"]),
