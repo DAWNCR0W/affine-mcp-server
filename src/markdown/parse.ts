@@ -27,6 +27,13 @@ const markdownOptions = {
   maxNesting: MAX_MARKDOWN_NESTING,
 };
 const md = new MarkdownIt(markdownOptions).use(markdownItMath);
+// linkify-it also links bare domains, and .md, .py, .sh, and .rs are country TLDs, so
+// README.md became http://README.md. Like AFFiNE's own GFM import, require a scheme,
+// "www.", or an email address (which linkify-it reports as "mailto:").
+const matchLinks = md.linkify.match.bind(md.linkify);
+md.linkify.match = text => (matchLinks(text) ?? []).filter(
+  link => link.schema.endsWith(":") || /^www\./i.test(link.raw),
+);
 
 type ParseState = {
   operations: MarkdownOperation[];
