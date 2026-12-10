@@ -6,7 +6,7 @@
 
 Search and edit documents, update databases, and build edgeless canvases with MCP.
 
-[![Release version](https://img.shields.io/badge/version-3.17.3-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.18.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -146,7 +146,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.17.3
+  ghcr.io/dawncr0w/affine-mcp-server:3.18.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
