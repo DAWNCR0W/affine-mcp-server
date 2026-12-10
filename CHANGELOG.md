@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.0] - 2026-12-10
+
+### Added
+- Support attachment database columns. Writing a file reference to a cell requires an attachment or image block with the same blob key in the database document, so AFFiNE recognizes the file during storage cleanup. Read and clear existing attachment cells, and find empty cells with the `empty` filter.
+
 ## [3.17.3] - 2026-12-08
 
 ### Fixed
@@ -1209,4 +1214,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.17.1]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.1
 [3.17.2]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.2
 [3.17.3]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.3
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.17.3...HEAD
+[3.18.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.18.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.18.0...HEAD

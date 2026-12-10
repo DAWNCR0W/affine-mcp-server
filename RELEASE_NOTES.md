@@ -1,5 +1,18 @@
 # Release Notes
 
+## Version 3.18.0 (2026-12-10)
+
+### Database attachments
+- Create native attachment columns and add, read, update, or clear attachment cells through the existing database tools. Use `empty` to find empty attachment cells. Malformed stored values return a warning on the affected cell. [#552](https://github.com/DAWNCR0W/affine-mcp-server/pull/552)
+- Before saving a file reference in a cell, add an attachment or image block with the same `sourceId` in the database document. Keep that block while the cell uses the file so AFFiNE can recognize the reference during storage cleanup. Read and clear existing cells through the same tools. [#555](https://github.com/DAWNCR0W/affine-mcp-server/pull/555)
+
+### Compatibility
+- Download a referenced file with `get_blob` using the cell's `sourceId` as `key` and the database document's ID as `docId`. Tested with AFFiNE 0.27.4 and 0.27.5-beta.4. The beta rejects downloads when the file is referenced only by a database cell.
+- Upgrade the npm package or pull `ghcr.io/dawncr0w/affine-mcp-server:3.18.0`, then restart the MCP server.
+
+### Thanks
+- Thanks to @MXMLN-sec for contributing database attachment support and the editor tests.
+
 ## Version 3.17.3 (2026-12-08)
 
 ### Fixed

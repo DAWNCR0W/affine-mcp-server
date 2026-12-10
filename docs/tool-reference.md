@@ -183,8 +183,9 @@ formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
 `{rowBlockId, title, linkedDocId?, cells: {columnName: value}}`. Values are select
-labels, multi-select label arrays, UTC ISO date strings, numbers, booleans, or
-plain text. Absent cells remain omitted; missing values compare as null.
+labels, multi-select label arrays, UTC ISO date strings, numbers, booleans,
+plain text, or arrays of attachment references. Absent cells remain omitted and
+compare as null.
 Computed `created-time` and `created-by` values always come from row metadata,
 even if stale stored cell entries exist for those columns.
 Reference-bearing cells use `{value, deltas}` with complete runs, and
@@ -203,6 +204,10 @@ types. `empty` takes no value and matches null, missing, empty string, or an
 empty array. `eq null` also matches missing cells. Dates require valid ISO
 values: `YYYY-MM-DD` compares UTC days, while timestamps compare instants.
 Sorting is stable for equal keys, with missing values last in either direction.
+For attachment columns, `empty` is the only supported filter operator.
+Sorting by an attachment column returns an error. A cell with invalid stored
+attachment data returns `value: null` and a per-cell `warning` in the full view,
+or `{value: null, warning}` in compact mode. These cells do not match `empty`.
 
 For example, a compact daily query can use:
 
@@ -468,18 +473,33 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `compose_database_from_intent` | Create a database block from a high-level schema intent | Useful for project boards and structured tables. `intent: "table"` builds a table view from your own `columns` (after the automatic Title column) and optional `seedRows`. The database, columns and rows are initialized in one content write; invalid columns or seed cells leave the document unchanged. |
-| `add_database_column` | Add a column to a database block | Supports `title`, `rich-text`, `select`, `multi-select`, `number`, `checkbox`, `link`, and `date`; rejects a title addition when the current snapshot already contains one |
-| `add_database_row` | Add a row to a database block | Rich-text and title values accept strings or delta arrays |
-| `add_database_rows` | Add 1–200 rows to a database block in one write | Atomic. Each row is `{cells, linkedDocId?}`. Optional `expectedRevision` rejects stale content before adding rows. |
+| `add_database_column` | Add a column to a database block | Supports `title`, `rich-text`, `select`, `multi-select`, `number`, `checkbox`, `link`, `date`, and `attachment`; attachment cells accept one or more uploaded AFFiNE blob references shaped as `{ sourceId, name, mimeType?, size? }`; rejects a title addition when the current snapshot already contains one |
+| `add_database_row` | Add a row to a database block | Rich-text and title values accept strings or delta arrays. Attachment values accept one `{ sourceId, name, mimeType?, size? }` object or an array with unique `sourceId` values. Each key needs an attachment or image block in the same document. AFFiNE's native schema may discard `size`. |
+| `add_database_rows` | Add 1–200 rows to a database block in one write | Atomic. Each row is `{cells, linkedDocId?}`; attachment cells use the same blob-reference shape as `add_database_row`. Optional `expectedRevision` rejects stale content before adding rows. |
 | `add_database_view` | Add a view (table or kanban) to an existing database block | Kanban requires `groupBy`: the name of a select/multi-select column; rejects duplicate view names; the new view inherits all current columns. Table views also support an empty stored columns array and return `groupBy: null` even when grouping input was supplied. `totalViews` includes unnamed views. Accepts optional `expectedRevision` from `read_doc` to reject stale edits before writing. |
 | `update_database_column` | Rename a column or edit select options | Use stable column and option IDs from `read_database_columns`. `optionChanges` accepts `{ action: "rename", optionId, name }` and `{ action: "delete", optionId }`. |
 | `delete_database_column` | Delete a non-title column and its cells | Also removes the column from view column lists. An active filter, sort, grouping or header dependency prevents deletion. |
 | `update_database_view` | Reorder or hide/show columns in an existing table or kanban view | `columnOrder` is a full list of IDs. `hiddenColumnIds` sets the entire hidden set. Use `[]` to show all or omit it to keep current visibility. |
 | `delete_database_row` | Delete a row by row block id | Destructive |
 | `read_database_columns` | Read schema metadata, types, options, and view mappings | Useful before edits |
-| `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas |
-| `update_database_row` | Update multiple cells on a row at once | Rich-text deltas are preserved; `createOption` defaults to `true` |
-| `update_database_rows` | Update 1–200 distinct rows in one database | Each entry accepts `rowBlockId`, `cells` and optional `linkedDocId`, with shared `createOption` and `expectedRevision`. Validates the entire batch before one content write. Returns `{ updated, rowBlockIds, revision }` with row IDs in input order. |
+| `read_database_cells` | Read row titles and decoded cell values | Rich-text titles and cells include plain values and formatting-preserving deltas. Attachment cells return arrays of blob references. `mimeType` and `size` are included when available. See the attachment workflow below. |
+| `update_database_row` | Update multiple cells on a row at once | Rich-text deltas are preserved; attachment values use the same blob-reference shape as `add_database_row` and `[]` clears the cell; `createOption` defaults to `true` |
+| `update_database_rows` | Update 1–200 distinct rows in one database | Each entry accepts `rowBlockId`, `cells` and optional `linkedDocId`, with shared `createOption` and `expectedRevision`. Attachment cells use the same blob-reference shape as `update_database_row`; `[]` clears the cell. Validates the entire batch before one content write. Returns `{ updated, rowBlockIds, revision }` with row IDs in input order. |
+
+To add a file to a database cell, upload it with `upload_blob`, then call
+`append_block` with `type: "attachment"` and the upload key as `sourceId` in the
+document containing the database. An existing attachment or image block in
+that document referencing the same key also works. Set the cell value with
+that `sourceId` and keep the block in the document while any cell uses the key.
+For `compose_database_from_intent`, add the block before supplying an attachment
+in `seedRows`.
+
+To retrieve the file, call `get_blob` with the cell's `sourceId` as `key` and the
+same `docId`. AFFiNE 0.27.4 and 0.27.5-beta.4 recognize attachment and image
+blocks during storage cleanup. A blob referenced only by a cell may be
+removed by cleanup, and 0.27.5-beta.4 rejects downloads of cell-only
+references. You can still read existing cell metadata and clear the cell
+with `[]`.
 
 To add or update one row with a batch tool, wrap the single row's fields in
 `rows: [row]`. The first row ID is `rowBlockIds[0]`, and `added` or `updated`

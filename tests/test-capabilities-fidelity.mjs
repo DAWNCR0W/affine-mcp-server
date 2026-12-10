@@ -116,6 +116,7 @@ async function main() {
     expectEqual(capabilities?.database?.intentDrivenComposition, true, 'intentDrivenComposition flag');
     expectArray(capabilities?.database?.columnTypes, 'database column types');
     expectTruthy(capabilities.database.columnTypes.includes('title'), 'database title column advertised');
+    expectTruthy(capabilities.database.columnTypes.includes('attachment'), 'database attachment column advertised');
     expectEqual(capabilities?.database?.advancedViewMutation, false, 'advancedViewMutation flag');
     expectEqual(capabilities?.workspace?.ruleBackedCollections, true, 'ruleBackedCollections flag');
     expectEqual(capabilities?.workspace?.workspaceBlueprints, true, 'workspaceBlueprints flag');

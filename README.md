@@ -6,7 +6,7 @@
 
 Search and edit documents, update databases, and build edgeless canvases with MCP.
 
-[![Release version](https://img.shields.io/badge/version-3.17.3-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.18.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -146,7 +146,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.17.3
+  ghcr.io/dawncr0w/affine-mcp-server:3.18.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -233,6 +233,7 @@ minimal write receipts to keep large documents and edits manageable.
 | Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
+| Attach a file to a database row | `upload_blob`, then `append_block` with `type: "attachment"` in the database document. Pass the same `sourceId` and file name to the cell. [Attachment workflow](docs/tool-reference.md#database-blocks) |
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
 
