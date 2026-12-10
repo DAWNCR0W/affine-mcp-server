@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
+
 ## [3.18.0] - 2026-12-10
 
 ### Added
