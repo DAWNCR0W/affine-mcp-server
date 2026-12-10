@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Support attachment database columns and attachment cell reads/writes using uploaded AFFiNE blob references.
+- Support attachment database columns. Writing a file reference to a cell requires an attachment or image block with the same blob key in the database document, so AFFiNE recognizes the file during storage cleanup. Read and clear existing attachment cells, and find empty cells with the `empty` filter.
 
 ## [3.17.3] - 2026-12-08
 
