@@ -8,6 +8,7 @@ import { z } from "zod/v3";
 process.env.AFFINE_WS_JOIN_MODE = "auto";
 process.env.AFFINE_WS_PROTOCOL_VERSION = "2";
 process.env.AFFINE_WS_PROTOCOL_2_WRITES = "true";
+process.env.AFFINE_WS_ACK_TIMEOUT_MS = "200";
 const { registerDocTools } = await import("../dist/tools/docs.js");
 const { toolOutputSchemaFor } = await import("../dist/toolOutputSchemas.js");
 const { coordinateTool } = await import("../dist/toolCoordination.js");
@@ -23,6 +24,10 @@ const events = [];
 let time = 100;
 let createAck = "normal";
 let retainDeletedBytes = false;
+let failedPostDeleteRead = false;
+let unavailableReadId;
+let protocol1Lists = 0;
+let absentDocError = { name: "DOC_NOT_FOUND", message: "Not found" };
 
 const server = createServer((request, response) => {
   assert.equal(request.url, "/info");
@@ -41,7 +46,9 @@ sockets.on("connection", socket => {
     const [event, params] = JSON.parse(packet.slice(start));
     events.push({ event, params });
     let ack;
-    if (event === "space:join-batch") {
+    if (event === "space:join") {
+      ack = { data: { success: true } };
+    } else if (event === "space:join-batch") {
       assert.equal(params.protocolVersion, 2);
       ack = { data: { clientId: "fixture", success: true, protocolVersion: 2 } };
     } else if (event === "space:load-workspace-state") {
@@ -52,9 +59,10 @@ sockets.on("connection", socket => {
         clocks: {},
       } };
     } else if (event === "space:load-doc") {
+      if (params.docId === unavailableReadId) return;
       const doc = params.docId === workspaceId ? root : docs.get(params.docId)?.doc;
       ack = doc ? { data: { missing: Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64") } }
-        : { error: { name: "DOC_NOT_FOUND", message: "Not found" } };
+        : { error: absentDocError };
     } else if (event === "space:push-doc-update") {
       assert.notEqual(params.docId, workspaceId, "protocol 2 must not write legacy root metadata");
       const created = params.intent === "create";
@@ -77,6 +85,7 @@ sockets.on("connection", socket => {
         assert.equal(params.physicalDocId, params.docId);
         if (retainDeletedBytes) state.deleted = true;
         else { state.doc.destroy(); docs.delete(params.docId); }
+        if (failedPostDeleteRead) unavailableReadId = params.docId;
         ack = { data: { timestamp, deletedDocIds: [params.docId] } };
       } else {
         state.lifecycle = params.lifecycle === "trash" ? "trashed" : null;
@@ -97,7 +106,17 @@ await new Promise((resolve, reject) => {
 const endpoint = `http://127.0.0.1:${server.address().port}/graphql`;
 const gql = {
   async getConnectionAuth() { return { endpoint }; },
-  async request() { assert.fail("Lifecycle fixture must not depend on legacy GraphQL metadata writes or lookups"); },
+  async request() {
+    assert.equal(process.env.AFFINE_WS_JOIN_MODE, "legacy");
+    protocol1Lists++;
+    return {
+      workspace: { docs: {
+        totalCount: 1,
+        pageInfo: { hasNextPage: false, endCursor: "legacy" },
+        edges: [{ cursor: "legacy", node: { id: "stale-legacy-doc", title: "GraphQL title" } }],
+      } },
+    };
+  },
 };
 const handlers = new Map();
 registerDocTools({
@@ -125,6 +144,23 @@ try {
   });
   assert.equal(creates(), 1);
   assert.equal((await call("list_docs")).edges[0].node.title, "Lifecycle title");
+  const readable = await call("create_doc", { title: "Readable peer" });
+  unavailableReadId = docId;
+  const titles = await call("list_docs");
+  assert.equal(titles.totalCount, 2);
+  assert.equal(titles.edges.find(edge => edge.node.id === docId)?.node.title, null);
+  assert.equal(titles.edges.find(edge => edge.node.id === readable.docId)?.node.title, "Readable peer");
+  unavailableReadId = undefined;
+  process.env.AFFINE_WS_JOIN_MODE = "legacy";
+  try {
+    assert.equal((await call("list_docs")).edges[0].node.id, "stale-legacy-doc");
+    assert.equal(protocol1Lists, 1);
+  } finally {
+    process.env.AFFINE_WS_JOIN_MODE = "auto";
+  }
+  // Restore the single-document test scope without issuing a second lifecycle write.
+  docs.get(readable.docId).doc.destroy();
+  docs.delete(readable.docId);
   assert.deepEqual((await call("search_docs", { query: "lifecycle", view: "compact" })).results, [
     { docId, title: "Lifecycle title", inTrash: false },
   ]);
@@ -147,21 +183,36 @@ try {
   assert.equal(lifetimeChanges(), 2);
 
   const { revision } = await call("get_doc_revision", { docId });
+  absentDocError = { code: "DOC_NOT_FOUND", message: "Not found" };
   const removed = await call("delete_doc", { docId, confirmDocId: docId, expectedRevision: revision });
   assert.equal(removed.contentAbsenceVerified, true);
   assert.equal((await call("list_docs")).totalCount, 0);
   assert.equal((await call("delete_doc", { docId, confirmDocId: docId })).status, "already_absent");
   assert.equal(lifetimeChanges(), 3);
+  absentDocError = { name: "DOC_NOT_FOUND", message: "Not found" };
 
   createAck = "uncertain";
   const recovered = await call("create_doc", { title: "Recover this creation" });
   assert.equal(recovered.ok, true);
-  assert.equal(creates(), 2);
+  assert.equal(creates(), 3);
   retainDeletedBytes = true;
   const partial = await call("delete_doc", { docId: recovered.docId, confirmDocId: recovered.docId });
   assert.equal(partial.status, "partial");
   assert.equal(partial.contentAbsenceVerified, false);
+  assert.equal(partial.metadataRemoved, true);
   assert.equal(lifetimeChanges(), 4);
+
+  retainDeletedBytes = false;
+  createAck = "normal";
+  const stalled = await call("create_doc", { title: "Delete readback timed out" });
+  failedPostDeleteRead = true;
+  const unverified = await call("delete_doc", { docId: stalled.docId, confirmDocId: stalled.docId });
+  failedPostDeleteRead = false;
+  unavailableReadId = undefined;
+  assert.equal(unverified.status, "partial");
+  assert.equal(unverified.contentDeleteAcknowledged, true);
+  assert.equal(unverified.contentAbsenceVerified, false);
+  assert.equal(unverified.metadataRemoved, true);
 
   createAck = "normal";
   const markdown = await call("create_doc_from_markdown", { markdown: "# Native Markdown\n\nBody text" });
@@ -173,7 +224,7 @@ try {
   assert.equal(uncertain.status, "uncertain");
   assert.equal(uncertain.retryable, false);
   assert.equal(typeof uncertain.docId, "string");
-  assert.equal(creates(), 4);
+  assert.equal(creates(), 6);
   assert.deepEqual(Y.encodeStateAsUpdate(root), initialRoot);
   console.log("PASS: lifecycle-native creation, inventory discovery, trash/restore and verified deletion");
 } finally {

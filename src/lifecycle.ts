@@ -88,13 +88,19 @@ export async function setLifecycleDocumentTrashState(
   });
 }
 
+function isExplicitDocumentTombstone(error: unknown): boolean {
+  return error instanceof Error &&
+    (error.name === "DOC_NOT_FOUND" || ("code" in error && error.code === "DOC_NOT_FOUND"));
+}
+
 export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspaceId: string, docId: string) {
   assertLifecycleWritable(socket);
   const before = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
   const beforeContent = before
     ? await loadDoc(socket, workspaceId, docId)
-    : await loadDoc(socket, workspaceId, docId).catch(() => undefined);
-  if (!before && beforeContent?.notFound !== true) {
+    : await loadDoc(socket, workspaceId, docId).catch(error =>
+      isExplicitDocumentTombstone(error) ? { notFound: true as const } : undefined);
+  if (!before && (beforeContent?.notFound !== true || "missing" in beforeContent || "state" in beforeContent)) {
     throw new ToolFailure("AFFiNE did not confirm a physical document ID for deletion.", "document_not_found");
   }
   if (!before) {
@@ -104,24 +110,29 @@ export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspace
       contentDeleted: false, contentDeleteAcknowledged: false, contentAbsenceVerified: true, revision: null,
     });
   }
-  if (typeof beforeContent?.missing !== "string") {
+  if (!beforeContent || !("missing" in beforeContent) || typeof beforeContent.missing !== "string") {
     throw new ToolFailure("AFFiNE did not confirm the document content before deletion.", "doc_content_state_unconfirmed");
   }
 
   let acknowledged = false;
+  let metadataRemoved = false;
   try {
     const acknowledgement = await applyWorkspaceDocLifecycle(socket, workspaceId, docId, "delete");
     acknowledged = acknowledgement.deletedDocIds?.length === 1 && acknowledgement.deletedDocIds[0] === docId;
     const remaining = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
-    // The native delete transaction confirms physical storage purging. A
-    // tombstoned document may refuse a new subscription; a readable snapshot,
-    // however, would contradict deletion and must prevent a success receipt.
-    const snapshot = await loadDocForLifecycleVerification(socket, workspaceId, docId).catch(() => undefined);
-    if (acknowledged && !remaining &&
-        typeof snapshot?.missing !== "string" && typeof snapshot?.state !== "string") {
+    metadataRemoved = acknowledged && !remaining;
+    // AFFiNE can acknowledge a tombstone either during subscription or when
+    // loading the snapshot. Permission denials and transport failures do not
+    // confirm a tombstone.
+    const snapshot = await loadDocForLifecycleVerification(socket, workspaceId, docId).catch(error => {
+      if (isExplicitDocumentTombstone(error)) return { notFound: true as const };
+      throw error;
+    });
+    if (metadataRemoved && snapshot.notFound === true &&
+        !("missing" in snapshot) && !("state" in snapshot)) {
       return receipt("doc.delete", {
         status: "deleted", workspaceId, docId, deleted: true, alreadyAbsent: false,
-        metadataExisted: true, metadataRemoved: true, contentExisted: true,
+        metadataExisted: true, metadataRemoved, contentExisted: true,
         contentDeleted: true, contentDeleteAcknowledged: true, contentAbsenceVerified: true, revision: null,
       });
     }
@@ -132,7 +143,7 @@ export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspace
       retryable: false,
       data: {
         kind: "doc.delete", status: acknowledged ? "partial" : "failed", workspaceId, docId,
-        deleted: false, alreadyAbsent: false, metadataExisted: true, metadataRemoved: false,
+        deleted: false, alreadyAbsent: false, metadataExisted: true, metadataRemoved,
         contentExisted: true, contentDeleted: false, contentDeleteAcknowledged: acknowledged,
         contentAbsenceVerified: false,
       },

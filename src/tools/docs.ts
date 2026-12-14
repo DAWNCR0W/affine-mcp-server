@@ -5719,11 +5719,11 @@ export function registerDocTools(
   }
 
   async function readLifecycleTitles(
-    socket: WorkspaceSocket, workspaceId: string, ids: string[],
+    socket: WorkspaceSocket, workspaceId: string, ids: string[], allowUnavailable = false,
   ): Promise<Map<string, string | null>> {
     const titles = new Map<string, string | null>();
     for (let offset = 0; offset < ids.length; offset += 8) {
-      await Promise.all(ids.slice(offset, offset + 8).map(async docId => {
+      const reads = ids.slice(offset, offset + 8).map(async docId => {
         const snapshot = await loadDoc(socket, workspaceId, docId);
         if (snapshot.notFound === true) return;
         if (typeof snapshot.missing !== "string") {
@@ -5739,7 +5739,9 @@ export function registerDocTools(
         } finally {
           doc.destroy();
         }
-      }));
+      });
+      if (allowUnavailable) await Promise.allSettled(reads);
+      else await Promise.all(reads);
     }
     return titles;
   }
@@ -5762,26 +5764,28 @@ export function registerDocTools(
       if (!workspaceId) {
         throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
       }
-      if (process.env.AFFINE_WS_PROTOCOL_VERSION === "2") {
+      if (process.env.AFFINE_WS_PROTOCOL_VERSION === "2" && process.env.AFFINE_WS_JOIN_MODE !== "legacy") {
         const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
         const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
         const workspaceDoc = new Y.Doc();
         try {
-          await joinWorkspace(socket, workspaceId);
-          const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-          if (typeof snapshot.missing === "string") {
-            Y.applyUpdate(workspaceDoc, Buffer.from(snapshot.missing, "base64"));
+          if (usesWorkspaceLifecycle(socket)) {
+            await joinWorkspace(socket, workspaceId);
+            const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+            if (typeof snapshot.missing === "string") {
+              Y.applyUpdate(workspaceDoc, Buffer.from(snapshot.missing, "base64"));
+            }
+            const meta = workspaceDoc.getMap("meta");
+            const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
+            const tagOptions = getWorkspaceTagOptionMaps(meta).byId;
+            const connection = buildWorkspaceListDocsFallbackConnection(workspaceId, pages.map(page => ({
+              id: page.id, title: null, createdAt: page.createDate, updatedAt: page.updatedDate,
+              inTrash: page.inTrash, tags: resolveTagLabels(getStringArray(page.tagsArray), tagOptions),
+            })), parsed);
+            const titles = await readLifecycleTitles(socket, workspaceId, connection.edges.map(edge => String(edge.node.id)), true);
+            for (const edge of connection.edges) edge.node.title = titles.get(String(edge.node.id)) ?? null;
+            return text(connection);
           }
-          const meta = workspaceDoc.getMap("meta");
-          const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
-          const tagOptions = getWorkspaceTagOptionMaps(meta).byId;
-          const connection = buildWorkspaceListDocsFallbackConnection(workspaceId, pages.map(page => ({
-            id: page.id, title: null, createdAt: page.createDate, updatedAt: page.updatedDate,
-            inTrash: page.inTrash, tags: resolveTagLabels(getStringArray(page.tagsArray), tagOptions),
-          })), parsed);
-          const titles = await readLifecycleTitles(socket, workspaceId, connection.edges.map(edge => String(edge.node.id)));
-          for (const edge of connection.edges) edge.node.title = titles.get(String(edge.node.id)) ?? null;
-          return text(connection);
         } finally {
           workspaceDoc.destroy();
           socket.disconnect();
@@ -9444,9 +9448,10 @@ export function registerDocTools(
   function resolveDatabaseTitleValue(
     cells: Record<string, unknown>,
     lookup: DatabaseColumnLookup,
+    legacyTitleAliases = true,
   ): string | TextDelta[] {
     if (lookup.titleCol) {
-      const outputKey = databaseColumnOutputKey(lookup.titleCol, lookup);
+      const outputKey = legacyTitleAliases ? databaseColumnOutputKey(lookup.titleCol, lookup) : lookup.titleCol.id;
       const value = databaseRecordValue(cells, outputKey) ?? databaseRecordValue(cells, lookup.titleCol.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
@@ -9455,7 +9460,8 @@ export function registerDocTools(
 
     for (const [key, value] of Object.entries(cells)) {
       const col = findDatabaseColumn(key, lookup);
-      if (col ? isDatabaseTitleColumn(col, lookup) : isTitleAliasKey(key)) {
+      const setsTitle = legacyTitleAliases ? (col ? isDatabaseTitleColumn(col, lookup) : isTitleAliasKey(key)) : col?.type === "title";
+      if (setsTitle) {
         return normalizeDatabaseRichTextValue(value);
       }
     }
@@ -9498,6 +9504,7 @@ export function registerDocTools(
     linkedDocId?: string;
     creatorId: string;
     hasAttachmentSource: (sourceId: string) => boolean;
+    legacyTitleAliases?: boolean;
   }): string {
     const rowBlockId = generateId();
     const rowBlock = new Y.Map<any>();
@@ -9509,7 +9516,7 @@ export function registerDocTools(
     if (parsed.linkedDocId) {
       rowBlock.set("prop:text", makeLinkedDocText(parsed.linkedDocId));
     } else {
-      const titleValue = resolveDatabaseTitleValue(parsed.cells, parsed.lookup);
+      const titleValue = resolveDatabaseTitleValue(parsed.cells, parsed.lookup, parsed.legacyTitleAliases);
       rowBlock.set("prop:text", makeText(titleValue));
     }
     parsed.blocks.set(rowBlockId, rowBlock);
@@ -10210,6 +10217,7 @@ export function registerDocTools(
     row: DatabaseRowEdit,
     createOption: boolean,
     hasAttachmentSource: (sourceId: string) => boolean,
+    legacyTitleAliases = true,
   ) {
     const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, databaseBlockId, row.rowBlockId);
     let rowCells: Y.Map<any> | undefined;
@@ -10218,7 +10226,7 @@ export function registerDocTools(
     for (const [key, value] of Object.entries(row.cells)) {
       const col = findDatabaseColumn(key, ctx);
       if (!col) {
-        if (isTitleAliasKey(key)) {
+        if (legacyTitleAliases && isTitleAliasKey(key)) {
           titleValue = normalizeDatabaseRichTextValue(value);
           continue;
         }
@@ -10227,7 +10235,7 @@ export function registerDocTools(
 
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption, hasAttachmentSource);
-      if (isDatabaseTitleColumn(col, ctx)) {
+      if (legacyTitleAliases ? isDatabaseTitleColumn(col, ctx) : col.type === "title") {
         titleValue = normalizeDatabaseRichTextValue(value);
       }
     }
@@ -10399,10 +10407,12 @@ export function registerDocTools(
           if (plan.action === "create") {
             plan.rowId = addDatabaseRowToBlock({
               blocks: ctx.blocks, dbBlock: ctx.dbBlock, cellsMap: ctx.cellsMap, databaseBlockId,
-              lookup: ctx, cells: plan.changed, creatorId, hasAttachmentSource,
+              lookup: ctx, cells: plan.changed, creatorId, hasAttachmentSource, legacyTitleAliases: false,
             });
           } else if (plan.action === "update" && plan.rowId) {
-            applyDatabaseRowEdit(ctx, databaseBlockId, { rowBlockId: plan.rowId, cells: plan.changed }, true, hasAttachmentSource);
+            // Sync inputs already resolve to concrete column IDs. A regular
+            // cell named Title must not replace the native row paragraph.
+            applyDatabaseRowEdit(ctx, databaseBlockId, { rowBlockId: plan.rowId, cells: plan.changed }, true, hasAttachmentSource, false);
           }
         }
       });

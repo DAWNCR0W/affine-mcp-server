@@ -2,7 +2,8 @@ import { MAX_DATABASE_SYNC_CELL_BYTES, unescapeDatabaseCsvText } from "./databas
 
 // Use canonical values for planning and readback. Keep coercion at the CSV boundary.
 export function normalizeDatabaseSyncValue(type: string, value: unknown, fromCsv: boolean): unknown {
-  if (Buffer.byteLength(JSON.stringify(value) ?? "", "utf8") > MAX_DATABASE_SYNC_CELL_BYTES) {
+  const content = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  if (Buffer.byteLength(content, "utf8") > MAX_DATABASE_SYNC_CELL_BYTES) {
     throw new Error("Cell exceeds 32 KiB.");
   }
   const text = typeof value === "string" ? (fromCsv ? unescapeDatabaseCsvText(value) : value) : undefined;

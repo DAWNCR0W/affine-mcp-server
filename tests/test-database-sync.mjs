@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { formatDatabaseCsv, parseDatabaseCsv, unescapeDatabaseCsvText } from "../dist/databaseSyncCsv.js";
+import { normalizeDatabaseSyncValue } from "../dist/databaseSyncValues.js";
 import { createResponseFixture, databaseDocId, databaseBlockId } from "./support/response-fixture.mjs";
 
 assert.deepEqual(parseDatabaseCsv('\uFEFFA,B\r\n"문단\n두 번째 줄","따옴표 "" 및 쉼표,"\r\n'), [
@@ -13,19 +14,28 @@ const spreadsheetFields = ["=1+1", "\t=1+1", "'literal", "일반", -12];
 const protectedFields = parseDatabaseCsv(formatDatabaseCsv([spreadsheetFields]))[0];
 assert.deepEqual(protectedFields, ["'=1+1", "'\t=1+1", "''literal", "일반", "-12"]);
 assert.deepEqual(protectedFields.map(unescapeDatabaseCsvText), ["=1+1", "\t=1+1", "'literal", "일반", "-12"]);
+const capText = ('한"\n\\').repeat(5461) + '""';
+assert.equal(Buffer.byteLength(capText), 32 * 1024);
+const capField = parseDatabaseCsv(formatDatabaseCsv([["Notes"], [capText]]))[1][0];
+assert.equal(normalizeDatabaseSyncValue("rich-text", capField, true), capText);
+assert.equal(normalizeDatabaseSyncValue("rich-text", capText, false), capText);
+assert.throws(() => normalizeDatabaseSyncValue("rich-text", capText + '"', false), /32 KiB/);
 
 const fixture = await createResponseFixture();
 const scope = { docId: databaseDocId, databaseBlockId };
 const keyed = { ...scope, keyColumn: "external-key" };
 const fixtureBlocks = fixture.docs.get(databaseDocId).getMap("blocks");
 const columns = fixtureBlocks.get(databaseBlockId).get("prop:columns");
+columns.delete(0, 1);
+columns.insert(0, [{ id: "title", name: "Row title", type: "title" }]);
 columns.push([
   { id: "external-key", name: "External key", type: "rich-text" },
   { id: "approved", name: "Approved", type: "checkbox" },
+  { id: "secondary-label", name: "Title", type: "rich-text" },
 ]);
 const firstRows = [
   { "external-key": "주문-1", title: "새 주문", estimate: 3, approved: false, notes: "문장\n다음 줄" },
-  { "external-key": "주문-2", title: "두 번째 주문", estimate: -2, approved: true },
+  { "external-key": "주문-2", Title: "두 번째 주문의 태그", estimate: -2, approved: true },
 ];
 const preview = rows => fixture.call("upsert_database_rows", { ...keyed, rows });
 const commit = (rows, expectedRevision) => fixture.call("upsert_database_rows", {
@@ -43,22 +53,26 @@ try {
   assert.equal(saved.created, 2);
   assert(saved.rows.every(row => row.rowBlockId));
   assert.equal(fixture.pushes, 1, "a mixed keyed batch uses one document push");
+  const createdAlias = (await fixture.call("read_database_cells", { ...scope, rowBlockIds: [saved.rows[1].rowBlockId] })).rows[0];
+  assert.equal(createdAlias.title, null, "a regular cell named Title does not initialize the row paragraph");
+  assert.equal(createdAlias.cells.Title.value, "두 번째 주문의 태그");
   const pushed = fixture.pushes;
   const replay = await commit(firstRows, saved.revision);
   assert.equal(replay.unchanged, 2);
   assert.equal(fixture.pushes, pushed, "an exact replay sends no update");
 
-  const changed = [{ "external-key": "주문-1", estimate: 5 },
+  const changed = [{ "external-key": "주문-1", estimate: 5, Title: "보조 이름" },
     { "external-key": "주문-3", title: "새 항목", estimate: 0 }];
   const dryChanged = await preview(changed);
   assert.deepEqual(dryChanged.rows.map(row => row.action), ["update", "create"]);
-  assert.deepEqual(dryChanged.rows[0].changedColumns, ["estimate"]);
+  assert.deepEqual(dryChanged.rows[0].changedColumns, ["estimate", "secondary-label"]);
   const applied = await commit(changed, dryChanged.revision);
   assert.equal(applied.rows[0].rowBlockId, saved.rows[0].rowBlockId);
   assert.equal(fixture.pushes - pushed, 1);
   const inspected = await fixture.call("read_database_cells", { ...scope, rowBlockIds: [saved.rows[0].rowBlockId] });
   assert.equal(inspected.rows[0].title, "새 주문");
   assert.equal(inspected.rows[0].cells.Notes.value, "문장\n다음 줄");
+  assert.equal(inspected.rows[0].cells.Title.value, "보조 이름");
 
   const formatted = [{ "external-key": "주문-2", notes: [
     { insert: "굵", attributes: { bold: true } }, { insert: "게", attributes: { bold: true } },

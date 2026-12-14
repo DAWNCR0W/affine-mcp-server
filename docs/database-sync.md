@@ -34,4 +34,4 @@ Numbers accept decimal values. Checkboxes accept true/false, 1/0, or yes/no. Dat
 
 `export_database_csv` emits column IDs in database order unless you request a column list. It exports text, numeric values, booleans, ISO dates, and JSON arrays for multi-select and attachments. Rich-text formatting and inline references are represented as plain text. Exports prefix an apostrophe on formula-like text and double an existing leading apostrophe. The importer reverses those escapes. If you re-import an export containing blank external keys, remove those rows or assign their keys first.
 
-Each call supports up to 200 rows and 200 columns. CSV input and output are capped at 2 MiB, with a 32 KiB limit per field.
+Each call supports up to 200 data rows and 200 columns. The 2 MiB CSV cap covers the entire UTF-8 document, including the header, delimiters, and quoting. The 32 KiB field cap counts UTF-8 bytes after CSV quote decoding, including any formula-protection apostrophe. For structured rows, strings are measured as UTF-8 text and arrays or objects by their JSON representation.

@@ -271,6 +271,10 @@ function deleteRejected(ack: any): boolean {
     || ack?.data?.success === false;
 }
 
+function subscriptionExpired(ack: any): boolean {
+  return ack?.error?.name === 'NOT_IN_SPACE' || ack?.error?.code === 'NOT_IN_SPACE';
+}
+
 async function emitWithAck<T>(
   socket: WorkspaceSocket,
   event: string,
@@ -328,8 +332,8 @@ async function emitWithAck<T>(
       if (settled) return;
       settled = true;
       cleanup();
-      if (ack?.error?.name === 'NOT_IN_SPACE' || ack?.error?.code === 'NOT_IN_SPACE') {
-        socketStates.get(socket)?.workspaces.clear();
+      if (subscriptionExpired(ack)) {
+        socketStates.get(socket)?.workspaces.delete(payload.spaceId);
       }
       try {
         resolve(onAck(ack));
@@ -413,20 +417,29 @@ export async function joinWorkspace(socket: WorkspaceSocket, workspaceId: string
 
 type LoadDocResult = { missing?: string; state?: string; timestamp?: number; notFound?: true };
 
-async function loadDocRaw(socket: WorkspaceSocket, workspaceId: string, docId: string, timeoutMs?: number): Promise<LoadDocResult> {
-  return emitWithAck<LoadDocResult>(
+async function loadDocRaw(socket: WorkspaceSocket, workspaceId: string, docId: string, timeoutMs = WS_ACK_TIMEOUT_MS): Promise<LoadDocResult> {
+  // A create can change the authorization generation after a preflight read.
+  // Only a rejected document read may rejoin once, within its original budget.
+  const deadline = performance.now() + timeoutMs;
+  const read = (budgetMs: number, allowRejoin: boolean) => emitWithAck<LoadDocResult | null>(
     socket,
     'space:load-doc',
     { spaceType: 'workspace', spaceId: workspaceId, docId },
     (ack) => {
       if (ack?.error) {
         if (ack.error.name === 'DOC_NOT_FOUND') return { notFound: true };
+        if (allowRejoin && subscriptionExpired(ack)) return null;
         throw new Error(ackErrorMessage(ack, "load-doc failed") || "load-doc failed");
       }
       return ack?.data || {};
     },
-    timeoutMs,
+    budgetMs,
   );
+  const first = await read(timeoutMs, socketState(socket).settings.mode === 'batch');
+  if (first !== null) return first;
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) throw new SocketAckTimeout('space:load-doc', timeoutMs);
+  return (await read(remaining, false))!;
 }
 
 /** Verify post-lifecycle state without reapplying the pre-write revision check. */

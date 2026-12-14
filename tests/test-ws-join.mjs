@@ -112,7 +112,7 @@ async function fixture(version, run, options = {}) {
       if (event === 'space:load-doc') {
         if (options.stallLoad) return;
         const key = `${payload.spaceId}:${payload.docId}`;
-        if (options.revokeOnce) { joined.delete(key); options.revokeOnce = false; }
+        if (options.revokeOnce || options.revokeAlways) { joined.delete(key); options.revokeOnce = false; }
         if (options.batchOnly && !joined.has(key)) return ack({ error: { name: 'NOT_IN_SPACE', code: 'NOT_IN_SPACE', message: 'Document is not subscribed' } });
         return ack({ data: { missing: 'AAA=', timestamp: 1 } });
       }
@@ -133,8 +133,8 @@ async function fixture(version, run, options = {}) {
         return ack({ data: { timestamp: 124 } });
       }
       if (event === 'space:push-doc-update') {
+        if (options.pushAck) return ack(options.pushAck);
         if (lifecycleDocs) {
-          if (options.pushAck) return ack(options.pushAck);
           if (payload.intent === 'update') {
             if (!joined.has(`${payload.spaceId}:${payload.docId}`)) return ack({ error: { code: 'NOT_IN_SPACE' } });
             if (!findLifecycleDoc(payload.docId)) return ack({ error: { code: 'DOC_NOT_FOUND' } });
@@ -216,12 +216,31 @@ for (const [label, joinAck, code, message] of [
   }, { joinAck }));
 }
 
-test('NOT_IN_SPACE invalidates cached subscriptions', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
+test('a stale batch subscription refreshes once for a read and caches the new join', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
+  const socket = await connect();
+  assert.equal((await loadDoc(socket, 'workspace', 'doc')).missing, 'AAA=');
+  await loadDoc(socket, 'workspace', 'doc');
+  assert.deepEqual(events.map(e => e.event), [
+    'space:join-batch', 'space:load-doc', 'space:join-batch', 'space:load-doc', 'space:load-doc',
+  ]);
+}, { batchOnly: true, revokeOnce: true }));
+
+test('persistent NOT_IN_SPACE fails closed after one read retry', () => fixture('0.27.5-beta.6', async ({ connect, events }) => {
   const socket = await connect();
   await assert.rejects(loadDoc(socket, 'workspace', 'doc'), error => error.code === 'NOT_IN_SPACE');
-  await loadDoc(socket, 'workspace', 'doc');
   assert.equal(events.filter(e => e.event === 'space:join-batch').length, 2);
-}, { batchOnly: true, revokeOnce: true }));
+  assert.equal(events.filter(e => e.event === 'space:load-doc').length, 2);
+}, { batchOnly: true, revokeAlways: true }));
+
+test('a rejected write is never replayed when the subscription expires', () => fixture('0.27.5-beta.6', async ({ connect, events }) => {
+  const socket = await connect();
+  await ensureDocJoined(socket, 'workspace', 'doc');
+  await assert.rejects(pushDocUpdate(socket, 'workspace', 'doc', 'AAA='), error => error.code === 'NOT_IN_SPACE');
+  await loadDoc(socket, 'workspace', 'doc');
+  assert.deepEqual(events.map(e => e.event), [
+    'space:join-batch', 'space:push-doc-update', 'space:join-batch', 'space:load-doc',
+  ]);
+}, { batchOnly: true, pushAck: { error: { code: 'NOT_IN_SPACE', message: 'Subscription expired' } } }));
 
 test('disconnect rejects a pending ack promptly and reconnect resets subscriptions', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
   const socket = await connect();
