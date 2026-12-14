@@ -100,6 +100,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
   let currentRootSnapshot = rootSnapshot;
   const documentSnapshots = new Map();
   const documentLoadErrors = new Map();
+  const explicitMissing = new Set();
   const documentLoads = [];
   let pushMode = "success";
   let pushSnapshotOverride;
@@ -172,7 +173,9 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
         ? currentRootSnapshot
         : documentSnapshots.get(payload.docId);
       const loaded = snapshot === undefined ? {} : { missing: snapshot };
-      socket.send(`43${ackId}${JSON.stringify([{ data: loaded }])}`);
+      const ack = snapshot === undefined && explicitMissing.has(payload.docId)
+        ? { error: { name: "DOC_NOT_FOUND", message: "Document does not exist" } } : { data: loaded };
+      socket.send(`43${ackId}${JSON.stringify([ack])}`);
     });
   });
 
@@ -219,6 +222,9 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
     },
     documentSnapshot(docId) {
       return documentSnapshots.get(docId);
+    },
+    requireExplicitMissing(docId) {
+      explicitMissing.add(docId);
     },
     setCurrentUser(value) {
       currentUser = value;
@@ -1125,11 +1131,46 @@ async function testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords() {
     fixture.setPushSnapshotOverride();
     await assert.rejects(call("update_doc_icon", { docId: "ghost", icon: "🧪" }), { code: "explorer_icon_target_not_found" });
     await assert.rejects(call("update_folder_icon", { folderId: link.id, icon: "🧪" }), /folder .* was not found/i);
+    const iconDocId = `db$${workspaceId}$explorerIcon`;
+    const beforeIcon = fixture.pushCount;
+    await assert.rejects(call("get_doc_icon", { docId: page.id }), { code: "explorer_icon_snapshot_unconfirmed" });
+    await assert.rejects(call("update_doc_icon", { docId: page.id, icon: null }), { code: "explorer_icon_snapshot_unconfirmed" });
+    assert.equal(fixture.pushCount, beforeIcon);
+    fixture.requireExplicitMissing(iconDocId);
+    assert.equal((await call("get_doc_icon", { docId: page.id })).icon, null);
+    assert.equal((await call("update_doc_icon", { docId: page.id, icon: null })).cleared, true);
+    assert.equal(fixture.pushCount, beforeIcon, "clearing an explicitly absent icon does not initialize storage");
     fixture.setPushMode("applied-error");
     assert.equal((await call("update_doc_icon", { docId: page.id, icon: "🧪" })).icon.unicode, "🧪");
     fixture.setPushMode("success");
-    fixture.setPushSnapshotOverride(fixture.documentSnapshot(`db$${workspaceId}$explorerIcon`));
+    const fullIcon = fixture.documentSnapshot(iconDocId);
+    const fullRoot = fixture.rootSnapshot;
+    fixture.setPushSnapshotOverride(fullIcon);
     await assert.rejects(call("update_doc_icon", { docId: page.id, icon: "💡" }), { code: "explorer_icon_write_unconfirmed" });
+    assert.equal((await call("get_doc_icon", { docId: page.id })).icon.unicode, "🧪");
+
+    const partial = new Y.Doc();
+    partial.getMap("unrelated").set("first", true);
+    const vector = Y.encodeStateVector(partial);
+    partial.getMap("unrelated").set("second", true);
+    const missingDependency = Y.encodeStateAsUpdate(partial, vector);
+    partial.destroy();
+    const incompleteIcon = Buffer.from(missingDependency).toString("base64");
+    const incompleteRoot = Buffer.from(Y.mergeUpdates([Buffer.from(fullRoot, "base64"), missingDependency])).toString("base64");
+
+    const beforePartial = fixture.pushCount;
+    fixture.setDocumentSnapshot(iconDocId, incompleteIcon);
+    await assert.rejects(call("update_doc_icon", { docId: page.id, icon: null }), { code: "explorer_icon_snapshot_unconfirmed" });
+    fixture.setDocumentSnapshot(iconDocId, fullIcon);
+    fixture.setRootSnapshot(incompleteRoot);
+    await assert.rejects(call("update_doc_icon", { docId: page.id, icon: null }), { code: "workspace_root_unavailable" });
+    assert.equal(fixture.pushCount, beforePartial, "missing Yjs dependencies must block writes");
+    fixture.setRootSnapshot(fullRoot);
+
+    fixture.setPushSnapshotOverride(incompleteIcon);
+    await assert.rejects(call("update_doc_icon", { docId: page.id, icon: null }), { code: "explorer_icon_write_unconfirmed" });
+    fixture.setPushSnapshotOverride();
+    fixture.setDocumentSnapshot(iconDocId, fullIcon);
     assert.equal((await call("get_doc_icon", { docId: page.id })).icon.unicode, "🧪");
   } finally { await fixture.close(); }
 }

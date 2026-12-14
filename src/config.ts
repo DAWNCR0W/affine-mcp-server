@@ -162,6 +162,17 @@ export function validateBaseUrl(
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
 
+function validateOAuthIssuerUrl(input: string): string {
+  const issuer = input.trim();
+  const label = "AFFINE_OAUTH_ISSUER_URL";
+  validateBaseUrl(issuer, { label });
+  if (!/^https?:\/\//i.test(issuer) || /[?#]/.test(issuer)) {
+    throw new Error(`${label} must be an absolute HTTP(S) URL without a query string or fragment.`);
+  }
+  // Path delimiters are part of the issuer identifier used in metadata and tokens.
+  return issuer;
+}
+
 /** Compare a saved endpoint with the effective URL without logging stale settings. */
 export function sameAffineBaseUrl(
   savedUrl: string | undefined,
@@ -448,9 +459,7 @@ export function loadConfig(overrides: { mcpMode?: NativeMcpMode } = {}): ServerC
   const publicBaseUrl = publicBaseUrlRaw
     ? validateBaseUrl(publicBaseUrlRaw, { label: "AFFINE_MCP_PUBLIC_BASE_URL" })
     : undefined;
-  const oauthIssuerUrl = oauthIssuerUrlRaw
-    ? validateBaseUrl(oauthIssuerUrlRaw, { label: "AFFINE_OAUTH_ISSUER_URL" })
-    : undefined;
+  const oauthIssuerUrl = oauthIssuerUrlRaw ? validateOAuthIssuerUrl(oauthIssuerUrlRaw) : undefined;
   const oauthScopes = parseOAuthScopes(env("AFFINE_OAUTH_SCOPES", file, "mcp"));
   const oauthClockSkewSeconds = parsePositiveIntegerEnv(
     "AFFINE_OAUTH_CLOCK_SKEW_SECONDS",

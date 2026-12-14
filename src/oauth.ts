@@ -148,13 +148,16 @@ async function loadAuthorizationServerMetadata(issuerUrl: string): Promise<Autho
   let pending = metadataCache.get(issuerUrl);
   if (!pending) {
     pending = (async () => {
-      const discovered = await discoverAuthorizationServerMetadata(new URL(issuerUrl), {
+      const issuer = new URL(issuerUrl);
+      const discovered = await discoverAuthorizationServerMetadata(issuer, {
         fetchFn: fetchOAuthMetadata,
       });
       if (!discovered?.issuer || typeof discovered.issuer !== "string") {
         throw new Error(`Could not discover authorization server metadata from ${issuerUrl}`);
       }
-      if (new URL(discovered.issuer).href !== new URL(issuerUrl).href) {
+      // Origin-only issuers historically accepted an implicit root slash.
+      const sameRoot = issuer.pathname === "/" && new URL(discovered.issuer).href === issuer.href;
+      if (discovered.issuer !== issuerUrl && !sameRoot) {
         throw new Error("OAuth metadata issuer does not match the configured issuer.");
       }
       if (!("jwks_uri" in discovered) || typeof discovered.jwks_uri !== "string" || !discovered.jwks_uri) {

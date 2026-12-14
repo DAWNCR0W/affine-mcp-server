@@ -2730,6 +2730,9 @@ export function registerDocTools(
       throw new Error(`Target parent block '${parentId}' was not found.`);
     }
     const parentFlavour = parentBlock.get("sys:flavour");
+    if (parentFlavour === "affine:database" && !["paragraph", "heading", "quote"].includes(normalized.type)) {
+      throw new Error("Database rows must be paragraph blocks. Use add_database_row to create a row with cells.");
+    }
     if (normalized.strict) {
       if (parentFlavour === "affine:page" && normalized.type !== "note") {
         throw new Error(`Cannot append '${normalized.type}' directly under 'affine:page'.`);
@@ -10181,18 +10184,14 @@ export function registerDocTools(
           }
         }
       }
-      const dbChildren = ensureChildrenArray(ctx.dbBlock);
-      const rowIndex = indexOfChild(dbChildren, parsed.rowBlockId);
-      if (rowIndex < 0) {
-        throw new Error(`Row block '${parsed.rowBlockId}' is not present in database '${parsed.databaseBlockId}' children`);
-      }
-
       const verifyAttachments = protectDatabaseAttachmentSources(ctx.blocks, descendantBlockIds);
-      dbChildren.delete(rowIndex, 1);
       ctx.cellsMap.delete(parsed.rowBlockId);
       for (const blockId of descendantBlockIds) {
         ctx.blocks.delete(blockId);
       }
+      // A legacy sys:children entry can contain several row IDs. Remove
+      // only references to deleted blocks, keeping siblings in that entry.
+      removeDeletedBlockReferences(ctx.blocks, removed);
       pruneDeletedCanvasOwnership(ctx.blocks, descendantBlockIds);
       verifyAttachments?.();
 
@@ -13128,6 +13127,15 @@ export function registerDocTools(
         strict: true,
         type: moveType,
       });
+      // moveType covers placement rules only. Many non-text flavours use
+      // the paragraph fallback there but cannot serve as database rows.
+      if (target.parentBlock.get("sys:flavour") === "affine:database") {
+        if (flavour !== "affine:paragraph") throw new Error("Database rows must be paragraph blocks.");
+        const existing = target.parentBlock.get("prop:cells");
+        if (fromParentId !== target.parentId && existing instanceof Y.Map && existing.has(params.blockId)) {
+          throw new Error("Cannot move into a database with existing cells for the same row ID.");
+        }
+      }
       if (fromParentId !== target.parentId) detachDatabaseRow(fromParent, params.blockId);
       target.children.insert(target.insertIndex, [params.blockId]);
       block.set("sys:parent", null);

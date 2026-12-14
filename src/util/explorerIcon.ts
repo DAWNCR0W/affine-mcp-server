@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { captureDocUpdate } from "./docUpdate.js";
 import * as Y from "yjs";
 
+import { ToolFailure } from "./mcp.js";
 import { loadDoc, pushDocUpdate, type WorkspaceSocket } from "../ws.js";
 
 /**
@@ -97,13 +98,21 @@ async function loadExplorerIconDoc(
   workspaceId: string,
 ): Promise<Y.Doc> {
   const snap = await loadDoc(socket, workspaceId, explorerIconDocId(workspaceId));
+  // A workspace has no icon database until its first icon write. An empty
+  // acknowledgement alone cannot distinguish that case from an incomplete read.
+  if (snap.notFound === true && snap.missing === undefined) return new Y.Doc();
+  function unconfirmed() {
+    return new ToolFailure("AFFiNE did not return a complete explorer icon snapshot.", "explorer_icon_snapshot_unconfirmed");
+  }
+  if (typeof snap.missing !== "string" || !snap.missing) throw unconfirmed();
   const doc = new Y.Doc();
   try {
-    if (snap.missing) Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+    Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) throw unconfirmed();
     return doc;
-  } catch (error) {
+  } catch {
     doc.destroy();
-    throw error;
+    throw unconfirmed();
   }
 }
 

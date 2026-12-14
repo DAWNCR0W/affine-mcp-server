@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { exportJWK, generateKeyPair } from "jose";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import {
   OAUTH_DISCOVERY_TIMEOUT_MS,
   probeOAuthReadiness,
+  verifyOAuthAccessToken,
 } from "../dist/oauth.js";
 
 function assert(condition, message) {
@@ -32,7 +33,8 @@ const state = {
   signingKeyRequests: 0,
   signingKeysAvailable: false,
 };
-const publicKey = await exportJWK((await generateKeyPair("ES256")).publicKey);
+const signingKeys = await generateKeyPair("ES256");
+const publicKey = await exportJWK(signingKeys.publicKey);
 const sockets = new Set();
 let releaseIssuer;
 const server = createServer(async (request, response) => {
@@ -54,6 +56,21 @@ const server = createServer(async (request, response) => {
       token_endpoint: `${issuer}/token`,
       response_types_supported: ["code"],
       jwks_uri: `${issuer}/jwks`,
+    }));
+    return;
+  }
+
+  if (request.url === "/.well-known/oauth-authorization-server/tenant"
+      || request.url === "/.well-known/oauth-authorization-server") {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const issuer = request.url.endsWith("/tenant") ? `${base}/tenant/` : base;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      issuer,
+      authorization_endpoint: new URL("authorize", issuer).href,
+      token_endpoint: new URL("token", issuer).href,
+      response_types_supported: ["code"],
+      jwks_uri: `${base}/jwks`,
     }));
     return;
   }
@@ -175,6 +192,24 @@ try {
   );
   state.signingKeysAvailable = true;
   await probeOAuthReadiness(oauthConfig("unavailable"));
+
+  const tenant = oauthConfig("tenant/");
+  assert((await probeOAuthReadiness(tenant)).issuer === tenant.issuerUrl, "path issuer retains its trailing slash");
+  const token = await new SignJWT({ scope: "mcp" })
+    .setProtectedHeader({ alg: "ES256" })
+    .setIssuer(tenant.issuerUrl)
+    .setSubject("subject")
+    .setAudience(tenant.publicBaseUrl)
+    .setExpirationTime("5m")
+    .sign(signingKeys.privateKey);
+  assert((await verifyOAuthAccessToken(token, tenant)).subject === "subject", "path-based issuer can verify a token");
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("tenant")),
+    "issuer does not match",
+    "path issuer with different trailing slash",
+  );
+  assert((await probeOAuthReadiness(oauthConfig(""))).issuer === `http://127.0.0.1:${port}`,
+    "a root issuer keeps compatibility with metadata that omits the slash");
 
   const timeoutStartedAt = Date.now();
   await assertRejects(

@@ -96,7 +96,14 @@ export function registerIconTools(
     }
     const doc = new Y.Doc();
     try {
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      try {
+        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      } catch {
+        throw new ToolFailure("AFFiNE did not return a complete workspace root snapshot.", "workspace_root_unavailable");
+      }
+      if (doc.store.pendingStructs || doc.store.pendingDs) {
+        throw new ToolFailure("AFFiNE did not return a complete workspace root snapshot.", "workspace_root_unavailable");
+      }
       if (!isDocumentRegistered(doc, docId)) {
         throw new ToolFailure(`Document '${docId}' was not found in the workspace.`, "explorer_icon_target_not_found");
       }
@@ -110,7 +117,8 @@ export function registerIconTools(
   ): Promise<ExplorerIconValue | null> {
     try {
       await setExplorerIcon(socket, workspaceId, key, icon);
-    } catch {
+    } catch (error) {
+      if (error instanceof ToolFailure && error.code === "explorer_icon_snapshot_unconfirmed") throw error;
       // An ACK failure does not tell us whether the update was persisted.
     }
     try {

@@ -267,6 +267,27 @@ try {
   expect(changedSnippetEnv.AFFINE_API_TOKEN === "example-current-destination-token", "snippet omitted explicitly supplied credentials");
   expect(changedSnippetEnv.AFFINE_HEADERS_JSON === undefined, "snippet retained headers from a different target");
 
+  const issuerConfigHome = path.join(TEMP_ROOT, "path-issuer");
+  const pathIssuer = "https://issuer.example.test/tenant/";
+  writeConfig(issuerConfigHome, { AFFINE_OAUTH_ISSUER_URL: pathIssuer });
+  const issuerEnv = cleanEnvironment({ XDG_CONFIG_HOME: issuerConfigHome });
+  const issuerSummary = await runNode([DIST_ENTRY, "show-config", "--json"], issuerEnv);
+  expect(issuerSummary.code === 0, issuerSummary.stderr);
+  expect(JSON.parse(issuerSummary.stdout).oauthIssuerUrl === pathIssuer,
+    "saved OAuth issuer lost its trailing path delimiter");
+  for (const invalidIssuer of [
+    "https://issuer.example.test/tenant/?x=1",
+    "https://issuer.example.test/tenant/#metadata",
+    "http://issuer.example.test/tenant/",
+    "https://account@issuer.example.test/tenant/",
+  ]) {
+    const result = await runNode([DIST_ENTRY, "show-config", "--json"], {
+      ...issuerEnv,
+      AFFINE_OAUTH_ISSUER_URL: invalidIssuer,
+    });
+    expect(result.code !== 0, "unsafe OAuth issuer passed config validation");
+  }
+
   const changedLoginHome = path.join(TEMP_ROOT, "changed-login");
   writeConfig(changedLoginHome, {
     AFFINE_BASE_URL: "https://legacy-affine.example.test",

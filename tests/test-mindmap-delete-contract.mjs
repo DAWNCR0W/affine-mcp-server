@@ -210,6 +210,16 @@ try {
   await rejectedWithoutWrite("move_block", { blockId: "db-child", ...moveTarget }, /stored database cells/);
   await rejectedWithoutWrite("delete_block", { blockId: "db-child" }, /delete_database_row/);
   assert.equal(database.get("prop:cells").get("db-child").get("fee").value, 5);
+  const placement = { parentId: "db-parent" };
+  const tableInput = { type: "table", rows: 2, columns: 2 };
+  const newTable = await call("append_block", { ...tableInput, ...moveTarget });
+  await rejectedWithoutWrite("move_block", { blockId: newTable.blockId, placement }, /Database rows must be paragraph/);
+  await rejectedWithoutWrite("append_block", { ...tableInput, placement, strict: false }, /Database rows must be paragraph/);
+  await rejectedWithoutWrite("append_markdown", { markdown: "First\n\n- list item", placement, strict: true }, /Database rows must be paragraph/);
+  assert.deepEqual(database.get("sys:children").toArray(), ["db-child"]);
+  assert.ok(blocks.get("note").get("sys:children").toArray().includes(newTable.blockId));
+  await call("move_block", { blockId: "db-child", placement: { ...placement, index: 0 } });
+  assert.equal(database.get("prop:cells").get("db-child").get("fee").value, 5);
 
   seedBlock("parent-only", "affine:note", [["retained-child"]]);
   seedBlock("retained-child", "affine:paragraph");
