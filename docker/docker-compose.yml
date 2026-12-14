@@ -68,7 +68,7 @@ services:
   # Docker Desktop does not publish ports directly from internal networks.
   # Only this fixed-destination relay joins the host-facing network.
   affine_gateway:
-    image: node:20-bookworm
+    image: node:24-bookworm
     command: ['node', '/forward-port.mjs']
     volumes:
       - './forward-port.mjs:/forward-port.mjs:ro'

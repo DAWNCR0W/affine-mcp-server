@@ -4,7 +4,7 @@ Thanks for contributing to `affine-mcp-server`.
 
 ## Before You Start
 
-- Node.js `20+` is required. Use the version in `.nvmrc` for local development.
+- Use Node.js 24 from `.nvmrc` for local development. The CLI requires at least `20.18.1`.
 - Python 3 is required for the real-terminal CLI regression test on macOS and Linux; it uses only the standard library. This is a test prerequisite, not a server runtime dependency.
 - You need one AFFiNE instance to run end-to-end checks.
 - Read the project docs first:
@@ -52,9 +52,10 @@ Live integration tests create, update, and delete AFFiNE resources. They are
 allowed against loopback targets by default and fail closed for every other
 host. The Docker-backed runners use a unique Compose project, private random
 credentials, and collision-resistant resource names for each run.
-They disable rate limiting and the new-account share delay, and run invitation
-quotas in shadow mode in that disposable AFFiNE instance so repeated test logins
-and cross-account sharing checks can complete.
+The setup script reads the disposable instance's configuration, disables
+request throttling and removes the new-account delay. It uses invitation quota
+shadow mode on older servers and raises the separate sign-in limits on newer
+ones. It checks each setting before running the suite.
 
 Use `npm run test:live-safety` to verify the guard without contacting AFFiNE.
 Never point a live test at production. If a non-loopback disposable test
@@ -101,9 +102,11 @@ shell profile, CI environment, or repository file.
 - Keep `package.json`, `package-lock.json`, `tool-manifest.json`, `README.md`, `CHANGELOG.md`, and `RELEASE_NOTES.md` in sync before tagging.
 - Use the matching version section from `RELEASE_NOTES.md` as the source for the GitHub Release body.
 - Treat `npm run ci` and `npm run test:e2e` as the release validation baseline.
+  CI tests both the stable AFFiNE image and a pinned beta. Use
+  `AFFINE_REVISION=0.27.5-beta.6 npm run test:e2e` for the beta in a disposable local stack.
 - Build the release tarball with `npm run pack:artifact`, which bundles the patched runtime dependencies in an isolated directory. Install and smoke-test that exact tarball before publishing it with lifecycle scripts disabled.
 - Pull request CI also installs and smoke-tests a temporary tarball so packaging regressions fail before release.
-- Pull requests build the Docker image without pushing and verify the packaged CLI version and non-root runtime user.
+- Pull requests build and test both amd64 and arm64 Docker images without pushing. Release jobs check the CLI version, non-root user and container health for each image digest before publishing the combined tags.
 
 ## Commit Message Style
 

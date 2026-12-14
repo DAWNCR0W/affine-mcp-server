@@ -16,7 +16,7 @@ Search and edit documents, update databases, and build edgeless canvases with MC
 
 ## Quick Start
 
-Use Node.js **20.18.1 or newer** for the local CLI. The server connects to AFFiNE Cloud or a self-hosted AFFiNE instance.
+Use **Node.js 24** for the local CLI. The minimum supported version is **20.18.1**. The server connects to AFFiNE Cloud or a self-hosted AFFiNE instance.
 
 ### 1. Install and sign in
 
@@ -184,7 +184,8 @@ the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-br
 | MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
 Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
-0.27.5-beta.3. This release was tested with 0.27.4 and 0.27.5-beta.4. Lifecycle-enabled
+0.27.5-beta.3. CI runs the end-to-end suite against the AFFiNE `stable` image
+and `0.27.5-beta.6` and records the resolved versions. Lifecycle-enabled
 workspaces require the protocol-2 override for reads. Selecting protocol 2
 rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
@@ -202,8 +203,10 @@ The [edgeless cookbook](docs/edgeless-canvas-cookbook.md) shows a canvas assembl
 from frames, connectors, and native notes. See the [tool reference](docs/tool-reference.md)
 for supported operations and exact arguments.
 
-Use `export_with_fidelity_report` before a Markdown migration. Markdown re-import
-cannot restore attachment blocks or their metadata from blob links.
+Use `export_with_fidelity_report` before a Markdown migration. Markdown stores
+image references without the files. A new document imports these links as
+bookmarks. Replacing content in the original document can reuse its native
+images. Markdown cannot restore attachment blocks or their metadata from links.
 
 ### Control what clients see
 
@@ -214,6 +217,9 @@ cannot restore attachment blocks or their metadata from blob links.
 | `core` | Everyday workspace discovery, document editing, tags, and database tasks. |
 | `read_only` | Discovery, reading, inspection, and exports. Default in OAuth mode. |
 | `compact` | Full permissions with five single-item tools hidden in favor of batch calls. |
+
+For clients with a small context window, start with `AFFINE_TOOL_PROFILE=core`.
+Use `read_only` for inspection and export. The `compact` profile keeps write access.
 
 Set `AFFINE_TOOL_PROFILE` and limit individual operations further with
 `AFFINE_DISABLED_GROUPS` or `AFFINE_DISABLED_TOOLS`. [Profile reference and migration examples](docs/configuration-and-deployment.md#use-a-tool-profile)

@@ -182,10 +182,18 @@ it preserves the legacy shape. Truncated Markdown is a preview and may cut a
 formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
-`{rowBlockId, title, linkedDocId?, cells: {columnName: value}}`. Values are select
+`{rowBlockId, title, linkedDocId?, cells: {columnKey: value}}`. Values are select
 labels, multi-select label arrays, UTC ISO date strings, numbers, booleans,
 plain text, or arrays of attachment references. Absent cells remain omitted and
 compare as null.
+
+Both compact and full rows use display names as cell keys when unambiguous.
+Unnamed columns, duplicate names and names matching another column's ID use
+column IDs instead. This applies even if you select just one column. For
+cell writes, projections, filters and sorts, exact IDs take precedence.
+Name matching trims whitespace and ignores case. If a name has multiple
+matches, retry with one of the IDs listed in the error.
+
 Computed `created-time` and `created-by` values always come from row metadata,
 even if stale stored cell entries exist for those columns.
 Reference-bearing cells use `{value, deltas}` with complete runs, and
@@ -303,6 +311,15 @@ Markdown import links plain text automatically only when it has a scheme such as
 `https://`, starts with `www.`, or is an email address. File names such as
 `README.md` and bare domains such as `example.com` stay plain text; write
 `https://example.com` or `[example.com](https://example.com)` to link them.
+Standalone relative links such as `[Guide](./guide.md)` and `[Details](#details)`
+remain inline links. Relative images stay as text with a warning.
+
+Markdown exports report image references as lossy because the files are
+external to the Markdown. For a standalone `![caption](affine://blob/<key>)`,
+append and replace can reuse an image block reachable in the original document.
+A template's Markdown fallback can reuse an image from the source template in
+the same workspace. Fresh imports and unknown blob references produce bookmarks
+with a warning. External images are never downloaded automatically.
 
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
@@ -496,6 +513,9 @@ To add a file to a database cell, upload it with `upload_blob`, then call
 document containing the database. An existing attachment or image block in
 that document referencing the same key also works. Set the cell value with
 that `sourceId` and keep the block in the document while any cell uses the key.
+Block moves and deletions, row deletion and Markdown replacement reject edits
+that would detach the last image or attachment for a surviving cell. Clear
+the cell with `[]` first or keep another block with the same `sourceId`.
 For `compose_database_from_intent`, add the block before supplying an attachment
 in `seedRows`.
 

@@ -66,6 +66,13 @@ function run(command, args, options = {}) {
   return result;
 }
 
+function verifyMinimumVersion(dependency, version, minimumVersion) {
+  assert.match(version, /^\d+\.\d+\.\d+(?:\+.+)?$/, `Expected a stable ${dependency} version`);
+  const actual = version.split("+")[0].split(".").map(Number);
+  const difference = actual.map((part, index) => part - minimumVersion[index]).find(value => value !== 0) ?? 0;
+  assert.ok(difference >= 0, `${dependency} version ${version} is below ${minimumVersion.join(".")}`);
+}
+
 function verifyResolvedVersion(requireFromParent, dependency, minimumVersion) {
   const entryPoint = requireFromParent.resolve(dependency);
   let directory = path.dirname(entryPoint);
@@ -74,11 +81,7 @@ function verifyResolvedVersion(requireFromParent, dependency, minimumVersion) {
     if (fs.existsSync(manifestPath)) {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       if (manifest.name === dependency) {
-        assert.match(manifest.version, /^\d+\.\d+\.\d+(?:\+.+)?$/, `Expected a stable ${dependency} version`);
-        const actual = manifest.version.split("+")[0].split(".").map(Number);
-        const difference = actual.map((part, index) => part - minimumVersion[index]).find(value => value !== 0) ?? 0;
-        assert.ok(difference >= 0,
-          `Installed ${dependency} resolves to ${manifest.version}, below patched version ${minimumVersion.join(".")}`);
+        verifyMinimumVersion(dependency, manifest.version, minimumVersion);
         return;
       }
     }
@@ -88,14 +91,24 @@ function verifyResolvedVersion(requireFromParent, dependency, minimumVersion) {
   }
 }
 
-function verifyInstalledSecurityDependencies(distEntry) {
+function verifyInstalledSecurityDependencies(distEntry, dependencies) {
   const requireFromServer = createRequire(distEntry);
   const requireFromSdk = createRequire(requireFromServer.resolve("@modelcontextprotocol/sdk/client/stdio.js"));
   const requireFromSocketIo = createRequire(requireFromServer.resolve("socket.io-client"));
   const requireFromEngineIo = createRequire(requireFromSocketIo.resolve("engine.io-client"));
 
-  verifyResolvedVersion(requireFromSdk, "cross-spawn", [7, 1, 1]);
-  verifyResolvedVersion(requireFromEngineIo, "ws", [8, 23, 0]);
+  verifyResolvedVersion(requireFromSdk, "cross-spawn", [7, 1, 2]);
+  verifyResolvedVersion(requireFromEngineIo, "ws", [8, 23, 1]);
+  // Existing consumers can reuse any version allowed by the published range.
+  // A clean install alone would miss a range that still allows an older copy.
+  for (const [name, minimum] of Object.entries({
+    "form-data": [4, 0, 7],
+    jose: [6, 3, 1],
+    undici: [7, 30, 5],
+  })) {
+    verifyMinimumVersion(`Declared ${name}`, dependencies[name].replace(/^\^/, ""), minimum);
+    verifyResolvedVersion(requireFromServer, name, minimum);
+  }
 }
 
 async function verifyServerSurface(installedDirectory, installedManifest) {
@@ -232,7 +245,7 @@ try {
 
   const binEntry = path.join(installedDirectory, "bin", "affine-mcp");
   const distEntry = path.join(installedDirectory, "dist", "index.js");
-  verifyInstalledSecurityDependencies(distEntry);
+  verifyInstalledSecurityDependencies(distEntry, installedPackage.dependencies);
   const binVersion = run(process.execPath, [binEntry, "--version"]);
   const distVersion = run(process.execPath, [distEntry, "--version"]);
   const help = run(process.execPath, [binEntry, "--help"]);
