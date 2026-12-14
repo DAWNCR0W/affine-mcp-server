@@ -262,6 +262,24 @@ const inheritedLifecycle = spawnSync('bash', [
 });
 assert.equal(inheritedLifecycle.status, 0, 'E2E must discard an inherited lifecycle activation flag');
 
+// Match the canary browser namespace without letting an inherited override
+// change the ordinary stable or beta stack.
+const namespaceStart = e2eRunner.indexOf('export AFFINE_E2E_NAMESPACE=');
+const namespaceEnd = e2eRunner.indexOf('\ncompose() {', namespaceStart);
+assert.ok(namespaceStart >= 0 && namespaceEnd > namespaceStart);
+for (const [revision, expected] of [
+  ['0.27.4', 'production'], ['0.27.5-beta.6', 'production'], ['2026.12.12-canary.905', 'dev'],
+]) {
+  const namespace = spawnSync('bash', ['-ec',
+    e2eRunner.slice(namespaceStart, namespaceEnd) + '\nprintf "%s" "$AFFINE_E2E_NAMESPACE"',
+  ], {
+    env: { ...process.env, AFFINE_REVISION: revision, AFFINE_E2E_NAMESPACE: 'inherited' },
+    encoding: 'utf8', timeout: 3_000,
+  });
+  assert.equal(namespace.status, 0, namespace.stderr);
+  assert.equal(namespace.stdout, expected);
+}
+
 // The post-restart probe resolves without a value when the service answers.
 const fetchBeforeProbe = globalThis.fetch;
 const syntheticLoopback = 'http://127.0.0.1:3010';

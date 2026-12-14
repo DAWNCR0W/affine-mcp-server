@@ -57,6 +57,13 @@ echo "=== Generating test credentials ==="
 # shellcheck source=tests/generate-test-env.sh
 . "$SCRIPT_DIR/generate-test-env.sh"
 
+# AFFiNE accepts the date-based version sent by its own canary web app only
+# in the dev namespace. This is separate from NODE_ENV and deployment type.
+export AFFINE_E2E_NAMESPACE=production
+if [[ "$AFFINE_REVISION" == "2026.12.12-canary.905" ]]; then
+  export AFFINE_E2E_NAMESPACE=dev
+fi
+
 compose() {
   docker compose --env-file "$AFFINE_TEST_ENV_FILE" -p "$COMPOSE_PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
 }

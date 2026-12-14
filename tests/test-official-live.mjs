@@ -243,6 +243,18 @@ try {
   await connect(fixture);
   ({ id: workspaceId } = await call(fixture.client, 'create_workspace', { name: testResourceName('native-mcp') }));
   assert.ok(workspaceId, 'Expected an isolated workspace ID');
+  if (!lifecycleRequested && process.env.AFFINE_REVISION === '2026.12.12-canary.905') {
+    // The browser identifies itself with a date-based build, whereas the MCP
+    // advertises its protocol compatibility. Verify both before the UI suite.
+    const { connectWorkspaceSocket, joinWorkspace, wsUrlFromGraphQLEndpoint } = await import('../dist/ws.js');
+    const ws = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(baseUrl + '/graphql'), cookie);
+    try {
+      await joinWorkspace(ws, workspaceId, process.env.AFFINE_REVISION);
+      console.log('Canary browser version accepted by the workspace synchronization gateway.');
+    } finally {
+      ws.disconnect();
+    }
+  }
   if (lifecycleRequested) {
     await fixture.transport.close();
     await activateIsolatedLifecycle();
