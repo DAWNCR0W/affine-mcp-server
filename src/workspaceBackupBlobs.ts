@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { openWorkspaceBlob, uploadWorkspaceBlobBuffer } from "./tools/blobStorage.js";
-import { cancelResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
+import { cancelResponseBody, consumeLimitedResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
 import { normalizeBlobSourceId, normalizeBlockUrl } from "./urlSafety.js";
 
@@ -374,7 +374,21 @@ export async function assertRevertBlobsAvailable(
       if (key === "." || key === "..") throw new Error("Invalid blob storage path.");
       const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
       try {
-        if (response.status === 200) continue;
+        const declaredLength = response.headers.get("content-length");
+        if (response.status === 200 && !response.headers.has("content-range") &&
+            (declaredLength === null || /^\d+$/.test(declaredLength))) {
+          const receivedLength = await consumeLimitedResponseBody(
+            response, Number.MAX_SAFE_INTEGER, "Snapshot attachment", () => {},
+          );
+          const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+          // Fetch decodes compressed representations. Their declared length is
+          // measured on the wire and cannot be compared to decoded bytes.
+          const decoded = ["gzip", "x-gzip", "deflate", "x-deflate", "br"].includes(encoding ?? "");
+          const matchesLength = declaredLength === null || decoded ||
+            Number(declaredLength) === receivedLength;
+          signal.throwIfAborted();
+          if (matchesLength) continue;
+        }
       } finally {
         cancelResponseBody(response);
       }

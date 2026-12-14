@@ -290,6 +290,8 @@ counts the tools in the server's complete catalog.
 | `restore_doc` | Restore a document from the AFFiNE trash | Preserves document content and is safe to retry |
 | `delete_doc` | Delete a document | WebSocket-backed and destructive; `confirmDocId` must exactly match `docId`. Metadata removal, request acknowledgement, and verified content absence are reported separately. Servers may retain readable, syncing content; unverified deletion returns `status: partial`, `contentDeleted: false`, and a warning. Returns `revision: null` only after content absence is verified; partial and error results omit `revision`. |
 
+If a legacy metadata write is acknowledged but the page is still listed after three reads, deletion stops before sending a content deletion request. The error includes `causeCode: doc_metadata_delete_unconfirmed` and omits `metadataRemoved`. Check the workspace before trying again.
+
 AFFiNE `0.27.4` can acknowledge a workspace document deletion while leaving its
 body readable. Treat `contentAbsenceVerified: true` as confirmation that the server
 reports the content absent.

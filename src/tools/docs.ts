@@ -1067,10 +1067,8 @@ export async function deleteDocFromWorkspace(
     const workspaceDelta = pendingUpdate.finish();
     try {
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
-      metadataRemoved = await verifyWorkspacePageRemoved(socket, workspaceId, docId);
-      if (!metadataRemoved) {
-        throw new Error(`Workspace metadata for document ${docId} was still present after the removal request.`);
-      }
+      await verifyWorkspacePageRemoved(socket, workspaceId, docId);
+      metadataRemoved = true;
     } catch (error) {
       const metadataUnconfirmed = error instanceof ToolFailure &&
         ["doc_metadata_delete_unconfirmed", "write_ack_uncertain"].includes(error.code);
@@ -1221,7 +1219,7 @@ async function verifyWorkspacePageRemoved(
   socket: WorkspaceSocket,
   workspaceId: string,
   docId: string,
-): Promise<boolean> {
+): Promise<void> {
   const unconfirmed = () => new ToolFailure(
     `The workspace metadata removal for document ${docId} could not be verified.`,
     "doc_metadata_delete_unconfirmed",
@@ -1239,12 +1237,13 @@ async function verifyWorkspacePageRemoved(
     try {
       const pages = root.getMap("meta").get("pages");
       if (root.store.pendingStructs || root.store.pendingDs || !validPageInventory(pages)) throw unconfirmed();
-      if (!workspacePageById(root, docId)) return true;
+      if (!workspacePageById(root, docId)) return;
     } finally {
       root.destroy();
     }
   }
-  return false;
+  // A stale replica can still list the page after the acknowledged write.
+  throw unconfirmed();
 }
 
 async function waitForWorkspacePageTrashState(
@@ -1950,14 +1949,12 @@ export function registerDocTools(
    * Throws when no tag matches, or when a name is shared by several tags so the
    * caller can re-run with a specific id rather than deleting the wrong one.
    */
-  function findTagOptionForDeletion(meta: Y.Map<any>, tag: string): {
+  function findTagOptionForDeletion(options: WorkspaceTagOption[], tag: string): {
     option: WorkspaceTagOption;
     matchedBy: "id" | "value";
   } {
     const normalized = normalizeTag(tag);
-    const { options, byId } = getWorkspaceTagOptionMaps(meta);
-
-    const byIdMatch = byId.get(normalized);
+    const byIdMatch = options.find(option => option.id === normalized);
     if (byIdMatch) {
       return { option: byIdMatch, matchedBy: "id" };
     }
@@ -2072,24 +2069,55 @@ export function registerDocTools(
     return tagValues.some((entry) => (ignoreCase ? entry.toLocaleLowerCase() : entry) === normalizedTag);
   }
 
+  function readNativePageTags(page: Y.Map<unknown>): Y.Array<string> | null {
+    if (!page.has("tags")) return null;
+    const tags = page.get("tags");
+    if (!(tags instanceof Y.Array) || tags.toArray().some(entry => typeof entry !== "string")) {
+      throw new ToolFailure("The stored document tags have an invalid format.", "tag_storage_invalid");
+    }
+    return tags;
+  }
+
+  function readTagDeletionInventory(meta: Y.Map<any>) {
+    const optionsArray = getWorkspaceTagOptionsArray(meta);
+    const pagesArray = meta.get("pages");
+    if (!optionsArray || !(pagesArray instanceof Y.Array)) {
+      throw new ToolFailure("The stored workspace tag options or pages have an invalid format.", "tag_storage_invalid");
+    }
+    const options = optionsArray.toArray().map(raw => {
+      const option = parseWorkspaceTagOption(raw);
+      if (!option) throw new ToolFailure("A stored workspace tag option has an invalid format.", "tag_storage_invalid");
+      return option;
+    });
+    const pages = pagesArray.toArray().map((raw: unknown) => {
+      const id = raw instanceof Y.Map ? raw.get("id") : null;
+      if (!(raw instanceof Y.Map) || typeof id !== "string" || !id.trim()) {
+        throw new ToolFailure("A stored workspace page has an invalid format.", "tag_storage_invalid");
+      }
+      return { id, tags: readNativePageTags(raw) };
+    });
+    return { optionsArray, options, pages };
+  }
+
   /** Only authoritative native arrays can prove that a tag and its references are absent. */
   function confirmsDeletedTag(meta: Y.Map<any>, tagId: string): boolean {
-    const options = getWorkspaceTagOptionsArray(meta);
-    const pages = meta.get("pages");
-    if (!options || !(pages instanceof Y.Array)) return false;
-    if (!options.toArray().every(raw => {
-      const option = parseWorkspaceTagOption(raw);
-      return option !== null && option.id !== tagId;
-    })) return false;
-    return pages.toArray().every((raw: unknown) => {
-      if (!(raw instanceof Y.Map)) return false;
-      const pageId = raw.get("id");
-      if (typeof pageId !== "string" || !pageId.trim()) return false;
-      const tags = raw.get("tags");
-      return tags == null || (tags instanceof Y.Array && tags.toArray().every(
-        (entry: unknown) => typeof entry === "string" && entry !== tagId,
-      ));
-    });
+    const { options, pages } = readTagDeletionInventory(meta);
+    return options.every(option => option.id !== tagId)
+      && pages.every(page => !getStringArray(page.tags).includes(tagId));
+  }
+
+  function decodeTagMutationRoot(snapshot: string): Y.Doc {
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+      if (doc.store.pendingStructs || doc.store.pendingDs) {
+        throw new ToolFailure("The workspace tag snapshot is incomplete.", "tag_storage_invalid");
+      }
+      return doc;
+    } catch (error) {
+      doc.destroy();
+      throw error;
+    }
   }
 
   type WorkspacePageEntry = {
@@ -3776,17 +3804,20 @@ export function registerDocTools(
     markdown?: string,
     { standalone = false } = {},
   ) {
-    const normalized = normalizeAppendBlockInput(parsed);
-    const workspaceId = normalized.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let socket: WorkspaceSocket | undefined;
+    let doc: Y.Doc | undefined;
+    let dispatchStarted = false;
     try {
+      const normalized = normalizeAppendBlockInput(parsed);
+      const workspaceId = normalized.workspaceId || defaults.workspaceId;
+      if (!workspaceId) throw new Error("workspaceId is required");
+
+      const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+      const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
+      socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
       await joinWorkspace(socket, workspaceId);
 
-      const doc = new Y.Doc();
+      doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, normalized.docId);
       if (!snapshot.missing) {
         throw new Error(
@@ -3795,14 +3826,7 @@ export function registerDocTools(
       }
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
 
-      let pendingUpdate: DocUpdateCapture;
-      try {
-        pendingUpdate = captureDocUpdate(doc);
-      } catch (error) {
-        // Composite callers may already have written to another document.
-        if (standalone && error instanceof Error) markWriteNotApplied(error);
-        throw error;
-      }
+      const pendingUpdate = captureDocUpdate(doc);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
       resolveEdgelessLayoutHints(blocks, normalized);
       const context = resolveInsertContext(blocks, normalized);
@@ -3836,8 +3860,9 @@ export function registerDocTools(
 
       await setNewDatabaseRowCreators(databaseRows);
 
-      const delta = pendingUpdate.finish();
-      await pushPageDocUpdate(socket, workspaceId, normalized.docId, Buffer.from(delta).toString("base64"));
+      const deltaBase64 = Buffer.from(pendingUpdate.finish()).toString("base64");
+      dispatchStarted = true;
+      await pushPageDocUpdate(socket, workspaceId, normalized.docId, deltaBase64);
 
       // Creating an empty table is supported, but nothing on the result said the
       // cells were empty, so a caller that meant to pass cell content had no
@@ -3866,8 +3891,13 @@ export function registerDocTools(
         missing: normalized._frameMissing,
         ...(warnings.length ? { warnings } : {}),
       };
+    } catch (error) {
+      // Composite callers may already have written to another document.
+      if (standalone && !dispatchStarted && error instanceof Error) markWriteNotApplied(error);
+      throw error;
     } finally {
-      socket.disconnect();
+      doc?.destroy();
+      socket?.disconnect();
     }
   }
 
@@ -6538,15 +6568,15 @@ export function registerDocTools(
     } catch {
       // Re-read the authoritative workspace metadata after an uncertain ACK.
     }
-    const observed = new Y.Doc();
+    let observed: Y.Doc | undefined;
     try {
       const snapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
-      Y.applyUpdate(observed, Buffer.from(snapshot, "base64"));
-      if (!observed.store.pendingStructs && !observed.store.pendingDs && confirm(observed.getMap("meta"))) return;
+      observed = decodeTagMutationRoot(snapshot);
+      if (confirm(observed.getMap("meta"))) return;
     } catch {
       // An unavailable or malformed read cannot confirm a tag change.
     } finally {
-      observed.destroy();
+      observed?.destroy();
     }
     throw new ToolFailure(
       "The workspace tag change could not be verified.",
@@ -6697,16 +6727,12 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let wsDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const wsSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (!wsSnapshot.missing) {
-        throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
-      }
-
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(wsSnapshot.missing, "base64"));
+      const wsSnapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
+      wsDoc = decodeTagMutationRoot(wsSnapshot);
       const workspaceUpdate = captureDocUpdate(wsDoc);
       const wsMeta = wsDoc.getMap("meta");
       const page = getWorkspacePageEntries(wsMeta).find((entry) => entry.id === parsed.docId);
@@ -6715,14 +6741,15 @@ export function registerDocTools(
       }
 
       const option = getWorkspaceTagOptionMaps(wsMeta).byValueLower.get(tag.toLocaleLowerCase()) || null;
-      const pageTags = ensureTagArray(page.entry);
-      const pageTagIndexes = collectMatchingTagIndexes(pageTags, tag, option, true);
-      const pageRemoved = deleteArrayIndexes(pageTags, pageTagIndexes);
+      const pageTags = readNativePageTags(page.entry);
+      const pageRemoved = pageTags !== null
+        && deleteArrayIndexes(pageTags, collectMatchingTagIndexes(pageTags, tag, option, true));
       if (pageRemoved) {
         await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed => {
           const currentPage = getWorkspacePageEntries(observed).find(entry => entry.id === parsed.docId);
-          return Boolean(currentPage && (!currentPage.tagsArray ||
-            collectMatchingTagIndexes(currentPage.tagsArray, tag, option, true).length === 0));
+          if (!currentPage) return false;
+          const currentTags = readNativePageTags(currentPage.entry);
+          return !currentTags || collectMatchingTagIndexes(currentTags, tag, option, true).length === 0;
         });
       }
 
@@ -6737,6 +6764,7 @@ export function registerDocTools(
         ...await getTagSnapshotReceipt(socket, workspaceId, parsed.docId),
       });
     } finally {
+      wsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -6773,42 +6801,29 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let wsDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const wsSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (!wsSnapshot.missing) {
-        throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
-      }
-
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(wsSnapshot.missing, "base64"));
+      const wsSnapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
+      wsDoc = decodeTagMutationRoot(wsSnapshot);
       const workspaceUpdate = captureDocUpdate(wsDoc);
       const wsMeta = wsDoc.getMap("meta");
 
-      const { option } = findTagOptionForDeletion(wsMeta, tag);
+      const { optionsArray, options, pages } = readTagDeletionInventory(wsMeta);
+      const { option } = findTagOptionForDeletion(options, tag);
 
       // Step 1: drop the tag option itself from the workspace tag registry.
-      const optionsArray = getWorkspaceTagOptionsArray(wsMeta);
-      let optionRemoved = false;
-      if (optionsArray) {
-        const optionIndexes: number[] = [];
-        optionsArray.forEach((raw: unknown, index: number) => {
-          const parsedOption = parseWorkspaceTagOption(raw);
-          if (parsedOption && parsedOption.id === option.id) {
-            optionIndexes.push(index);
-          }
-        });
-        optionRemoved = deleteArrayIndexes(optionsArray, optionIndexes);
-      }
+      const optionIndexes = options.flatMap((entry, index) => entry.id === option.id ? [index] : []);
+      const optionRemoved = deleteArrayIndexes(optionsArray, optionIndexes);
 
       // Step 2: strip the tag id from every page entry that still references it.
       // Match by id only (case-sensitive), mirroring AFFiNE's removeTagOption
       // (`t !== id`): doc tags are stored as canonical ids, and matching by
       // value could clobber a same-name sibling tag's references.
       const affectedDocIds: string[] = [];
-      for (const page of getWorkspacePageEntries(wsMeta)) {
-        const pageTags = page.tagsArray;
+      for (const page of pages) {
+        const pageTags = page.tags;
         if (!pageTags) {
           continue;
         }
@@ -6838,6 +6853,7 @@ export function registerDocTools(
         warnings,
       });
     } finally {
+      wsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -8624,7 +8640,11 @@ export function registerDocTools(
 
   async function readHierarchyContent(socket: WorkspaceSocket, workspaceId: string, docId: string) {
     const snapshot = await loadDoc(socket, workspaceId, docId);
-    if (snapshot.notFound === true) return { state: "absent" as const };
+    if (snapshot.notFound === true) {
+      return snapshot.missing === undefined
+        ? { state: "absent" as const }
+        : { state: "unconfirmed" as const };
+    }
     if (typeof snapshot.missing !== "string") return { state: "unconfirmed" as const };
     const doc = new Y.Doc();
     try {

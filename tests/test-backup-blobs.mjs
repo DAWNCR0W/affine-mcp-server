@@ -101,6 +101,7 @@ async function fixture(t, {
   uploadResult = contentKey,
   sourceMediaType = "application/octet-stream",
   targetMediaType = sourceMediaType,
+  sendSourceResponse,
 } = {}) {
   const requests = [];
   const stored = new Map([[`source/${sourceKey}`, bytes]]);
@@ -155,6 +156,10 @@ async function fixture(t, {
       return;
     }
     const mediaType = workspaceId === "source" ? sourceMediaType : targetMediaType;
+    if (workspaceId === "source" && sendSourceResponse) {
+      sendSourceResponse(response, payload, mediaType);
+      return;
+    }
     response.writeHead(200, { "content-type": mediaType, "content-length": payload.length }).end(payload);
   });
   server.listen(0, "127.0.0.1");
@@ -203,6 +208,40 @@ test("snapshot revert checks newly reintroduced blob references without attempti
     await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
     assert.equal(requests.length, priorRequests, "keep existing references without fetching unrelated files");
     assert.ok(requests.every(request => request.method === "GET"));
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
+test("snapshot availability rejects a truncated stream and HTTP 200 with Content-Range", async t => {
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  block(source, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+  try {
+    const truncated = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        response.writeHead(200, { "content-type": mediaType, "content-length": payload.length });
+        response.write(payload.subarray(0, -1));
+        // Send the successful headers and only part of the declared body.
+        setTimeout(() => response.destroy(), 20);
+      },
+    });
+    const ranged = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        response.writeHead(200, {
+          "content-type": mediaType,
+          "content-length": payload.length,
+          "content-range": `bytes 0-${payload.length - 1}/${payload.length + 1}`,
+        }).end(payload);
+      },
+    });
+    for (const { gql, requests } of [truncated, ranged]) {
+      await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+        code: "document_snapshot_blob_unavailable",
+      });
+      assert.deepEqual(requests.map(request => request.method), ["GET"]);
+    }
   } finally {
     source.destroy();
     current.destroy();

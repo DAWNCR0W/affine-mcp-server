@@ -103,7 +103,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
   let currentRootSnapshot = rootSnapshot;
   const documentSnapshots = new Map();
   const documentLoadErrors = new Map();
-  const explicitMissing = new Set();
+  const explicitMissing = new Map();
   const documentLoads = [];
   let pushMode = "success";
   let pushSnapshotOverride;
@@ -160,6 +160,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
         }
         const ack = pushMode === "success"
           ? { data: { accepted: true, timestamp: 2 } }
+          : pushMode === "unconfirmed" ? { data: { timestamp: 2 } }
           : { error: { name: "SYNC_FAILED", message: "journal write acknowledgement failed" } };
         socket.send(`43${ackId}${JSON.stringify([ack])}`);
         return;
@@ -176,6 +177,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
         ? currentRootSnapshot
         : documentSnapshots.get(payload.docId);
       const loaded = snapshot === undefined ? {} : { missing: snapshot };
+      if (snapshot !== undefined && explicitMissing.get(payload.docId)) loaded.notFound = true;
       const ack = snapshot === undefined && explicitMissing.has(payload.docId)
         ? { error: { name: "DOC_NOT_FOUND", message: "Document does not exist" } } : { data: loaded };
       socket.send(`43${ackId}${JSON.stringify([ack])}`);
@@ -226,8 +228,8 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
     documentSnapshot(docId) {
       return documentSnapshots.get(docId);
     },
-    requireExplicitMissing(docId) {
-      explicitMissing.add(docId);
+    requireExplicitMissing(docId, { conflictWithContent = false } = {}) {
+      explicitMissing.set(docId, conflictWithContent);
     },
     setCurrentUser(value) {
       currentUser = value;
@@ -341,6 +343,8 @@ async function testHierarchyRequiresReadableInventoryAndParent() {
     assert.deepEqual(linked.children.map(({ docId, title }) => ({ docId, title })),
       [{ docId: "registered-child", title: "Registered" }]);
 
+    fixture.requireExplicitMissing("unregistered-parent", { conflictWithContent: true });
+    await assert.rejects(call("list_children", { docId: "unregistered-parent" }), { code: "workspace_hierarchy_incomplete" });
     fixture.requireExplicitMissing("absent-parent");
     assert.deepEqual(await call("list_children", { docId: "absent-parent" }),
       { docId: "absent-parent", count: 0, children: [] });
@@ -560,7 +564,7 @@ async function testMarkdownReplacementRejectsRootReferences() {
   } finally { await fixture.close(); }
 }
 
-async function testAppendBlockOperationRejectsIncompleteSnapshot() {
+async function testAppendBlockOperationDispatchBoundary() {
   if (!process.getuid) return;
   const workspaceId = "workspace-ux";
   const docId = "append-operation-document";
@@ -570,6 +574,11 @@ async function testAppendBlockOperationRejectsIncompleteSnapshot() {
       ["page", { flavour: "affine:page", children: ["note"] }],
       ["note", { flavour: "affine:note", children: [], parentId: "page" }],
     ]);
+    const malformed = new Y.Doc();
+    Y.applyUpdate(malformed, Buffer.from(full, "base64"));
+    malformed.getMap("blocks").get("note").set("sys:children", ["existing"]);
+    const badPlacement = Buffer.from(Y.encodeStateAsUpdate(malformed)).toString("base64");
+    malformed.destroy();
     const partial = new Y.Doc();
     partial.getMap("fixture").set("base", true);
     const vector = Y.encodeStateVector(partial);
@@ -593,6 +602,15 @@ async function testAppendBlockOperationRejectsIncompleteSnapshot() {
     assert.equal((await operations.status(args.operationId)).state, "not_applied");
     assert.equal(fixture.pushCount, before);
 
+    fixture.setDocumentSnapshot(docId, badPlacement);
+    const placementArgs = { ...args, operationId: randomUUID(), placement: { parentId: "note" } };
+    const placementRejected = await handler(placementArgs, {});
+    assert.equal(placementRejected.isError, true);
+    assert.match(placementRejected.structuredContent.error, /malformed sys:children/);
+    assert.equal((await operations.status(placementArgs.operationId)).state, "not_applied");
+    assert.equal(fixture.pushCount, before);
+    assert.equal(fixture.documentSnapshot(docId), badPlacement);
+
     fixture.setDocumentSnapshot(docId, full);
     const connections = fixture.connectionCount;
     const duplicate = await handler(args, {});
@@ -601,6 +619,26 @@ async function testAppendBlockOperationRejectsIncompleteSnapshot() {
     const applied = await handler({ ...args, operationId: randomUUID() }, {});
     assert.equal(applied.structuredContent.operation.state, "applied", applied.structuredContent.error);
     assert.equal(applied.structuredContent.appended, true);
+
+    fixture.setPushMode("unconfirmed");
+    const unconfirmedArgs = { ...args, operationId: randomUUID(), text: "Saved without confirmation" };
+    const beforeUnconfirmed = fixture.pushCount;
+    const unconfirmed = await handler(unconfirmedArgs, {});
+    assert.equal(unconfirmed.structuredContent.code, "write_ack_uncertain");
+    assert.equal(unconfirmed.structuredContent.operation.state, "uncertain");
+    assert.equal((await operations.status(unconfirmedArgs.operationId)).state, "uncertain");
+    const persisted = new Y.Doc();
+    try {
+      Y.applyUpdate(persisted, Buffer.from(fixture.documentSnapshot(docId), "base64"));
+      assert.ok([...persisted.getMap("blocks").values()].some(block =>
+        block.get("prop:text")?.toString() === unconfirmedArgs.text
+      ));
+    } finally {
+      persisted.destroy();
+    }
+    const blocked = await handler(unconfirmedArgs, {});
+    assert.equal(blocked.structuredContent.code, "operation_outcome_uncertain");
+    assert.equal(fixture.pushCount, beforeUnconfirmed + 1, "the same ID cannot repeat the unconfirmed write");
   } finally {
     await fixture.close();
   }
@@ -1418,6 +1456,64 @@ async function testDeleteTagRequiresCompleteNativeReadback() {
   } finally { await fixture.close(); }
 }
 
+async function testDeleteTagRejectsMalformedInventoryBeforeWriting() {
+  const pages = [
+    { id: "first", title: "Task", tags: ["tag-a"] },
+    { id: "second", title: "Another task" },
+  ];
+  const options = [{ id: "tag-a", value: "Reviewed" }];
+  const fixture = await createRealtimeFixture();
+  const remove = () => fixture.registry.tools.get("delete_tag").handler({ tag: "Reviewed" });
+  try {
+    for (const corrupt of [
+      meta => meta.get("pages").get(1).set("tags", ["tag-a"]),
+      meta => meta.get("pages").get(1).set("tags", Y.Array.from(["tag-a", 42])),
+      meta => meta.get("pages").get(1).set("tags", null),
+      meta => meta.get("pages").get(1).delete("id"),
+      (_meta, tags) => tags.get("options").push([{ id: "unreadable" }]),
+    ]) {
+      const root = encodeWorkspaceTags({ pages, options, corrupt });
+      fixture.setRootSnapshot(root);
+      await assert.rejects(remove(), { code: "tag_storage_invalid" });
+      assert.equal(fixture.pushCount, 0);
+      assert.equal(fixture.rootSnapshot, root, "a malformed inventory must not remove the registry option or any page reference");
+    }
+  } finally { await fixture.close(); }
+}
+
+async function testRemoveDocumentTagRejectsMalformedStorage() {
+  const options = [{ id: "tag-a", value: "Reviewed" }];
+  const pages = [{ id: "doc-1", title: "Task", tags: ["tag-a"] }];
+  const valid = encodeWorkspaceTags({ pages, options });
+  const fixture = await createRealtimeFixture();
+  const remove = () => fixture.registry.tools.get("remove_tag_from_doc").handler({ docId: "doc-1", tag: "Reviewed" });
+  try {
+    const malformed = [
+      encodeWorkspaceTags({ pages, options, corrupt: meta => meta.get("pages").get(0).set("tags", ["tag-a"]) }),
+      encodeWorkspaceTags({ pages, options, corrupt: meta => meta.get("pages").get(0).set("tags", null) }),
+      encodeWorkspaceTags({ pages, options, corrupt: meta => meta.get("pages").get(0).set("tags", Y.Array.from([42])) }),
+    ];
+    for (const root of malformed) {
+      fixture.setRootSnapshot(root);
+      await assert.rejects(remove(), { code: "tag_storage_invalid" });
+      assert.equal(fixture.pushCount, 0);
+    }
+    for (const root of [...malformed, valid]) {
+      fixture.setRootSnapshot(valid);
+      fixture.setPushSnapshotOverride(root);
+      const before = fixture.pushCount;
+      await assert.rejects(remove(), { code: "workspace_tag_write_unconfirmed" });
+      assert.equal(fixture.pushCount, before + 1, "uncertain removal must not replay the write");
+    }
+
+    const absent = encodeWorkspaceTags({ pages: [{ id: "doc-1", title: "Task" }], options });
+    fixture.setRootSnapshot(valid);
+    fixture.setPushSnapshotOverride(absent);
+    assert.equal(parseResult(await remove()).removed, true, "an absent tag field can confirm removal");
+    assert.equal(parseResult(await remove()).removed, false, "removing from a page with no tags is a no-op");
+  } finally { await fixture.close(); }
+}
+
 async function testWorkspaceBlueprintCommitsOneCompleteSubtree() {
   const fixture = await createRealtimeFixture();
   const create = fixture.registry.tools.get("create_workspace_blueprint").handler;
@@ -1710,7 +1806,7 @@ await testHierarchyRequiresReadableInventoryAndParent();
 await testReadDocIterationAndParents();
 await testMoveDocWithDanglingLinks();
 await testMarkdownReplacementRejectsRootReferences();
-await testAppendBlockOperationRejectsIncompleteSnapshot();
+await testAppendBlockOperationDispatchBoundary();
 await testUpdateDocTitleRejectsMissingDoc();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
@@ -1724,6 +1820,8 @@ await testSearchContinuationAndBrowserUrls();
 await testTagMutationSurvivesUnavailableDocumentSnapshot();
 await testTagNormalizationUsesExactOptionIds();
 await testDeleteTagRequiresCompleteNativeReadback();
+await testDeleteTagRejectsMalformedInventoryBeforeWriting();
+await testRemoveDocumentTagRejectsMalformedStorage();
 await testWorkspaceBlueprintCommitsOneCompleteSubtree();
 await testCollectionRulesOnlyReadRequiredLegacyTitles();
 await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();

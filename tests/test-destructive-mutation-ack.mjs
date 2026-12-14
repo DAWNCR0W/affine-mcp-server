@@ -457,8 +457,9 @@ async function testDocumentReceipts() {
     await deleteDocFromWorkspace(ignoredMetadataUpdate, "workspace-1", "doc-1"),
     "doc_metadata_delete_failed",
   );
-  assert.equal(ignoredResult.metadataRemoved, false);
-  assert.match(ignoredResult.error, /was still present/);
+  assert.equal(Object.hasOwn(ignoredResult, "metadataRemoved"), false);
+  assert.equal(ignoredResult.causeCode, "doc_metadata_delete_unconfirmed");
+  assert.match(ignoredResult.error, /could not be verified/);
   assert.equal(ignoredMetadataUpdate.contentExists, true);
   assert.deepEqual(ignoredMetadataUpdate.pageIds(), ["doc-1"]);
   assert.equal(ignoredMetadataUpdate.events.some(entry => entry.event === "space:delete-doc"), false);
@@ -482,6 +483,17 @@ async function testDocumentReceipts() {
     assert.deepEqual(counters(malformed), [1, 0, 0]);
     assert.equal(malformed.contentExists, true);
   }
+
+  const delayedWorkspace = new FakeWorkspaceSocket({ staleWorkspaceReadsAfterPush: 3 });
+  const delayed = assertStableFailure(
+    await deleteDocFromWorkspace(delayedWorkspace, "workspace-1", "doc-1"),
+    "doc_metadata_delete_failed",
+  );
+  assert.equal(delayed.causeCode, "doc_metadata_delete_unconfirmed");
+  assert.equal(Object.hasOwn(delayed, "metadataRemoved"), false);
+  assert.deepEqual(delayedWorkspace.pageIds(), [], "the metadata write actually persisted behind stale reads");
+  assert.equal(delayedWorkspace.contentExists, true);
+  assert.deepEqual(counters(delayedWorkspace), [4, 1, 0]);
 
   const recoveredWorkspace = new FakeWorkspaceSocket({ workspaceReadErrorsAfterPush: [transient, transient] });
   const recovered = parseToolResult(await deleteDocFromWorkspace(recoveredWorkspace, "workspace-1", "doc-1"));
