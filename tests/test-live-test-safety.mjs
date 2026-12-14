@@ -161,9 +161,9 @@ esac
   const denyNetwork = 'data:text/javascript,' + encodeURIComponent(
     'globalThis.fetch = () => { throw new Error("Fixture attempted authentication"); };',
   );
-  const runGateway = (overrides = {}, args = ['--is-compose-gateway']) => spawnSync(
+  const runGateway = (overrides = {}, args = ['--is-compose-gateway'], script = 'tests/configure-test-instance.mjs') => spawnSync(
     process.execPath,
-    ['--import', denyNetwork, 'tests/configure-test-instance.mjs', ...args],
+    ['--import', denyNetwork, script, ...args],
     {
       cwd: repositoryRoot, encoding: 'utf8', timeout: 5_000,
       env: {
@@ -202,6 +202,21 @@ esac
   }, []);
   assert.equal(wrongGateway.status, 1);
   assert.match(wrongGateway.stderr, /official MCP test can only enable Copilot on its isolated Compose gateway/);
+
+  // An explicit lifecycle run outside this disposable stack must fail before
+  // authentication, even if an unrelated remote test was authorized.
+  for (const target of ['http://127.0.0.2:37123', remoteTarget]) {
+    const refused = runGateway({
+      AFFINE_E2E_OFFICIAL_MCP: '1',
+      AFFINE_E2E_PROTOCOL_2: '1',
+      AFFINE_BASE_URL: target,
+      AFFINE_ALLOW_REMOTE_DESTRUCTIVE_TESTS: '1',
+      AFFINE_REMOTE_DESTRUCTIVE_TEST_CONFIRM: confirmation,
+    }, [], 'tests/test-official-live.mjs');
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /Lifecycle activation requires the isolated Compose gateway/);
+    assert.doesNotMatch(refused.stderr, /Fixture attempted authentication/);
+  }
 } finally {
   fs.rmSync(composeFixture, { recursive: true, force: true });
 }

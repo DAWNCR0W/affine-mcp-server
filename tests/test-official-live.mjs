@@ -16,20 +16,20 @@ import {
 import { acquireCredentials, waitForHealthy } from './acquire-credentials.mjs';
 import { resolveIsolatedComposeGateway } from './compose-gateway.mjs';
 
+const lifecycleRequested = process.env.AFFINE_E2E_PROTOCOL_2 === '1';
+function requireIsolatedLifecycleGateway() {
+  const compose = process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
+    && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
+  assert.ok(compose, 'Lifecycle activation requires the isolated Compose gateway for this run');
+  return compose;
+}
+if (lifecycleRequested) requireIsolatedLifecycleGateway();
+
 if (!destructiveTestTarget.loopback) {
   console.log('The official MCP fixture requires a loopback AFFiNE instance.');
   process.exit(0);
 }
 const baseUrl = destructiveTestTarget.target;
-const lifecycleRequested = process.env.AFFINE_E2E_PROTOCOL_2 === '1';
-function requireIsolatedLifecycleGateway() {
-  const compose = process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
-    && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
-  assert.ok(compose, 'Lifecycle activation requires the current run’s isolated Compose gateway');
-  return compose;
-}
-if (lifecycleRequested) requireIsolatedLifecycleGateway();
-
 const email = process.env.AFFINE_ADMIN_EMAIL || process.env.AFFINE_EMAIL || 'test@affine.local';
 const password = process.env.AFFINE_ADMIN_PASSWORD || process.env.AFFINE_PASSWORD;
 assert.ok(password, 'Set AFFINE_ADMIN_PASSWORD for the isolated AFFiNE test instance');
@@ -142,6 +142,29 @@ async function activateIsolatedLifecycle() {
   await waitForHealthy(baseUrl, 30, 2_000);
 }
 
+// On the pinned builds the gateway checks Doc.Read before reporting a missing
+// document. Independently verify the server transaction in our disposable DB.
+// Only presence flags for this fixture are returned, never the stored content.
+async function checkLifecycleStorage(workspaceId, docId, deleted) {
+  const compose = requireIsolatedLifecycleGateway();
+  assert.match(workspaceId, /^[a-zA-Z0-9_-]+$/);
+  assert.match(docId, /^[a-zA-Z0-9_-]{10}$/);
+  const condition = `workspace_id = '${workspaceId}' AND guid = '${docId}'`;
+  const query = `SELECT
+    EXISTS (SELECT 1 FROM workspace_pages WHERE workspace_id = '${workspaceId}'
+      AND page_id = '${docId}' AND lifecycle_state = 'deleted'),
+    (EXISTS (SELECT 1 FROM snapshots WHERE ${condition})
+      OR EXISTS (SELECT 1 FROM updates WHERE ${condition})),
+    EXISTS (SELECT 1 FROM snapshot_histories WHERE ${condition})`;
+  const { stdout } = await execute('docker', [
+    ...compose, 'exec', '-T', 'postgres', 'sh', '-c',
+    'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -X -qAt -v ON_ERROR_STOP=1 -c "$1"',
+    'lifecycle-check', query,
+  ], { cwd: projectRoot, timeout: 15_000 });
+  if (deleted) assert.equal(stdout.trim(), 't|f|f', 'Expected a tombstone with no snapshot, updates or history');
+  else assert.match(stdout.trim(), /^f\|t\|[tf]$/, 'Expected a readable live document before deletion');
+}
+
 async function verifyLifecycle(client, workspaceId) {
   const { docId } = await call(client, 'create_doc', {
     workspaceId,
@@ -194,7 +217,13 @@ async function verifyLifecycle(client, workspaceId) {
   assert.equal(verified.revisionMatches, true);
   console.log('Protocol 2 live preview, patch, stale revision rejection, and block hash verification passed.');
 
+  await checkLifecycleStorage(workspaceId, docId, false);
   const removed = await call(client, 'delete_doc', { ...ids, confirmDocId: docId });
+  await checkLifecycleStorage(workspaceId, docId, true);
+  assert.ok(['doc_not_found', 'lifecycle_commit_and_inventory'].includes(removed.absenceEvidence));
+  assert.equal(removed.contentDeleteAcknowledged, true);
+  assert.equal(removed.metadataRemoved, true);
+  console.log('Protocol 2 storage verified a committed tombstone and cleared content rows.');
   assert.equal(removed.status, 'deleted');
   assert.equal(removed.contentAbsenceVerified, true);
   const inventory = await call(client, 'list_docs', { workspaceId });

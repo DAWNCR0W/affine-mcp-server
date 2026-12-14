@@ -3,6 +3,7 @@ import {
   applyWorkspaceDocLifecycle,
   assertLifecycleWritable,
   getWorkspaceLifecycleDoc,
+  isDeniedDocumentRead,
   loadDoc,
   loadDocForLifecycleVerification,
   pushProtocol2NewDocument,
@@ -121,19 +122,30 @@ export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspace
     acknowledged = acknowledgement.deletedDocIds?.length === 1 && acknowledgement.deletedDocIds[0] === docId;
     const remaining = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
     metadataRemoved = acknowledged && !remaining;
-    // AFFiNE can acknowledge a tombstone either during subscription or when
-    // loading the snapshot. Permission denials and transport failures do not
-    // confirm a tombstone.
-    const snapshot = await loadDocForLifecycleVerification(socket, workspaceId, docId).catch(error => {
-      if (isExplicitDocumentTombstone(error)) return { notFound: true as const };
-      throw error;
-    });
-    if (metadataRemoved && snapshot.notFound === true &&
-        !("missing" in snapshot) && !("state" in snapshot)) {
+    // On the two pinned builds the lifecycle transaction removes the physical
+    // rows and stores the tombstone before returning deletedDocIds. A fresh
+    // subscription may be refused for that exact tombstone (see protocol2.md).
+    let absenceEvidence: "doc_not_found" | "lifecycle_commit_and_inventory" | undefined;
+    try {
+      const snapshot = await loadDocForLifecycleVerification(socket, workspaceId, docId);
+      if (snapshot.notFound === true && !("missing" in snapshot) && !("state" in snapshot)) {
+        absenceEvidence = "doc_not_found";
+      }
+    } catch (error) {
+      if (isExplicitDocumentTombstone(error)) {
+        absenceEvidence = "doc_not_found";
+      } else if (metadataRemoved && isDeniedDocumentRead(error, workspaceId, docId)) {
+        absenceEvidence = "lifecycle_commit_and_inventory";
+      } else {
+        throw error;
+      }
+    }
+    if (metadataRemoved && absenceEvidence) {
       return receipt("doc.delete", {
         status: "deleted", workspaceId, docId, deleted: true, alreadyAbsent: false,
         metadataExisted: true, metadataRemoved, contentExisted: true,
-        contentDeleted: true, contentDeleteAcknowledged: true, contentAbsenceVerified: true, revision: null,
+        contentDeleted: true, contentDeleteAcknowledged: true, contentAbsenceVerified: true,
+        absenceEvidence, revision: null,
       });
     }
     throw new ToolFailure("AFFiNE did not confirm physical content deletion in its lifecycle state.", "doc_lifecycle_unconfirmed");

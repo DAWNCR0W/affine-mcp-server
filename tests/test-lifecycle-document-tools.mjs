@@ -186,6 +186,7 @@ try {
   absentDocError = { code: "DOC_NOT_FOUND", message: "Not found" };
   const removed = await call("delete_doc", { docId, confirmDocId: docId, expectedRevision: revision });
   assert.equal(removed.contentAbsenceVerified, true);
+  assert.equal(removed.absenceEvidence, "doc_not_found");
   assert.equal((await call("list_docs")).totalCount, 0);
   assert.equal((await call("delete_doc", { docId, confirmDocId: docId })).status, "already_absent");
   assert.equal(lifetimeChanges(), 3);
@@ -215,6 +216,31 @@ try {
   assert.equal(unverified.metadataRemoved, true);
 
   createAck = "normal";
+  const denied = await call("create_doc", { title: "Committed tombstone" });
+  absentDocError = {
+    name: "DOC_ACTION_DENIED",
+    data: { action: "Doc.Read", spaceId: workspaceId, docId: denied.docId },
+    message: `You do not have permission to perform Doc.Read action on doc ${denied.docId}.`,
+  };
+  const committed = await call("delete_doc", { docId: denied.docId, confirmDocId: denied.docId });
+  assert.equal(committed.status, "deleted");
+  assert.equal(committed.absenceEvidence, "lifecycle_commit_and_inventory");
+  assert.equal(committed.contentAbsenceVerified, true);
+  assert.equal(committed.metadataRemoved, true);
+  assert.equal(committed.contentDeleteAcknowledged, true);
+
+  const unrelated = await call("create_doc", { title: "Unrelated denial" });
+  const deniedOther = await call("delete_doc", { docId: unrelated.docId, confirmDocId: unrelated.docId });
+  assert.equal(deniedOther.status, "partial");
+  assert.equal(deniedOther.contentAbsenceVerified, false);
+  assert.equal(deniedOther.absenceEvidence, undefined);
+  const wrongScope = await call("create_doc", { title: "Unexpected permission scope" });
+  absentDocError.data = { action: "Doc.Read", spaceId: "other-workspace", docId: wrongScope.docId };
+  const deniedScope = await call("delete_doc", { docId: wrongScope.docId, confirmDocId: wrongScope.docId });
+  assert.equal(deniedScope.status, "partial");
+  assert.equal(deniedScope.contentAbsenceVerified, false);
+  absentDocError = { name: "DOC_NOT_FOUND", message: "Not found" };
+
   const markdown = await call("create_doc_from_markdown", { markdown: "# Native Markdown\n\nBody text" });
   assert.equal(markdown.ok, true);
   assert.equal((await call("find_doc_by_title", { title: "Native Markdown" })).matches[0].id, markdown.docId);
@@ -224,7 +250,7 @@ try {
   assert.equal(uncertain.status, "uncertain");
   assert.equal(uncertain.retryable, false);
   assert.equal(typeof uncertain.docId, "string");
-  assert.equal(creates(), 6);
+  assert.equal(creates(), 9);
   assert.deepEqual(Y.encodeStateAsUpdate(root), initialRoot);
   console.log("PASS: lifecycle-native creation, inventory discovery, trash/restore and verified deletion");
 } finally {

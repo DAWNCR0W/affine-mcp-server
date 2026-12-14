@@ -271,6 +271,15 @@ function deleteRejected(ack: any): boolean {
     || ack?.data?.success === false;
 }
 
+// Keep only the target of typed read denials. Raw upstream error payloads
+// should never be attached to client-visible receipts or diagnostics.
+const deniedDocumentReads = new WeakMap<Error, { workspaceId: string; docId: string }>();
+
+export function isDeniedDocumentRead(error: unknown, workspaceId: string, docId: string): boolean {
+  const target = error instanceof Error ? deniedDocumentReads.get(error) : undefined;
+  return target?.workspaceId === workspaceId && target.docId === docId;
+}
+
 function subscriptionExpired(ack: any): boolean {
   return ack?.error?.name === 'NOT_IN_SPACE' || ack?.error?.code === 'NOT_IN_SPACE';
 }
@@ -341,6 +350,11 @@ async function emitWithAck<T>(
         if (err instanceof Error && ack?.error) {
           if (typeof ack.error.name === "string" && ack.error.name.trim()) err.name = ack.error.name;
           if (ack.error.code !== undefined) Object.assign(err, { code: ack.error.code });
+          const data = ack.error.data;
+          if ((ack.error.name === 'DOC_ACTION_DENIED' || ack.error.code === 'DOC_ACTION_DENIED') &&
+            data?.action === 'Doc.Read' && typeof data.docId === 'string' && typeof data.spaceId === 'string') {
+            deniedDocumentReads.set(err, { workspaceId: data.spaceId, docId: data.docId });
+          }
         }
         reject(err);
       }
