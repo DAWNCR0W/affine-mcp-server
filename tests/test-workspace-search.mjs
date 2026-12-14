@@ -5,9 +5,10 @@ import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import * as Y from "yjs";
 import { z } from "zod/v3";
-import { GraphQLClient } from "../dist/graphqlClient.js";
-import { registerSearchTools } from "../dist/tools/search.js";
-import { collectWorkspaceSearchCorpus, findWorkspaceSearchSnippet } from "../dist/workspaceSearch.js";
+process.env.AFFINE_WS_ACK_TIMEOUT_MS = "1500";
+const { GraphQLClient } = await import("../dist/graphqlClient.js");
+const { registerSearchTools } = await import("../dist/tools/search.js");
+const { collectWorkspaceSearchCorpus, findWorkspaceSearchSnippet, searchWorkspaceIndex } = await import("../dist/workspaceSearch.js");
 
 process.env.AFFINE_WS_JOIN_MODE = "legacy";
 
@@ -48,11 +49,27 @@ add("surface", "affine:surface", ["frame"], { "prop:elements": surface });
 add("frame", "affine:frame", [], { "prop:childElementIds": new Y.Map([["shape", true], ["canvas-note", true]]) });
 
 let unavailable;
+let indexErrors;
+let errorName;
+let features = ["Indexer"];
+let emptyIndex = false;
+let mismatchedIndex = false;
+let revoked = false;
+let inventory = [inaccessible, missing, visible];
+
+function rootSnapshot() {
+  const root = new Y.Doc();
+  root.getMap("meta").set("pages", Y.Array.from(inventory.map(id => new Y.Map([["id", id]]))));
+  const bytes = Y.encodeStateAsUpdate(root);
+  root.destroy();
+  return bytes;
+}
 let deniedBySchema = false;
 let useNativeDenialMessage = false;
 let permissionHttpStatus = 200;
 let cancelOnPermission;
 let stallJoin = false;
+let expireOnLoad = false;
 let failJoin = false;
 let snapshotOverride;
 let joinCount = 0;
@@ -69,10 +86,13 @@ const http = createServer(async (request, response) => {
     const { query, variables } = JSON.parse(body);
     requests.push({ query, variables });
     assert.equal(variables.workspaceId, workspaceId);
+    if (query.includes("WorkspaceSearchCapabilities")) {
+      data = { data: { workspace: { id: workspaceId }, serverConfig: { features } } };
+    }
     if (query.includes("WorkspaceSearchScope")) data = { data: { workspace: { id: workspaceId } } };
     if (query.includes("WorkspaceSearchIndex")) {
       assert.match(query, /searchDocs\(input: \$input\) \{ docId title blockId highlight \}/);
-      assert.equal(variables.input.keyword, "release");
+      assert.ok(["release", "릴리스일정", "absent-phrase"].includes(variables.input.keyword));
       assert.equal(variables.input.limit, 20);
       const searchDocs = [
         { docId: inaccessible, title: "Restricted title", blockId: "private", highlight: "Restricted content" },
@@ -84,8 +104,8 @@ const http = createServer(async (request, response) => {
           searchDocs.push({ docId: "not-readable-" + searchDocs.length, title: "Hidden", blockId: "hidden", highlight: "Secret" });
         }
       }
-      data = unavailable ? { errors: [{ message: unavailable }] } :
-        { data: { workspace: { id: workspaceId, searchDocs } } };
+      data = indexErrors ? { errors: indexErrors } : unavailable ? { errors: [{ message: unavailable, extensions: { name: errorName } }] } :
+        { data: { workspace: { id: mismatchedIndex ? "other" : workspaceId, searchDocs: emptyIndex ? [] : searchDocs } } };
     }
     if (query.includes("WorkspaceSearchDocumentAccess")) {
       assert.match(query, /pageMeta\(pageId: \$docId\)/);
@@ -94,7 +114,7 @@ const http = createServer(async (request, response) => {
         status = permissionHttpStatus;
         data = { errors: [{ message: "Permission service route not found" }] };
       } else if (deniedBySchema) data = { errors: [{ message: "Unknown field pageMeta" }] };
-      else if (variables.docId === visible) data = { data: { workspace: { id: workspaceId, pageMeta: { __typename: "WorkspaceDocMeta" } } } };
+      else if ((variables.docId === visible || variables.docId === "b-timeout-fixture") && !revoked) data = { data: { workspace: { id: workspaceId, pageMeta: { __typename: "WorkspaceDocMeta" } } } };
       else if (variables.docId === inaccessible) {
         data = { errors: [useNativeDenialMessage
           ? { message: "You do not have permission to perform Doc.Read action on doc " + inaccessible + "." }
@@ -126,8 +146,13 @@ wss.on("connection", client => {
       } else if (!stallJoin) client.send(`43${ack}[{}]`);
     } else if (event === "space:load-doc") {
       loads.push(payload.docId);
-      assert.equal(payload.docId, visible);
-      const result = { data: { missing: Buffer.from(snapshotOverride ?? Y.encodeStateAsUpdate(ordinary)).toString("base64") } };
+      if (payload.docId === "b-timeout-fixture") return;
+      if (expireOnLoad && payload.docId === visible) {
+        const time = performance.now() + 60_000;
+        Object.defineProperty(performance, "now", { configurable: true, value: () => time });
+      }
+      assert.ok([workspaceId, visible].includes(payload.docId));
+      const result = { data: { missing: Buffer.from(payload.docId === workspaceId ? rootSnapshot() : snapshotOverride ?? Y.encodeStateAsUpdate(ordinary)).toString("base64") } };
       client.send(`43${ack}${JSON.stringify([result])}`);
     } else assert.fail(`Unexpected event: ${event}`);
   });
@@ -150,6 +175,23 @@ async function search(args, signal = new AbortController().signal) {
   return output.structuredContent;
 }
 try {
+  let probeSignal;
+  const simulated = await searchWorkspaceIndex({ async request(query, _variables, signal) {
+    if (query.includes("Capabilities")) {
+      probeSignal = signal;
+      return { workspace: { id: workspaceId }, serverConfig: { features: ["Indexer"] } };
+    }
+    assert.ok(probeSignal && signal && probeSignal !== signal, "probe and index query have separate time budgets");
+    return { workspace: { id: workspaceId, searchDocs: [] } };
+  } }, workspaceId, "release", 5);
+  assert.deepEqual(simulated.hits, []);
+  const probeCancel = new AbortController();
+  await assert.rejects(searchWorkspaceIndex({ async request(query) {
+    assert.ok(query.includes("Capabilities"));
+    probeCancel.abort();
+    return { workspace: { id: workspaceId }, serverConfig: { features: [] } };
+  } }, workspaceId, "release", 5, probeCancel.signal), { name: "AbortError" });
+
   const indexed = await search({ query: "release", limit: 5 });
   assert.deepEqual(indexed.coverage, { scope: "workspace_index", resultLimitReached: false, indexCoverageLimited: false });
   assert.deepEqual(indexed.results, [{
@@ -174,14 +216,44 @@ try {
     'Cannot query field "searchDocs" on type "WorkspaceType".',
     'Search index for Space test-workspace is not ready yet.',
     'Search index is temporarily unavailable.',
+    'Search provider is temporarily unavailable.',
+    'Search provider not found.',
   ]) {
     unavailable = message;
-    await assert.rejects(search({ query: "release", limit: 5 }), error =>
+    await assert.rejects(search({ query: "release", mode: "indexed", limit: 5 }), error =>
       error.code === "workspace_search_index_unavailable" && error.recoveryGuidance.includes('explicit'));
   }
-  assert.equal(loads.length, 0, "unavailable index must not silently start a scan");
+  assert.equal(loads.length, 0, "explicit indexed mode must never open a socket");
+  for (unavailable of ["Forbidden", "Invalid search provider request.", "Indexer permission denied.", "Permission syncing."]) {
+    await assert.rejects(search({ query: "release", limit: 5 }));
+  }
+  unavailable = undefined;
+  unavailable = "Search provider not found.";
+  errorName = "TOO_MANY_REQUEST";
+  await assert.rejects(search({ query: "release", limit: 5 }), { code: "rate_limited" });
+  errorName = "SEARCH_PERMISSION_SYNCING";
+  await assert.rejects(search({ query: "release", limit: 5 }));
+  unavailable = undefined;
+  errorName = undefined;
+  indexErrors = [{ message: 'Unknown type "SearchDocsInput".' }, { message: "Access denied." }];
+  await assert.rejects(search({ query: "release", limit: 5 }), /Access denied/);
+  indexErrors = undefined;
+  mismatchedIndex = true;
+  await assert.rejects(search({ query: "release", limit: 5 }), { code: "access_denied" });
+  mismatchedIndex = false;
+  emptyIndex = true;
+  const empty = await search({ query: "release", limit: 5 });
+  assert.equal(empty.status, "no_matches");
+  assert.equal(empty.mode, "indexed");
+  emptyIndex = false;
+  assert.equal(loads.length, 0, "a denial, malformed response or valid empty index must not trigger a wider search");
   unavailable = undefined;
 
+  features = ["Copilot"];
+  const beforeProbe = requests.length;
+  await assert.rejects(search({ query: "release", mode: "indexed", limit: 5 }), { code: "workspace_search_index_unavailable" });
+  assert.equal(requests.length, beforeProbe + 1, "disabled indexer must not reach searchDocs");
+  features = ["indexer"];
   const before = requests.length;
   await assert.rejects(search({ query: "release", mode: "indexed", docIds: [visible] }), { code: "invalid_arguments" });
   await assert.rejects(search({ query: "release", mode: "indexed", kinds: ["canvas"] }), { code: "invalid_arguments" });
@@ -265,6 +337,110 @@ try {
   assert.equal(partial.coverage.scannedDocuments, 0, "a pending Yjs update is not a scanned document");
   assert.equal(partial.coverage.skippedDocuments, 1);
   snapshotOverride = undefined;
+
+  errorName = "SEARCH_PROVIDER_NOT_FOUND";
+  unavailable = "검색 서비스를 사용할 수 없습니다.";
+  const beforeFallback = loads.length;
+  const auto = await search({ query: "릴리스일정", limit: 5 });
+  assert.equal(auto.mode, "local");
+  assert.equal(auto.indexStatus, "unavailable");
+  assert.equal(auto.status, "partial");
+  assert.equal(auto.coverage.skippedDocuments, 2);
+  assert.equal(auto.results.length, 4);
+  assert.ok(auto.results.every(hit => hit.docId === visible && hit.match === "spacing"));
+  assert.deepEqual(loads.slice(beforeFallback), [workspaceId, visible]);
+  assert.ok(!JSON.stringify(auto).includes(inaccessible));
+  assert.ok(!JSON.stringify(auto).includes(missing));
+  errorName = undefined;
+  unavailable = "Search provider not found.";
+  features = [];
+  const disabled = await search({ query: "릴리스일정", limit: 5 });
+  assert.equal(disabled.indexStatus, "unavailable");
+  assert.deepEqual(disabled.results, auto.results);
+  features = ["Indexer"];
+  indexErrors = [{ message: 'Unknown type "SearchDocsInput".' },
+    { message: 'Cannot query field "searchDocs" on type "WorkspaceType".' }];
+  const schemaFallback = await search({ query: "릴리스일정", limit: 5 });
+  assert.equal(schemaFallback.indexStatus, "unavailable");
+  assert.deepEqual(schemaFallback.results, auto.results);
+  indexErrors = undefined;
+  const partialMiss = await search({ query: "absent-phrase", limit: 5 });
+  assert.equal(partialMiss.status, "partial");
+  assert.deepEqual(partialMiss.results, []);
+  inventory = [visible];
+  const miss = await search({ query: "absent-phrase", limit: 5 });
+  assert.equal(miss.status, "no_matches");
+  assert.equal(miss.indexStatus, "unavailable");
+  const hit = await search({ query: "릴리스일정", mode: "hybrid", kinds: ["block"] });
+  assert.equal(hit.status, "matches");
+  assert.equal(hit.results[0].locator.blockId, "sentence");
+  assert.equal(hit.indexStatus, "not_requested");
+  const first = await search({ query: "릴리스일정", mode: "local", limit: 2 });
+  assert.equal(first.status, "partial");
+  const cursor = first.coverage.nextCursor;
+  assert.ok(cursor && !cursor.includes(visible));
+  const next = await search({ query: "릴리스일정", mode: "local", limit: 2, cursor });
+  assert.equal(next.coverage.nextCursor, undefined);
+  assert.deepEqual(first.results.concat(next.results), auto.results);
+  await assert.rejects(search({ query: "different", mode: "local", cursor }), { code: "workspace_search_cursor_invalid" });
+  await assert.rejects(search({ query: "릴리스일정", mode: "local", cursor: cursor + "x" }));
+  await assert.rejects(search({ query: "릴리스일정", mode: "scan", docIds: [visible], cursor }));
+  revoked = true;
+  const reads = loads.length;
+  const refused = await search({ query: "릴리스일정", mode: "local" });
+  assert.deepEqual(refused.results, []);
+  assert.equal(refused.status, "partial");
+  assert.deepEqual(loads.slice(reads), [workspaceId]);
+  assert.ok(!JSON.stringify(refused).includes(visible));
+  await assert.rejects(search({ query: "릴리스일정", mode: "local", cursor }), { code: "workspace_search_cursor_invalid" });
+  revoked = false;
+
+  inventory = [...Array.from({ length: 125 }, (_, i) => "a-doc-" + i), visible];
+  const startPage = await search({ query: "릴리스일정", limit: 5 });
+  assert.equal(startPage.status, "partial");
+  assert.ok(startPage.coverage.nextCursor);
+  assert.deepEqual(startPage.results, []);
+  const endPage = await search({ query: "릴리스일정", limit: 5, cursor: startPage.coverage.nextCursor });
+  assert.equal(endPage.results[0].docId, visible);
+  assert.equal(endPage.coverage.nextCursor, undefined);
+  // The ACK arrives after the deadline but before the abort timer callback.
+  const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
+  try {
+    expireOnLoad = true;
+    const late = await collectWorkspaceSearchCorpus(gql, workspaceId, [visible], { workspacePage: true });
+    assert.equal(late.coverage.scannedDocuments, 0);
+    assert.equal(late.processedDocuments, 0);
+    assert.equal(late.coverage.corpusTruncated, true);
+    assert.deepEqual(late.entries, []);
+  } finally {
+    expireOnLoad = false;
+    if (originalNow) Object.defineProperty(performance, "now", originalNow);
+    else delete performance.now;
+  }
+  inventory = [visible, "b-timeout-fixture"];
+  const timedOut = await search({ mode: "local", query: "릴리스일정" });
+  assert.equal(timedOut.status, "partial");
+  assert.equal(timedOut.coverage.skippedDocuments, 1);
+  assert.ok(timedOut.results.some(hit => hit.docId === visible));
+  inventory = ["b-timeout-fixture", ...Array.from({ length: 99 }, (_, i) => "a-denied-" + i), visible];
+  // This fixture ID must sort after the timeout on the first window.
+  assert.equal([...inventory].sort()[100], visible);
+  const stalledPage = await search({ mode: "local", query: "릴리스일정" });
+  assert.equal(stalledPage.status, "partial");
+  assert.equal(stalledPage.coverage.scannedDocuments, 0);
+  assert.ok(stalledPage.coverage.nextCursor);
+  const resumedPage = await search({ mode: "local", query: "릴리스일정", cursor: stalledPage.coverage.nextCursor });
+  assert.ok(resumedPage.results.some(hit => hit.docId === visible));
+  inventory = ["b-timeout-fixture"];
+  await assert.rejects(search({ mode: "local", query: "릴리스일정" }), { code: "upstream_unavailable" });
+  inventory = [];
+  await assert.rejects(search({ query: "릴리스일정", limit: 5, cursor: startPage.coverage.nextCursor }),
+    { code: "workspace_search_cursor_invalid" });
+  const removed = await search({ query: "릴리스일정", mode: "local" });
+  assert.deepEqual(removed.results, []);
+  assert.equal(removed.status, "no_matches");
+  inventory = [visible];
+  unavailable = undefined;
 
   deniedBySchema = true;
   const beforeDenied = loads.length;

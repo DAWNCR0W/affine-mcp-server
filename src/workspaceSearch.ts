@@ -1,12 +1,13 @@
 import * as Y from "yjs";
-import type { GraphQLClient } from "./graphqlClient.js";
+import { GraphQLResponseError, type GraphQLClient } from "./graphqlClient.js";
 import { richTextValueToString } from "./markdown/richText.js";
 import { ToolFailure } from "./util/mcp.js";
-import { connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
+import { connectWorkspaceSocket, joinWorkspace, loadDoc, SocketAckTimeout, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
 export const SEARCH_KINDS = ["title", "block", "table_cell", "database_cell", "canvas"] as const;
 export type SearchKind = typeof SEARCH_KINDS[number];
 export const MAX_SCAN_DOCUMENTS = 20;
+export const MAX_SEARCH_PAGE_DOCUMENTS = 100;
 export const MAX_SEARCH_LIMIT = 50;
 const MAX_INDEX_CANDIDATES = 100;
 const MAX_CORPUS_ENTRIES = 5000;
@@ -16,6 +17,7 @@ const MAX_DOC_BYTES = 4 * 1024 * 1024;
 const MAX_CORPUS_BYTES = 16 * 1024 * 1024;
 const SCAN_DEADLINE_MS = 30_000;
 const INDEX_DEADLINE_MS = 30_000;
+const CAPABILITIES_DEADLINE_MS = 10_000;
 
 export type WorkspaceSearchLocator = {
   blockId?: string;
@@ -45,6 +47,10 @@ export type WorkspaceSearchCoverage = {
 type SearchGraphQL = Pick<GraphQLClient, "request">;
 type ScanGraphQL = Pick<GraphQLClient, "request" | "getConnectionAuth">;
 
+const CAPABILITIES_QUERY = `query WorkspaceSearchCapabilities($workspaceId: String!) {
+  workspace(id: $workspaceId) { id }
+  serverConfig { features }
+}`;
 const INDEX_QUERY = `query WorkspaceSearchIndex($workspaceId: String!, $input: SearchDocsInput!) {
   workspace(id: $workspaceId) {
     id
@@ -126,7 +132,45 @@ function boundedText(text: string, limit: number): string {
   return trimmed.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
+function indexUnavailable() {
+  return new ToolFailure(
+    "AFFiNE's workspace search index is unavailable.",
+    "workspace_search_index_unavailable",
+    'Try mode "local" for a workspace search, or mode "scan" with explicit docIds.',
+  );
+}
+
+async function checkIndexCapability(gql: SearchGraphQL, workspaceId: string, signal: AbortSignal) {
+  // Some backend versions return a generic resolver error when the indexer
+  // is disabled. Read the deployment feature list before invoking searchDocs.
+  type Capabilities = { workspace?: { id?: string }; serverConfig?: { features?: unknown } };
+  let data: Capabilities;
+  try {
+    data = await waitForSearch(gql.request<Capabilities>(CAPABILITIES_QUERY, { workspaceId }, signal), signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    // Older servers without feature discovery can still implement searchDocs.
+    if (!(error instanceof ToolFailure) && error instanceof Error &&
+      /Cannot query field ["'](?:serverConfig|features)["'] on type ["'](?:Query|ServerConfigType)["']/i.test(error.message)) return;
+    throw error;
+  }
+  if (data?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
+  const features = data.serverConfig?.features;
+  if (Array.isArray(features) && features.every(feature => typeof feature === "string") &&
+      !features.some(feature => feature.toLowerCase() === "indexer")) throw indexUnavailable();
+}
+
 export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: string, query: string, limit: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  // A slow capability probe must not consume the actual index query budget.
+  // A probe timeout alone cannot authorize a local scan. Try the index itself.
+  const probe = AbortSignal.timeout(CAPABILITIES_DEADLINE_MS);
+  try {
+    await checkIndexCapability(gql, workspaceId, signal ? AbortSignal.any([signal, probe]) : probe);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!probe.aborted || error !== probe.reason) throw error;
+  }
   signal?.throwIfAborted();
   const deadline = AbortSignal.timeout(INDEX_DEADLINE_MS);
   const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -137,21 +181,31 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
   } catch (error) {
     signal?.throwIfAborted();
     if (error === deadline.reason && deadline.aborted) throw new ToolFailure("AFFiNE workspace index did not respond before the deadline.", "upstream_unavailable");
-    if (error instanceof ToolFailure && ["auth_required", "access_denied", "rate_limited"].includes(error.code)) throw error;
-    if (error instanceof Error &&
-      /search provider|search index.*(?:not ready|failed|disabled|unavailable)|Cannot query field ["']searchDocs["']|searchDocs.*(?:not|disabled|unavailable)|indexer|indexing.*(?:disabled|unavailable)/i.test(error.message)) {
-      throw new ToolFailure(
-        "AFFiNE's workspace search index is unavailable.",
-        "workspace_search_index_unavailable",
-        'Try mode "scan" with an explicit list of readable docIds, or check the AFFiNE indexer.',
-      );
+    if (error instanceof ToolFailure) throw error;
+    // Only positive provider signals permit automatic traversal. In particular,
+    // permission synchronization errors and unrelated HTTP failures must propagate.
+    const message = error instanceof Error
+      ? error.message.replace(/^GraphQL (?:error|HTTP 400): /, "").trim() : "";
+    const provider = /^(?:SEARCH_PROVIDER_NOT_FOUND|SEARCH_PROVIDER_UNAVAILABLE|SEARCH_INDEX_FAILED|SEARCH_INDEX_NOT_READY|SEARCH_UNAVAILABLE)$/;
+    const missingField = /^(?:Cannot query field ["']searchDocs["'] on type ["']\w+["']|Unknown type ["']SearchDocsInput["'])\.?$/i;
+    // GraphQL may report both the missing input type and field. Every
+    // validation error must be about search before local discovery can run.
+    const missingSearch = message.split(/;\s*/).every(part => missingField.test(part));
+    const unavailable = /^Search provider (?:not found|is (?:temporarily )?unavailable|is disabled)\.?$/i;
+    const notReady = /^Search index (?:for Space [\w-]+ )?is (?:not ready(?: yet)?|(?:temporarily )?unavailable|disabled)\.?$/i;
+    if (error instanceof GraphQLResponseError
+      ? provider.test(error.identifier) || (error.identifier === "GRAPHQL_VALIDATION_FAILED" && missingSearch)
+      : provider.test(message) || unavailable.test(message) || notReady.test(message) || missingSearch) {
+      throw indexUnavailable();
     }
     throw error;
   }
   signal?.throwIfAborted();
-  if (data?.workspace?.id !== workspaceId || !Array.isArray(data.workspace.searchDocs)) {
-    throw new ToolFailure("AFFiNE did not return the requested workspace search index.", "workspace_search_index_unavailable",
-      'Try mode "scan" with explicitly selected docIds, or check workspace search settings and permissions.');
+  if (data?.workspace?.id !== workspaceId) {
+    throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
+  }
+  if (!Array.isArray(data.workspace.searchDocs)) {
+    throw new ToolFailure("AFFiNE returned an invalid workspace search response.", "workspace_search_response_invalid");
   }
   const candidates = data.workspace.searchDocs.slice(0, candidateLimit);
   // Do not return an index title or highlight without rechecking Doc.Read.
@@ -356,16 +410,13 @@ export async function collectWorkspaceSearchCorpus(
   gql: ScanGraphQL,
   workspaceId: string,
   docIds: readonly string[],
-  options: { signal?: AbortSignal; kinds?: readonly SearchKind[]; deadlineMs?: number } = {},
-): Promise<{ entries: WorkspaceSearchCorpusEntry[]; coverage: WorkspaceSearchCoverage }> {
-  if (!docIds.length || docIds.length > MAX_SCAN_DOCUMENTS || !validSearchId(workspaceId) ||
+  options: { signal?: AbortSignal; kinds?: readonly SearchKind[]; deadlineMs?: number; workspacePage?: boolean } = {},
+): Promise<{ entries: WorkspaceSearchCorpusEntry[]; coverage: WorkspaceSearchCoverage; processedDocuments: number; timedOut: boolean }> {
+  if (!docIds.length || docIds.length > (options.workspacePage ? MAX_SEARCH_PAGE_DOCUMENTS : MAX_SCAN_DOCUMENTS) || !validSearchId(workspaceId) ||
     docIds.some(id => !validSearchId(id) || id === workspaceId) || new Set(docIds).size !== docIds.length) {
     throw new ToolFailure("A scan requires distinct document IDs in the selected workspace.", "invalid_arguments");
   }
   options.signal?.throwIfAborted();
-  const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }, options.signal), options.signal);
-  options.signal?.throwIfAborted();
-  if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
   const duration = Math.max(1, Math.min(SCAN_DEADLINE_MS, options.deadlineMs ?? SCAN_DEADLINE_MS));
   const deadline = performance.now() + duration;
   const deadlineSignal = AbortSignal.timeout(duration);
@@ -379,75 +430,111 @@ export async function collectWorkspaceSearchCorpus(
     corpusTruncated: false,
   };
   let socket: Awaited<ReturnType<typeof connectWorkspaceSocket>> | undefined;
+  let processedDocuments = 0;
+  let timedOut = false;
+  const kinds = new Set(options.kinds ?? SEARCH_KINDS);
+  let bytes = 0;
+  let chars = 0;
   try {
-    const permitted: string[] = [];
-    for (let start = 0; start < docIds.length; start += 4) {
+    const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }, budget), budget);
+    budget.throwIfAborted();
+    if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
+    // Check permission close to each read. A slow workspace can still make
+    // progress without waiting for the entire inventory to be authorized.
+    pages: for (let start = 0; start < docIds.length; start += 4) {
       budget.throwIfAborted();
       const batch = docIds.slice(start, start + 4);
       const access = await waitForSearch(Promise.all(batch.map(docId => hasDocumentAccess(gql, workspaceId, docId, budget))), budget);
       budget.throwIfAborted();
-      permitted.push(...batch.filter((_, index) => access[index]));
-    }
-    if (!permitted.length) return { entries, coverage };
-    const { endpoint, cookie, bearer } = await waitForSearch(gql.getConnectionAuth(), budget);
-    budget.throwIfAborted();
-    const connecting = connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer).then(connected => {
-      if (budget.aborted) connected.disconnect();
-      return connected;
-    });
-    socket = await waitForSearch(connecting, budget);
-    budget.throwIfAborted();
-    await waitForSearch(joinWorkspace(socket, workspaceId), budget);
-    budget.throwIfAborted();
-    const kinds = new Set(options.kinds ?? SEARCH_KINDS);
-    let bytes = 0;
-    let chars = 0;
-    for (const docId of permitted) {
-      options.signal?.throwIfAborted();
-      if (performance.now() >= deadline || bytes >= MAX_CORPUS_BYTES || chars >= MAX_CORPUS_CHARS || entries.length >= MAX_CORPUS_ENTRIES) {
-        coverage.corpusTruncated = true;
-        break;
-      }
-      const snapshot = await waitForSearch(loadDoc(socket, workspaceId, docId), budget).catch(error => {
-        budget.throwIfAborted();
-        if (isDocumentUnavailable(error, workspaceId, docId)) return undefined;
-        throw error;
-      });
-      if (typeof snapshot?.missing !== "string" || !snapshot.missing) continue;
-      // This check precedes decoding. The realtime call may already have
-      // received the payload, but it cannot grow the Yjs decoding budget.
-      const size = Buffer.byteLength(snapshot.missing, "base64");
-      if (size > MAX_DOC_BYTES || bytes + size > MAX_CORPUS_BYTES) {
-        coverage.corpusTruncated = true;
-        continue;
-      }
-      bytes += size;
-      const doc = new Y.Doc();
-      try {
-        try {
-          Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-          if (doc.store.pendingStructs || doc.store.pendingDs ||
-            ![...doc.getMap("blocks").values()].some(block => field(block, "sys:flavour") === "affine:page")) continue;
-        } catch {
-          // An incomplete or invalid snapshot is not an empty searchable page.
+      for (const [index, docId] of batch.entries()) {
+        if (!access[index]) {
+          processedDocuments++;
           continue;
         }
-        for (const entry of extractDocumentText(doc, docId, kinds)) {
-          options.signal?.throwIfAborted();
-          const remaining = Math.min(MAX_ENTRY_CHARS, MAX_CORPUS_CHARS - chars);
-          if (remaining <= 0 || entries.length >= MAX_CORPUS_ENTRIES || performance.now() >= deadline) {
-            coverage.corpusTruncated = true;
-            break;
-          }
-          const text = boundedText(entry.text, remaining);
-          if (!text) continue;
-          if (entry.text.trim().length > remaining) coverage.corpusTruncated = true;
-          entries.push({ ...entry, text });
-          chars += text.length;
+        if (performance.now() >= deadline || bytes >= MAX_CORPUS_BYTES || chars >= MAX_CORPUS_CHARS || entries.length >= MAX_CORPUS_ENTRIES) {
+          coverage.corpusTruncated = true;
+          break pages;
         }
-        coverage.scannedDocuments++;
-      } finally {
-        doc.destroy();
+        if (!socket) {
+          const { endpoint, cookie, bearer } = await waitForSearch(gql.getConnectionAuth(), budget);
+          budget.throwIfAborted();
+          const connecting = connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer).then(connected => {
+            if (budget.aborted) connected.disconnect();
+            return connected;
+          });
+          socket = await waitForSearch(connecting, budget);
+          budget.throwIfAborted();
+          await waitForSearch(joinWorkspace(socket, workspaceId), budget);
+          budget.throwIfAborted();
+        }
+        const snapshot = await waitForSearch(loadDoc(socket, workspaceId, docId), budget).catch(error => {
+          budget.throwIfAborted();
+          if (options.workspacePage && error instanceof SocketAckTimeout) {
+            timedOut = true;
+            return undefined;
+          }
+          if (isDocumentUnavailable(error, workspaceId, docId)) return undefined;
+          throw error;
+        });
+        processedDocuments++;
+        if (typeof snapshot?.missing !== "string" || !snapshot.missing) continue;
+        // Preflight the decoded size and never decode an unbounded payload.
+        const size = Buffer.byteLength(snapshot.missing, "base64");
+        if (size > MAX_DOC_BYTES) {
+          coverage.corpusTruncated = true;
+          continue;
+        }
+        if (bytes + size > MAX_CORPUS_BYTES) {
+          coverage.corpusTruncated = true;
+          if (!options.workspacePage) continue;
+          processedDocuments--;
+          break pages;
+        }
+        bytes += size;
+        const doc = new Y.Doc();
+        const firstEntry = entries.length;
+        try {
+          try {
+            Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+            if (doc.store.pendingStructs || doc.store.pendingDs ||
+              ![...doc.getMap("blocks").values()].some(block => field(block, "sys:flavour") === "affine:page")) continue;
+          } catch {
+            // An incomplete or invalid snapshot is not an empty searchable page.
+            continue;
+          }
+          for (const entry of extractDocumentText(doc, docId, kinds)) {
+            options.signal?.throwIfAborted();
+            const remaining = Math.min(MAX_ENTRY_CHARS, MAX_CORPUS_CHARS - chars);
+            if (performance.now() >= deadline) {
+              // Decoding can exhaust the deadline before the first entry.
+              // Never count an unchecked document or move the cursor past it.
+              coverage.corpusTruncated = true;
+              entries.length = firstEntry;
+              processedDocuments--;
+              break pages;
+            }
+            if (remaining <= 0 || entries.length >= MAX_CORPUS_ENTRIES ||
+                (options.workspacePage && firstEntry > 0 && remaining < MAX_ENTRY_CHARS && entry.text.trim().length > remaining)) {
+              coverage.corpusTruncated = true;
+              // Retry the whole document on a fresh page if earlier documents
+              // used up its budget. Always advance on a single oversized doc.
+              if (options.workspacePage && firstEntry > 0) {
+                entries.length = firstEntry;
+                processedDocuments--;
+                break pages;
+              }
+              break;
+            }
+            const text = boundedText(entry.text, remaining);
+            if (!text) continue;
+            if (entry.text.trim().length > remaining) coverage.corpusTruncated = true;
+            entries.push({ ...entry, text });
+            chars += text.length;
+          }
+          coverage.scannedDocuments++;
+        } finally {
+          doc.destroy();
+        }
       }
     }
   } catch (error) {
@@ -459,7 +546,7 @@ export async function collectWorkspaceSearchCorpus(
   }
   options.signal?.throwIfAborted();
   coverage.skippedDocuments -= coverage.scannedDocuments;
-  return { entries, coverage };
+  return { entries, coverage, processedDocuments, timedOut };
 }
 
 export function workspaceSearchDeepLink(baseUrl: string, workspaceId: string, docId: string, locator: WorkspaceSearchLocator): string {

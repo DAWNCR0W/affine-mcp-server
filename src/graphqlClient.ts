@@ -5,6 +5,14 @@ import { VERSION, AFFINE_CLIENT_VERSION } from "./config.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
 
+/** Preserve one upstream error identifier for callers that need to distinguish
+ * an unavailable feature from an unrelated failure with similar wording. */
+export class GraphQLResponseError extends Error {
+  constructor(message: string, readonly identifier: string) {
+    super(message);
+  }
+}
+
 const GQL_FETCH_TIMEOUT_MS = 30_000;
 
 export type ConnectionAuth = {
@@ -325,6 +333,16 @@ export class GraphQLClient {
       }
       if (codes.some(code => /^(FORBIDDEN|ACCESS_DENIED|PERMISSION_DENIED)$/i.test(code))) {
         throw new ToolFailure(message, "access_denied");
+      }
+      if (codes.some(code => /^(?:TOO_MANY_REQUESTS?|RATE_LIMITED)$/i.test(code))) {
+        throw new ToolFailure(message, "rate_limited");
+      }
+      if (errors.length === 1) {
+        const extensions = isRecord(errors[0].extensions) ? errors[0].extensions : {};
+        const identifier = extensions.name ?? errors[0].name ?? extensions.code;
+        if (typeof identifier === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(identifier)) {
+          throw new GraphQLResponseError(message, identifier);
+        }
       }
       throw new Error(message);
     }

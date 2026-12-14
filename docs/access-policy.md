@@ -27,7 +27,7 @@ export AFFINE_ALLOWED_TOOLS='get_capabilities,read_doc,search_workspace,export_d
 ```
 
 For a document-scoped deployment, `search_workspace` requires explicit
-`docIds` and uses bounded scan mode. Unscoped index queries are disabled.
+permitted `docIds`. The default is a bounded scan. Local and hybrid search also stay within those IDs. Workspace discovery and unscoped index queries are disabled.
 `native_search` also requires explicit permitted `docIds` and an official
 credential for the configured default workspace. The native client rejects
 a search response if the upstream returns any document outside the requested

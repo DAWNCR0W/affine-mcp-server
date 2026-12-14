@@ -163,9 +163,19 @@ function rankLocalIndex({ termIndex, idf, rows, basis }: LocalIndex, query: stri
   const queryLatent = basis.map(axis => dotDense(querySparse, axis));
   const queryDense = new Float64Array(termIndex.size);
   querySparse.offsets.forEach((term, index) => { queryDense[term] = querySparse.weights[index]; });
+  // Independent topics can project onto the same low-dimensional axis,
+  // especially when a tiny corpus has tied singular values. Require a
+  // query term or a term shared with a passage containing a query term.
+  const connected = new Uint8Array(termIndex.size);
+  for (const row of rows) {
+    if (row.offsets.some(offset => queryDense[offset] > 0)) {
+      for (const offset of row.offsets) connected[offset] = 1;
+    }
+  }
   const ranked: RankedPassage[] = [];
   for (const [index, row] of rows.entries()) {
     signal?.throwIfAborted();
+    if (!row.offsets.some(offset => connected[offset])) continue;
     const lexical = dotDense(row, queryDense);
     // The projected dot product incorporates both neighborhood similarity and
     // the amount of query/passage signal retained in the reduced space.

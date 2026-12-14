@@ -1,25 +1,49 @@
 # Workspace content search
 
-Use `search_workspace` when you know the text you need and need a short excerpt with a document link. `search_docs` still searches titles and accepts tag filters. Use `find_blocks` when you already know the document and want to find its blocks by type, heading, or linked page.
-
-## Search the AFFiNE index
+Use `search_workspace` to find text in AFFiNE when you do not know which document contains it. An extended or hybrid MCP deployment can search without an AFFiNE indexer, embedding service or additional credential. To search only titles and tags, use `search_docs`. To inspect the structure of a known document, use `find_blocks`.
 
 ```json
 {"workspaceId":"WORKSPACE","query":"deployment checklist","limit":10}
 ```
 
-Indexed mode uses AFFiNE's workspace keyword index. The server requests up to three times the desired result count, with a candidate budget of at least 20 and at most 100. It checks document read permission before applying the result limit. `resultLimitReached` means the requested number of readable excerpts was returned. `indexCoverageLimited` means the index response reached the candidate budget, so additional readable matches may exist. Results also depend on index refresh timing.
+## Choose the search scope
 
-An index result includes the source document and, when available, its indexed block ID. For readable table cells and canvas elements with precise location IDs, use a selected-document scan. If AFFiNE reports that the index is disabled, still building, or unavailable, the tool returns `workspace_search_index_unavailable` with guidance to try an explicit scan. All scans require supplied document IDs.
+| Mode | Behavior |
+| --- | --- |
+| `auto` (default) | Uses the AFFiNE index. If the search provider or index is unavailable, searches readable documents locally. Supplying `docIds` selects a bounded scan. Supplying only `kinds` selects local search. |
+| `indexed` | Requires the AFFiNE keyword index. Fails with `workspace_search_index_unavailable` if it cannot be used. Never downloads documents as a fallback. |
+| `local` | Discovers active documents and searches actual text. Use this for offline matching, exact source locations or an index that may be out of date. |
+| `hybrid` | Combines local text matching with offline topic ranking. Exact matches come first, then Hangul spacing matches, then related passages. |
+| `scan` | Searches 1–20 explicit `docIds` for a literal substring without an index or workspace discovery. |
 
-## Scan a selected set of documents
+Before querying the index, the server checks the workspace and the indexer feature in AFFiNE’s server configuration. The default changed from `indexed` to `auto`. Set `mode` to `indexed` to keep the previous network behavior. A successful empty index response stays empty. Authentication failures, permission errors, rate limiting, invalid responses and connection errors do not trigger automatic local search.
+
+Both `local` and `hybrid` accept an optional explicit set of up to 20 document IDs. Supplying IDs never broadens the search. A [document allowlist](access-policy.md) requires explicit permitted IDs on every page. The hybrid **search** mode is independent of the server's [official MCP integration](native-mcp.md) and never uses an official MCP token or sends passages to an embedding service.
 
 ```json
-{"workspaceId":"WORKSPACE","mode":"scan","docIds":["DOC_ONE","DOC_TWO"],"query":"릴리스 일정","kinds":["block","database_cell","canvas"]}
+{"workspaceId":"WORKSPACE","mode":"local","query":"릴리스일정","kinds":["block","database_cell","canvas"]}
 ```
 
-Provide up to 20 explicit document IDs. This works without an indexer and searches only readable content in those documents. It matches literal text after Unicode NFKC and whitespace normalization, using Unicode simple case folding. Decomposed Hangul and full-width text normalize consistently, Greek sigma variants match, and punctuation in a query is treated literally. Excerpts retain display casing. The scan searches document titles up to the normal per-entry text limit and shortens only the title label returned alongside results. It also covers reachable blocks, native table and supported database-cell display values, and text in supported Edgeless blocks and canvas elements. It does not open files, follow links, or download and search blobs. Attachment and image blocks can still contribute their names or captions. Nothing is indexed or stored by this tool.
+## Interpret the answer
 
-Every result includes the excerpt, source document, locator, and an AFFiNE URL. Both modes preserve any path prefix configured in the AFFiNE base URL. A table or database cell returns the containing block and the row and column IDs. Its URL points to the table or database block. Canvas results can include an element ID, a containing frame ID and an Edgeless URL. Ask `read_doc` or `get_edgeless_canvas` for the corresponding structured content.
+- `mode` identifies the route that actually ran. `indexStatus` is `available`, `unavailable` or `not_requested` for this call.
+- `status` is `matches`, `no_matches` or `partial`. A partial page may have zero hits. Check `warnings` and `coverage` before drawing conclusions. A failed tool call is an error, never an empty result.
+- When `coverage.nextCursor` is present, repeat the same request in this connection with that value in `cursor`. Continue even after an empty page. Combine results and coverage from all pages. A later page cannot fill in previously skipped or truncated text.
+- A continuation rechecks the inventory and access. A changed document list, changed source content within a page of hits or a restarted connection may invalidate it. On `workspace_search_cursor_invalid`, restart without a cursor. Results reflect the live workspace at each read.
+- For indexed search, the candidate budget is three times the requested result limit, bounded to 20–100. Document permissions are checked before returning hits. `resultLimitReached` and `indexCoverageLimited` flag possible omissions. Use local search for pagination or to check content before the index refreshes.
 
-A scan reports how many of the requested documents it read or skipped, and whether the corpus or result limit was reached. Missing and unreadable documents are counted together, with no individual detail disclosed. A zero-result scan with skipped documents or a truncated corpus covers only the content that was read. Scan limits include 4 MiB per document snapshot, 16 MiB total decoded snapshots, 5,000 text entries, one million UTF-16 code units, 12,000 code units per entry, and a 30-second budget between checking the workspace and completing the scan. Requests already in progress may take their upstream timeout to settle.
+Local and hybrid results label the match as `literal`, `spacing` or `semantic`. A semantic match can share a term with a passage containing a query term. The local ranker excludes passages with neither a direct match nor that connection. Topic ranking considers up to 512 passages distributed across the current page using the [local corpus model](semantic-search.md). It reports `rankingTruncated` when sampling was necessary. Ranking is per page.
+
+## Text and locations
+
+Literal matching normalizes Unicode with NFKC, folds case and collapses whitespace. It treats punctuation literally. Local and hybrid search also match a query made entirely of Hangul syllables and spaces across spacing changes. For example, `릴리스일정` matches part of `릴리스 일정은 월요일`. Excerpts retain the displayed spacing after normalization.
+
+Local reads include titles, reachable blocks, native table and supported database display cells, Edgeless blocks and canvas text. They do not open files, follow links or search binary data. A filename or caption may match. Results include the document ID, excerpt, locator and AFFiNE link. Cell links open the containing block and include separate row and column IDs in the locator. Canvas results can include frame and element IDs. Use `read_doc` or `get_edgeless_canvas` for more detail.
+
+## Resource and privacy limits
+
+Local discovery uses the workspace root metadata (up to 4 MiB) or the protocol 2 inventory, excluding trashed pages. A failed inventory lookup reports an error. Each page checks up to 100 candidate documents under one credential, verifies read permission and loads current snapshots. Missing and inaccessible documents count together, without exposing individual IDs. For selected scans, only the supplied IDs are checked.
+
+Each collection has a 30-second budget, up to 4 MiB per snapshot, 16 MiB overall, 5,000 text entries, one million UTF-16 code units and 12,000 units per entry. The complete tool request has a 50-second deadline. A truncated document may require a narrower search or direct reading.
+
+Where Node provides SQLite FTS5, an in-memory trigram index narrows the candidates for local and hybrid search. Every candidate is verified against the source text. The index holds one current page per tool registration, is capped at 32 MiB and expires after 30 seconds. Searches recheck permissions and fetch fresh documents, reuse unchanged index entries, update changed entries and remove absent entries. No document index is persisted to disk. On runtimes without SQLite, or for a short or unsupported query, the same matcher checks the full collected text. `coverage.backend` reports `sqlite_fts5` or `literal`.

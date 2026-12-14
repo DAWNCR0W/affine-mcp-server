@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Add bounded workspace audits, portable native backups, local semantic search and import adapters for document and row exports.
 - Add revision-checked text patches, snapshot recovery, keyed database sync and CSV, durable operation receipts, editable Mermaid diagrams and canvas layout.
+- Search readable documents without a provider or preselected IDs. Add paged local search, incremental in-memory SQLite FTS5, Hangul spacing support and offline hybrid ranking.
 - Add indexed and scoped workspace text search, official MCP discovery and reads, guided setup, focused profiles, deployment and caller restrictions, and opt-in protocol 2 lifecycle operations.
 
 ### Fixed
+- Verify official MCP scoped hits against the selected documents' Markdown when the search provider is unavailable. Report incomplete coverage and keep native credentials separate.
 - Prevent writes from incomplete Yjs snapshots, destructive edits to shared block trees, ambiguous table layouts and accidental removal of database rows with stored cells.
 - Preserve template row values, document links, page-visible notes, connector bindings and label bounds. Reject truncated file downloads and verify attachments before snapshot recovery.
 - Verify document lifecycle, workspace, icon and property changes against authoritative results. Distinguish rejected operations from uncertain writes and accept minimal operation receipts.

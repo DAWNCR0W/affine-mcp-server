@@ -116,8 +116,8 @@ test("official read and search preserve full Markdown, locators and degraded mod
       res.write("\n");
     } else {
       json(res, response(message.id, rpcText(JSON.stringify({
-        retrieval_mode: "scoped",
-        degraded_reason: "SEARCH_UNAVAILABLE",
+        retrieval_mode: "lexical",
+        degraded_reason: "VECTOR_UNAVAILABLE",
         hits: [{
           doc_id: "doc-1",
           title: "Title",
@@ -136,8 +136,8 @@ test("official read and search preserve full Markdown, locators and degraded mod
     { workspaceId, docId: "doc-1", markdown: "## 계획\n[redacted]" });
   assert.deepEqual(await client.search({ query: "phrase", docIds: ["doc-1"], limit: 3 }), {
     workspaceId,
-    retrievalMode: "scoped",
-    degradedReason: "SEARCH_UNAVAILABLE",
+    retrievalMode: "lexical",
+    degradedReason: "VECTOR_UNAVAILABLE",
     hits: [{
       docId: "doc-1", title: "Title", excerpt: "Text [redacted]", visibility: "canvas",
       blockId: "block-1", frameId: "frame-1", elementId: "shape-1",
@@ -147,6 +147,126 @@ test("official read and search preserve full Markdown, locators and degraded mod
     { name: "read_document", arguments: { docId: "doc-1" } },
     { name: "doc_search", arguments: { query: "phrase", doc_ids: ["doc-1"], limit: 3 } },
   ]);
+});
+
+for (const format of ["rpc_error", "tool_error", "scoped"]) {
+  test("providerless native search verifies literal Markdown matches using the same workspace credential (" + format + ")", async t => {
+    const { client, captured } = await fixture(t, (message, res) => {
+      if (message.method !== "tools/call") return false;
+      if (message.params.name === "doc_search") {
+        if (format === "rpc_error") {
+          json(res, { jsonrpc: "2.0", id: message.id, error: { code: -32001, message: "SEARCH_UNAVAILABLE" } });
+        } else if (format === "tool_error") {
+          json(res, response(message.id, { ...rpcText("Error executing tool: SEARCH_UNAVAILABLE"), isError: true }));
+        } else {
+          json(res, response(message.id, rpcText(JSON.stringify({
+            retrieval_mode: "scoped",
+            degraded_reason: "SEARCH_UNAVAILABLE",
+            hits: [{ doc_id: "without-match", title: "Arbitrary document", excerpt: "An arbitrary prefix", visibility: "page" }],
+          }))));
+        }
+        return true;
+      }
+      const docId = message.params.arguments.docId;
+      const replies = {
+        "without-match": rpcText("An unrelated document"),
+        "real-match": { ...rpcText("The \u1100\u1168\u1105\u1163\u11A8\n\t ORCHIDS plan " + token), structuredContent: { doc_id: docId, workspace_id: workspaceId } },
+        unavailable: { ...rpcText("Doc with id unavailable not found."), isError: true },
+      };
+      json(res, response(message.id, replies[docId]));
+      return true;
+    });
+    const docIds = ["without-match", "real-match", "real-match", "unavailable"];
+    const result = await client.search({ query: "계략 orchids", docIds, limit: 2 });
+    assert.deepEqual(result.hits, [{
+      docId: "real-match", title: "", excerpt: "The 계략 ORCHIDS plan [redacted]", visibility: "page",
+    }]);
+    assert.equal(result.retrievalMode, "scoped");
+    assert.equal(result.degradedReason, "SEARCH_UNAVAILABLE");
+    assert.deepEqual(result.coverage, {
+      scope: "selected_documents", requestedDocuments: 3, scannedDocuments: 2, skippedDocuments: 1,
+      corpusTruncated: false, resultLimitReached: false,
+    });
+    assert.equal(result.warnings.length, 2);
+    assert.ok(!JSON.stringify(result).includes(token));
+    const actualCalls = captured.filter(call => call.message.method === "tools/call");
+    assert.deepEqual(actualCalls.map(call => call.message.params), [
+      { name: "doc_search", arguments: { query: "계략 orchids", doc_ids: docIds, limit: 2 } },
+      ...["without-match", "real-match", "unavailable"].map(docId => ({ name: "read_document", arguments: { docId } })),
+    ]);
+    assert.ok(captured.every(call => call.path === "/affine/api/workspaces/" + workspaceId + "/mcp"
+      && call.headers.authorization === "Bearer " + token && call.headers.cookie === undefined));
+    const absent = await client.search({ query: "no match", docIds, limit: 2 });
+    assert.deepEqual(absent.hits, []);
+    assert.deepEqual(absent.coverage, result.coverage);
+  });
+}
+
+test("native Markdown fallback enforces document, response and result limits", async t => {
+  const { client, captured } = await fixture(t, (message, res) => {
+    if (message.method !== "tools/call") return false;
+    if (message.params.name === "doc_search") {
+      json(res, response(message.id, { ...rpcText("SEARCH_UNAVAILABLE"), isError: true }));
+    } else {
+      const read = message.params.arguments.docId;
+      json(res, response(message.id, rpcText(read === "doc-0" ? "orchids".repeat(200) : "orchids")));
+    }
+    return true;
+  }, { maxResponseBytes: 1024 });
+  const ids = Array.from({ length: 21 }, (_, index) => "doc-" + index);
+  const result = await client.search({ query: "orchids", docIds: ids, limit: 1 });
+  assert.deepEqual(result.hits.map(hit => hit.docId), ["doc-1"]);
+  assert.deepEqual(result.coverage, {
+    scope: "selected_documents", requestedDocuments: 21, scannedDocuments: 19, skippedDocuments: 2,
+    corpusTruncated: true, resultLimitReached: true,
+  });
+  assert.equal(captured.filter(call => call.message.params?.name === "read_document").length, 20);
+  await assert.rejects(client.search({ query: "orchids", docIds: ["../different"] }), failure("invalid_arguments"));
+  assert.equal(captured.filter(call => call.message.params?.name === "read_document").length, 20);
+});
+
+test("native Markdown fallback preserves search coverage after a document exceeds the remaining scan budget", async t => {
+  const { client } = await fixture(t, (message, res) => {
+    if (message.method !== "tools/call") return false;
+    const { name, arguments: args } = message.params;
+    if (name === "doc_search") {
+      json(res, response(message.id, { ...rpcText("SEARCH_UNAVAILABLE"), isError: true }));
+    } else {
+      const markdown = args.docId === "small" ? "orchids" : "x".repeat(600_000);
+      json(res, response(message.id, rpcText(markdown)));
+    }
+    return true;
+  });
+  const result = await client.search({ query: "orchids", docIds: ["large-1", "large-2", "small"] });
+  assert.deepEqual(result.hits.map(hit => hit.docId), ["small"]);
+  assert.deepEqual(result.coverage, {
+    scope: "selected_documents", requestedDocuments: 3, scannedDocuments: 2, skippedDocuments: 1,
+    corpusTruncated: true, resultLimitReached: false,
+  });
+});
+
+test("native Markdown fallback fails closed on mismatched identity, upstream auth failures and cancellation", async t => {
+  const abort = new AbortController();
+  const { client, captured } = await fixture(t, (message, res) => {
+    if (message.method !== "tools/call") return false;
+    if (message.params.name === "doc_search") {
+      json(res, response(message.id, { ...rpcText("SEARCH_UNAVAILABLE"), isError: true }));
+    } else if (message.params.arguments.docId === "wrong-workspace") {
+      json(res, response(message.id, { ...rpcText("orchids"), structuredContent: { workspaceId: "another-workspace" } }));
+    } else if (message.params.arguments.docId === "denied") {
+      json(res, { error: token }, 401);
+    } else {
+      abort.abort(new Error(token));
+      json(res, response(message.id, rpcText("orchids")));
+    }
+    return true;
+  });
+  await assert.rejects(client.search({ query: "orchids", docIds: ["wrong-workspace"] }), failure("native_mcp_invalid_response"));
+  await assert.rejects(client.search({ query: "orchids", docIds: ["denied"] }), failure("native_mcp_auth_required"));
+  await assert.rejects(client.search({ query: "orchids", docIds: ["cancelled", "unread"], signal: abort.signal }),
+    failure("native_mcp_cancelled"));
+  const reads = captured.filter(call => call.message.params?.name === "read_document");
+  assert.deepEqual(reads.map(call => call.message.params.arguments.docId), ["wrong-workspace", "denied", "cancelled"]);
 });
 
 test("reject an official search response that exceeds the requested cap", async t => {
@@ -207,7 +327,11 @@ test("authentication and search failures give fixed messages without upstream de
     } });
     return true;
   });
-  await assert.rejects(search.client.search({ query: "query" }), failure("native_mcp_search_unavailable"));
+  for (const docIds of [undefined, []]) {
+    await assert.rejects(search.client.search({ query: "query", docIds }), error =>
+      failure("native_mcp_search_unavailable")(error) && error.recoveryGuidance.includes("search_workspace"));
+  }
+  assert.ok(!search.captured.some(call => call.message.params?.name === "read_document"));
 
   const read = await fixture(t, (message, res) => {
     if (message.method !== "tools/call") return false;

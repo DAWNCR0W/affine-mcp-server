@@ -234,7 +234,7 @@ function emitJoin(socket: WorkspaceSocket, workspaceId: string, docIds: string[]
     });
 }
 
-class SocketAckTimeout extends Error {
+export class SocketAckTimeout extends Error {
   constructor(event: string, timeoutMs: number) {
     super(`${event} timeout after ${timeoutMs}ms`);
     this.name = "Error";
