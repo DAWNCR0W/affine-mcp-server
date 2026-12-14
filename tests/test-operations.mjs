@@ -116,8 +116,8 @@ if (process.argv[2] === "--child") {
     assert.equal((await reopened.status("partial")).receipt.docId, "partial-doc-id");
     const verified = await wrap(operations, () => text({ ok: true, verified: false }))({ operationId: "unverified" }, {});
     assert.equal(verified.structuredContent.operation.state, "uncertain");
-    const interrupted = await wrap(operations, () => text({ status: "unconfirmed" }))({ operationId: "interrupted" }, {});
-    assert.equal(interrupted.structuredContent.operation.state, "uncertain");
+    const unconfirmed = await wrap(operations, () => text({ status: "unconfirmed" }))({ operationId: "unconfirmed" }, {});
+    assert.equal(unconfirmed.structuredContent.operation.state, "uncertain");
     const untrustedFailure = await wrap(operations, () => text({
       ok: false, code: "STALE_DOCUMENT_REVISION", error: "A backend returned a stale revision.",
     }))({ operationId: "unverified-error-code" }, {});
