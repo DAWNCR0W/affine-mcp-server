@@ -1,5 +1,28 @@
 # Release Notes
 
+## Version 3.19.0 (2026-12-14)
+
+### Search with or without an AFFiNE index
+
+- Use `search_workspace` to find text in pages, database cells and Edgeless canvases. The default `auto` mode searches readable documents locally when the index is unavailable. Check `coverage.nextCursor` and warnings for partial results. Choose `indexed` to require the index.
+- Search locally with Hangul spacing support or try offline hybrid ranking. Use `semantic_search` to find related passages.
+- Connect to the official AFFiNE MCP service with a separate workspace key. If the provider is unavailable, `native_search` can check Markdown in up to 20 supplied documents. For workspace-wide fallback, use `search_workspace` in extended or hybrid mode.
+
+### Editing, recovery and automation
+
+- Preview and apply revision-checked Markdown patches, verify changes, look up operation receipts and revert snapshots. Audit workspaces and validate portable backups before restoring them.
+- Sync database rows by external key, import and export CSV, prepare external imports and turn Mermaid diagrams into editable canvas elements.
+- Run `affine-mcp setup` to choose a connection and tool profile. The full extended profile offers 143 tools. Hybrid mode adds three official MCP tools. Choose `--profile full` during hybrid setup to include the extended writing tools.
+- Writes now check more upstream responses and reject incomplete snapshots. If a write or blob deletion has an uncertain outcome, check the stored state before retrying.
+
+### Upgrade from 3.18.0
+
+- Run `npm install -g affine-mcp-server@3.19.0` or pull `ghcr.io/dawncr0w/affine-mcp-server:3.19.0`. Restart the MCP server and run `affine-mcp doctor`. Node.js 20.18.1 remains the minimum. Docker uses Node.js 24.
+- Extended mode and sync protocol 1 remain the defaults. Protocol 2 writes require explicit opt-in on a [supported lifecycle-enabled server](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.19.0/docs/protocol2.md).
+- Saved credentials and headers are tied to the AFFiNE URL. Sign in again if you change servers. OAuth deployments should check the exact issuer URL and signing key availability.
+- Use column IDs for ambiguous database names. When reimporting this server's spreadsheet-protected CSV, set `spreadsheetEscaped: true`. Leave it off for third-party files to preserve literal apostrophes.
+- Markdown imports keep filenames and bare domains as text. Use an explicit URL or Markdown link to make a domain clickable. Thanks to @agerescue for [#558](https://github.com/DAWNCR0W/affine-mcp-server/pull/558).
+
 ## Version 3.18.0 (2026-12-10)
 
 ### Database attachments

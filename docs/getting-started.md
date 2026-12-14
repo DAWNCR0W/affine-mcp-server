@@ -236,7 +236,7 @@ Use `affine-mcp doctor --json` to inspect the `realtime-root-read` check for
 the selected workspace. A `sync_version_unsupported` or `sync_version_rejected`
 code points to the server or client version. For `sync_protocol_mismatch` or
 `WORKSPACE_SYNC_UNAVAILABLE`, check [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility)
-before changing protocols. Protocol 2 supports reads only.
+before changing protocols. Protocol 2 defaults to read-only access. See [lifecycle sync](protocol2.md) for supported writes and opt-in requirements.
 
 OAuth metadata requests have a five-second timeout covering headers and the complete response body. Failed discovery entries are removed from the cache so the next readiness check or token verification can retry after the issuer recovers.
 
