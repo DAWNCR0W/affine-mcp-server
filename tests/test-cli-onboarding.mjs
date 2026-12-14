@@ -87,6 +87,11 @@ const workspaces = [
 ];
 let discoveryMode = "success";
 let syncCompatibility;
+let lifecycleReadable = false;
+let nativeAuthorized = true;
+let accountExpired = false;
+const nativeToken = "aff_mcp_v1.fixture.synthetic";
+const nativeCalls = [];
 
 const upstream = createServer(async (request, response) => {
   if (request.url === "/info" && syncCompatibility) {
@@ -103,6 +108,24 @@ const upstream = createServer(async (request, response) => {
     response.end("{}");
     return;
   }
+  if (request.method === "POST" && request.url === "/api/workspaces/workspace-two/mcp") {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    nativeCalls.push(body.method);
+    if (!nativeAuthorized || request.headers.authorization !== `Bearer ${nativeToken}`) {
+      response.writeHead(401).end(nativeToken);
+    } else if (!body.id) {
+      response.writeHead(202).end();
+    } else {
+      const result = body.method === "initialize"
+        ? { protocolVersion: body.params.protocolVersion, capabilities: { tools: {} } }
+        : { tools: [{ name: "doc_search" }, { name: "read_document" }] };
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+    }
+    return;
+  }
   if (
     request.method !== "POST"
     || (request.url !== "/graphql" && request.url !== "/other/graphql")
@@ -114,6 +137,10 @@ const upstream = createServer(async (request, response) => {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (accountExpired) {
+    response.writeHead(401).end("expired synthetic-account-secret");
+    return;
+  }
   if (discoveryMode === "failure" && !body.query.includes("currentUser")) {
     response.writeHead(503, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ errors: [{ message: "Workspace discovery temporarily unavailable" }] }));
@@ -268,6 +295,41 @@ try {
   const realtimeDoctorJson = JSON.parse(realtimeDoctor.stdout);
   expect(realtimeDoctorJson.checks.some(check => check.name === "realtime-root-read" && !check.ok), "doctor reported unavailable realtime root as healthy");
 
+  const setupHome = path.join(tempRoot, "setup");
+  const setupEnv = cleanEnvironment(setupHome, {
+    AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: "workspace-two", AFFINE_NATIVE_MCP_TOKEN: nativeToken,
+  });
+  const nativeSetup = await runCli(["setup", "--mode", "native", "--client", "codex", "--use-env"], setupEnv);
+  expect(!nativeSetup.timedOut && nativeSetup.code === 0, `native setup failed: ${nativeSetup.stderr}`);
+  assert.equal(nativeSetup.stdout.trim(), "codex mcp add affine -- affine-mcp");
+  expect(readConfig(setupHome).includes("AFFINE_MCP_MODE=native"), "setup did not save native mode");
+  expect(!readConfig(setupHome).includes(nativeToken), "setup copied the environment token into saved config");
+  expect(!nativeSetup.stdout.includes(nativeToken) && !nativeSetup.stderr.includes(nativeToken), "setup exposed the native token");
+
+  const nativeDoctor = await runCli(["doctor", "--json"], setupEnv);
+  expect(nativeDoctor.code === 0, `native doctor failed: ${nativeDoctor.stdout}`);
+  const nativeDoctorJson = JSON.parse(nativeDoctor.stdout);
+  assert.equal(nativeDoctorJson.mode, "native");
+  assert.equal(nativeDoctorJson.filter.enabledToolCount, 3);
+  expect(nativeDoctorJson.checks.some(check => check.name === "native-mcp" && check.ok), "native doctor did not verify the MCP endpoint");
+  expect(!nativeDoctorJson.checks.some(check => check.name === "graphql-auth"), "native doctor attempted GraphQL auth");
+  assert.deepEqual(nativeCalls, [
+    "initialize", "notifications/initialized", "tools/list",
+    "initialize", "notifications/initialized", "tools/list",
+  ]);
+
+  nativeAuthorized = false;
+  const expiredNative = await runCli(["doctor", "--json"], setupEnv);
+  nativeAuthorized = true;
+  expect(expiredNative.code !== 0 && expiredNative.stdout.includes("expired"), "doctor omitted native credential renewal guidance");
+  expect(!expiredNative.stdout.includes(nativeToken) && !expiredNative.stderr.includes(nativeToken), "doctor exposed the native token");
+
+  accountExpired = true;
+  const expiredAccount = await runCli(["doctor", "--json"], savedEnv);
+  accountExpired = false;
+  expect(expiredAccount.code !== 0 && expiredAccount.stdout.includes("affine-mcp login"), "doctor omitted account credential renewal guidance");
+  expect(!expiredAccount.stdout.includes("synthetic-account-secret"), "doctor exposed raw auth detail");
+
   const syncFixture = new WebSocketServer({ server: upstream });
   const probedWorkspaces = [];
   const upstreamError = "synthetic upstream response detail";
@@ -282,9 +344,14 @@ try {
       const match = /^42(\d+)(\[.*)$/.exec(packet);
       if (!match) return;
       const [event, payload] = JSON.parse(match[2]);
-      if (event !== "space:join-batch") return;
-      probedWorkspaces.push(...payload.spaces.map(space => space.spaceId));
-      peer.send(`43${match[1]}${JSON.stringify([{ error: { code: "WORKSPACE_SYNC_UNAVAILABLE", message: upstreamError } }])}`);
+      const ack = value => peer.send(`43${match[1]}${JSON.stringify([value])}`);
+      if (event === "space:join-batch") {
+        probedWorkspaces.push(...payload.spaces.map(space => space.spaceId));
+        return lifecycleReadable
+          ? ack({ data: { success: true, protocolVersion: payload.protocolVersion } })
+          : ack({ error: { code: "WORKSPACE_SYNC_UNAVAILABLE", message: upstreamError } });
+      }
+      if (event === "space:load-doc") ack({ data: { missing: "AAA=", timestamp: 1 } });
     });
   });
   try {
@@ -307,6 +374,12 @@ try {
     expect(lifecycleCheck?.code === "WORKSPACE_SYNC_UNAVAILABLE" && lifecycleCheck.detail.includes("AFFINE_WS_PROTOCOL_VERSION"), "doctor omitted the lifecycle diagnosis");
     expect(!lifecycle.stdout.includes(upstreamError) && !lifecycle.stderr.includes(upstreamError), "doctor exposed raw upstream detail");
     assert.deepEqual(probedWorkspaces, ["workspace-two"], "doctor should probe only the selected workspace");
+
+    lifecycleReadable = true;
+    const readOnly = await runCli(["doctor", "--json"], { ...syncEnv, AFFINE_WS_PROTOCOL_VERSION: "2" });
+    const syncCheck = JSON.parse(readOnly.stdout).checks.find(check => check.name === "realtime-capabilities");
+    expect(readOnly.code === 0 && syncCheck?.ok && /batch sync protocol 2.*Read-only/.test(syncCheck.detail),
+      "doctor omitted the active sync capability");
   } finally {
     syncCompatibility = undefined;
     for (const peer of syncFixture.clients) peer.terminate();
@@ -380,6 +453,8 @@ try {
       "workspace URL normalization and different deployment safety",
       "workspace invalid selector and environment override safety",
       "selected-workspace doctor sync diagnostics and upstream detail redaction",
+      "native and extended credential expiry diagnostics",
+      "noninteractive native setup without credential persistence",
       "snippet snapshot warning",
       "strict auth-method retry",
       "piped login EOF recovery",

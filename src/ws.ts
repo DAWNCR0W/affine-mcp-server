@@ -9,10 +9,10 @@ import { activeDocumentMutation } from "./util/documentMutation.js";
 
 export type WorkspaceSocket = Socket<any, any>;
 type JoinMode = 'legacy' | 'batch';
-type JoinDetection = { mode: JoinMode; hint?: string };
-type JoinSettings = JoinDetection & { clientVersion: string; protocolVersion: 1 | 2 };
+type JoinDetection = { mode: JoinMode; hint?: string; supportsLifecycleWrites?: boolean };
+type JoinSettings = JoinDetection & { clientVersion: string; protocolVersion: 1 | 2; lifecycleWritesEnabled: boolean };
 type DocJoin = { docId: string; resolve: () => void; reject: (error: unknown) => void };
-type WorkspaceJoins = { docs: Map<string, Promise<void>>; pending: DocJoin[]; scheduled: boolean };
+type WorkspaceJoins = { docs: Map<string, Promise<void>>; pending: DocJoin[]; scheduled: boolean; confirmed: boolean };
 type SocketState = { settings: JoinSettings; workspaces: Map<string, WorkspaceJoins> };
 const socketStates = new WeakMap<WorkspaceSocket, SocketState>();
 const WS_CONNECT_TIMEOUT_MS = Number(process.env.AFFINE_WS_CONNECT_TIMEOUT_MS || 10000);
@@ -20,16 +20,21 @@ const WS_ACK_TIMEOUT_MS = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS || 10000);
 const WORKSPACE_METADATA_RETRY_DELAYS_MS = [500, 1000, 2000];
 
 
-function joinSettings(mode: JoinMode, hint?: string): JoinSettings {
+function protocol2WritesRequested(): boolean {
+  return process.env.AFFINE_WS_PROTOCOL_VERSION === '2' && process.env.AFFINE_WS_PROTOCOL_2_WRITES === 'true';
+}
+
+function joinSettings(detection: JoinDetection): JoinSettings {
   const protocol = process.env.AFFINE_WS_PROTOCOL_VERSION || '1';
   if (protocol !== '1' && protocol !== '2') {
     throw new ToolFailure('AFFINE_WS_PROTOCOL_VERSION must be 1 or 2.', 'invalid_config');
   }
   return {
-    mode, hint,
+    ...detection,
     clientVersion: process.env.AFFINE_WS_CLIENT_VERSION || process.env.AFFINE_CLIENT_VERSION
-      || (mode === 'batch' ? '0.27.5' : '0.26.0'),
+      || (detection.mode === 'batch' ? '0.27.5' : '0.26.0'),
     protocolVersion: Number(protocol) as 1 | 2,
+    lifecycleWritesEnabled: protocol2WritesRequested() && detection.mode === 'batch' && detection.supportsLifecycleWrites === true,
   };
 }
 
@@ -48,6 +53,10 @@ const discoveryHint = 'Compatibility discovery was inconclusive. Check the serve
 
 function classifyJoinMode(compatibility: unknown): JoinDetection {
   if (typeof compatibility !== 'string') return { mode: 'legacy', hint: discoveryHint };
+  if (compatibility === '0.27.5-beta.6' || compatibility === '2026.12.12-canary.905') {
+    // Both release tags point to AFFiNE commit 6de1c7336e00f563cd35607ba5f213035ed6bda2.
+    return { mode: 'batch', supportsLifecycleWrites: true };
+  }
   const canary = /^(\d{4})\.(\d{1,2})\.(\d{1,2})-canary\.\d+$/.exec(compatibility);
   if (canary) {
     const [, year, month, day] = canary.map(Number);
@@ -74,15 +83,18 @@ function classifyJoinMode(compatibility: unknown): JoinDetection {
 
 async function detectJoinMode(wsUrl: string, headers: Record<string, string>): Promise<JoinDetection> {
   const override = process.env.AFFINE_WS_JOIN_MODE || 'auto';
-  if (override === 'legacy' || override === 'batch') return { mode: override };
-  if (override !== 'auto') {
+  if (override === 'legacy' || (override === 'batch' && !protocol2WritesRequested())) return { mode: override };
+  if (override !== 'auto' && override !== 'batch') {
     throw new ToolFailure('AFFINE_WS_JOIN_MODE must be auto, legacy, or batch.', 'invalid_config');
   }
   const url = new URL('/info', wsUrl.replace(/^ws/, 'http'));
   // Isolate authenticated decisions without retaining credentials in cache keys.
   const key = url.origin + ':' + createHash('sha256').update(JSON.stringify(headers)).digest('hex');
   const cached = infoCache.get(key);
-  if (cached && cached.expires > Date.now()) return cached.result;
+  if (cached && cached.expires > Date.now()) {
+    const detection = await cached.result;
+    return override === 'batch' ? { ...detection, mode: override } : detection;
+  }
   const entry = { expires: Infinity, result: Promise.resolve<JoinDetection>({ mode: 'legacy' }) };
   entry.result = (async () => {
     let compatibility: unknown;
@@ -103,7 +115,8 @@ async function detectJoinMode(wsUrl: string, headers: Record<string, string>): P
   // Bound process-wide state even for clients connecting to many origins.
   if (infoCache.size >= 100) infoCache.delete(infoCache.keys().next().value!);
   infoCache.set(key, entry);
-  return entry.result;
+  const detection = await entry.result;
+  return override === 'batch' ? { ...detection, mode: override } : detection;
 }
 
 /** Reject protocol-2 mutations before a tool can change local or remote state. */
@@ -114,10 +127,46 @@ export function assertSyncWritable(socket?: WorkspaceSocket): void {
   }
 }
 
+const lifecycleTools = new Set([
+  'create_doc', 'create_doc_from_markdown', 'create_semantic_page', 'delete_doc', 'restore_doc', 'trash_doc',
+  'append_block', 'append_markdown', 'append_semantic_section',
+  'add_database_column', 'add_database_row', 'add_database_rows', 'add_database_view',
+  'compose_database_from_intent',
+  'update_database_column', 'update_database_row', 'update_database_rows', 'update_database_view',
+  'add_mindmap_node', 'create_mindmap', 'reparent_mindmap_node',
+  'set_mindmap_layout', 'set_mindmap_lock', 'set_mindmap_style', 'update_mindmap_node',
+  'add_surface_element', 'add_surface_elements', 'update_surface_element', 'update_surface_elements',
+  'edit_block_text', 'move_block', 'update_block', 'update_blocks',
+  'update_edgeless_block', 'update_frame_children', 'update_table_cell',
+  'add_table_rows', 'insert_table_column', 'update_table_column_widths',
+]);
+
+export function assertToolSyncWritable(name: string): void {
+  if (protocol2WritesRequested() && lifecycleTools.has(name)) return;
+  assertSyncWritable();
+}
+
+export function usesWorkspaceLifecycle(socket: WorkspaceSocket): boolean {
+  const { settings } = socketState(socket);
+  return settings.mode === 'batch' && settings.protocolVersion === 2;
+}
+
+export function getWorkspaceSyncStatus(socket: WorkspaceSocket): {
+  mode: JoinMode; protocolVersion: 1 | 2; writesSupported: boolean;
+} {
+  const { settings, workspaces } = socketState(socket);
+  const joined = [...workspaces.values()].some(workspace => workspace.confirmed);
+  return {
+    mode: settings.mode,
+    protocolVersion: settings.protocolVersion,
+    writesSupported: settings.protocolVersion === 1 || (settings.lifecycleWritesEnabled && joined),
+  };
+}
+
 function socketState(socket: WorkspaceSocket, settings?: JoinSettings): SocketState {
   let state = socketStates.get(socket);
   if (!state) {
-    state = { settings: settings || joinSettings('legacy'), workspaces: new Map() };
+    state = { settings: settings || joinSettings({ mode: 'legacy' }), workspaces: new Map() };
     socketStates.set(socket, state);
     socket.on?.('disconnect', () => state!.workspaces.clear());
   }
@@ -130,7 +179,7 @@ export function ensureDocJoined(socket: WorkspaceSocket, workspaceId: string, do
   if (state.settings.mode === 'legacy') return Promise.resolve();
   let workspace = state.workspaces.get(workspaceId);
   if (!workspace) {
-    workspace = { docs: new Map(), pending: [], scheduled: false };
+    workspace = { docs: new Map(), pending: [], scheduled: false, confirmed: false };
     state.workspaces.set(workspaceId, workspace);
   }
   const existing = workspace.docs.get(docId);
@@ -145,6 +194,7 @@ export function ensureDocJoined(socket: WorkspaceSocket, workspaceId: string, do
         const batch = joins.pending.splice(0, 100);
         try {
           await emitJoin(socket, workspaceId, batch.map(entry => entry.docId), state.settings);
+          joins.confirmed = true;
           for (const entry of batch) entry.resolve();
         } catch (error) {
           for (const entry of batch) {
@@ -311,7 +361,7 @@ export async function connectWorkspaceSocket(wsUrl: string, cookie?: string, bea
   if (cookie) extraHeaders['Cookie'] = cookie;
   if (bearer) extraHeaders['Authorization'] = `Bearer ${bearer}`;
   const detection = await detectJoinMode(wsUrl, extraHeaders);
-  const settings = joinSettings(detection.mode, detection.hint);
+  const settings = joinSettings(detection);
   return new Promise((resolve, reject) => {
     let settled = false;
     const socket = io(wsUrl, {
@@ -377,6 +427,13 @@ async function loadDocRaw(socket: WorkspaceSocket, workspaceId: string, docId: s
   );
 }
 
+/** Verify post-lifecycle state without reapplying the pre-write revision check. */
+export function loadDocForLifecycleVerification(
+  socket: WorkspaceSocket, workspaceId: string, docId: string,
+): Promise<LoadDocResult> {
+  return loadDocRaw(socket, workspaceId, docId);
+}
+
 export async function loadDoc(socket: WorkspaceSocket, workspaceId: string, docId: string): Promise<LoadDocResult> {
   const mutation = activeDocumentMutation(workspaceId);
   if (!mutation) return loadDocRaw(socket, workspaceId, docId);
@@ -435,6 +492,156 @@ function updateHasChanges(updateBase64: string): boolean {
     return update.structs.length > 0 || update.ds.clients.size > 0;
   } catch {
     return true;
+  }
+}
+
+export function assertLifecycleWritable(socket: WorkspaceSocket): void {
+  if (!socketState(socket).settings.lifecycleWritesEnabled) {
+    throw new ToolFailure(
+      'Lifecycle writes require AFFINE_WS_PROTOCOL_2_WRITES=true and an AFFiNE server with a verified protocol 2 contract.',
+      'sync_protocol_unsupported',
+    );
+  }
+}
+
+export type LifecycleDoc = {
+  docId: string;
+  timestamp: number;
+  lifecycle: null | 'trashed';
+  lifecycleChangedAt: number | null;
+};
+
+function isPositiveTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Read AFFiNE's authorization-scoped inventory of ordinary document IDs. */
+export async function listWorkspaceLifecycleDocs(
+  socket: WorkspaceSocket, workspaceId: string,
+): Promise<LifecycleDoc[]> {
+  if (!usesWorkspaceLifecycle(socket)) {
+    throw new ToolFailure('Workspace lifecycle state requires a protocol 2 connection.', 'sync_protocol_unsupported');
+  }
+  await joinWorkspace(socket, workspaceId);
+  const documents = await emitWithAck<unknown[]>(
+    socket,
+    'space:load-workspace-state',
+    { spaceType: 'workspace', spaceId: workspaceId },
+    ack => {
+      if (ack?.error) throw new Error(ackErrorMessage(ack, 'Could not read workspace lifecycle state.')!);
+      if (!Array.isArray(ack?.data?.docs) || !ack.data.clocks || typeof ack.data.clocks !== 'object' ||
+        Array.isArray(ack.data.clocks)) {
+        throw new ToolFailure('AFFiNE returned an invalid workspace lifecycle state.', 'sync_protocol_mismatch');
+      }
+      return ack.data.docs;
+    },
+  );
+  const ids = new Set<string>();
+  return documents.map(document => {
+    const entry = document as LifecycleDoc | null;
+    if (!entry || typeof entry.docId !== 'string' || !entry.docId || entry.docId === workspaceId ||
+      ids.has(entry.docId) || !isPositiveTimestamp(entry.timestamp) ||
+      (entry.lifecycle !== null && entry.lifecycle !== 'trashed') ||
+      (entry.lifecycleChangedAt !== null && !isPositiveTimestamp(entry.lifecycleChangedAt))) {
+      throw new ToolFailure('AFFiNE returned an invalid document lifecycle entry.', 'sync_protocol_mismatch');
+    }
+    ids.add(entry.docId);
+    return entry;
+  });
+}
+
+export async function getWorkspaceLifecycleDoc(
+  socket: WorkspaceSocket, workspaceId: string, docId: string,
+): Promise<LifecycleDoc | undefined> {
+  return (await listWorkspaceLifecycleDocs(socket, workspaceId)).find(entry => entry.docId === docId);
+}
+
+async function pushLifecycleUpdate(
+  socket: WorkspaceSocket, workspaceId: string, docId: string, updateBase64: string, intent: 'create' | 'update',
+): Promise<number> {
+  assertLifecycleWritable(socket);
+  if (docId === workspaceId) {
+    throw new ToolFailure('Lifecycle writes cannot change workspace-root metadata through this operation.', 'sync_protocol_unsupported');
+  }
+  if (intent === 'update') {
+    await joinWorkspace(socket, workspaceId);
+    await ensureDocJoined(socket, workspaceId, docId);
+  }
+  const doc = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+  if (intent === 'create' && doc) {
+    throw new ToolFailure('AFFiNE already has lifecycle state for the requested document ID.', 'document_id_conflict');
+  }
+  if (intent === 'update' && (!doc || doc.lifecycle !== null)) {
+    throw new ToolFailure('AFFiNE did not confirm that the target document is active.', 'document_not_active');
+  }
+  try {
+    return await emitWithAck(socket, 'space:push-doc-update', {
+      spaceType: 'workspace', spaceId: workspaceId, docId, update: updateBase64, intent,
+    }, ack => {
+      const error = ackErrorMessage(ack, 'AFFiNE rejected the document update.');
+      if (error) throw new Error(error);
+      if (ack?.data?.accepted !== true || !isPositiveTimestamp(ack.data.timestamp) ||
+        ack.data.created !== (intent === 'create')) {
+        throw uncertainWriteAcknowledgement(docId);
+      }
+      return ack.data.timestamp;
+    });
+  } catch (error) {
+    if (error instanceof SocketAckTimeout || error instanceof SocketAckDisconnected) {
+      throw uncertainWriteAcknowledgement(docId);
+    }
+    throw error;
+  }
+}
+
+/** Write the initial snapshot of a freshly generated document ID. */
+export function pushProtocol2NewDocument(
+  socket: WorkspaceSocket, workspaceId: string, docId: string, updateBase64: string,
+): Promise<number> {
+  // Create intent may update an existing document on the upstream server.
+  // Restrict this API to IDs produced by secureAffineId(), never reserved document names.
+  if (!/^[A-Za-z0-9_-]{10}$/.test(docId) || docId === workspaceId) {
+    return Promise.reject(new ToolFailure(
+      'Lifecycle creation requires a freshly generated AFFiNE document ID.',
+      'invalid_arguments',
+    ));
+  }
+  return pushLifecycleUpdate(socket, workspaceId, docId, updateBase64, 'create');
+}
+
+export async function applyWorkspaceDocLifecycle(
+  socket: WorkspaceSocket, workspaceId: string, docId: string, lifecycle: 'trash' | 'restore' | 'delete',
+): Promise<{ timestamp: number; deletedDocIds?: string[] }> {
+  assertLifecycleWritable(socket);
+  const doc = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+  if (!doc || docId === workspaceId) {
+    throw new ToolFailure('AFFiNE did not confirm a physical document ID for this operation.', 'document_not_found');
+  }
+  const alreadyApplied = (lifecycle === 'trash' && doc.lifecycle === 'trashed') ||
+    (lifecycle === 'restore' && doc.lifecycle === null);
+  if (alreadyApplied) {
+    return { timestamp: doc.lifecycleChangedAt ?? doc.timestamp };
+  }
+  try {
+    return await emitWithAck(socket, 'space:doc-lifecycle', {
+      spaceType: 'workspace', spaceId: workspaceId, docId, lifecycle,
+      // Guard the physical target. AFFiNE rejects a conflicting alias unless already tombstoned.
+      ...(lifecycle === 'delete' ? { physicalDocId: docId } : {}),
+    }, ack => {
+      const error = ackErrorMessage(ack, 'AFFiNE rejected the document lifecycle operation.');
+      if (error) throw new Error(error);
+      const { timestamp, deletedDocIds } = ack?.data ?? {};
+      if (!isPositiveTimestamp(timestamp) || (lifecycle === 'delete' &&
+        (!Array.isArray(deletedDocIds) || deletedDocIds.length !== 1 || deletedDocIds[0] !== docId))) {
+        throw uncertainWriteAcknowledgement(docId);
+      }
+      return { timestamp, ...(lifecycle === 'delete' ? { deletedDocIds } : {}) };
+    });
+  } catch (error) {
+    if (error instanceof SocketAckTimeout || error instanceof SocketAckDisconnected) {
+      throw uncertainWriteAcknowledgement(docId);
+    }
+    throw error;
   }
 }
 
@@ -602,6 +809,12 @@ export async function pushPageDocUpdate(
   const mutation = activeDocumentMutation(workspaceId);
   const trackedPageWrite = mutation !== undefined && mutation.docId === docId && docId !== workspaceId;
   const requireAcknowledgement = options.requireAcknowledgement === true || trackedPageWrite;
+  if (usesWorkspaceLifecycle(socket)) {
+    const timestamp = await pushLifecycleUpdate(socket, workspaceId, docId, updateBase64, 'update');
+    // Protocol 2 stores the document clock on the server; do not mirror its timestamp into the legacy Yjs root.
+    if (trackedPageWrite) mutation.recordUpdate(updateBase64);
+    return timestamp;
+  }
   const timestamp = await pushDocUpdateRaw(socket, workspaceId, docId, updateBase64, requireAcknowledgement);
   if (trackedPageWrite) mutation.recordUpdate(updateBase64);
   if (docId !== workspaceId && updateHasChanges(updateBase64)) {

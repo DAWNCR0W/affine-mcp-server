@@ -1,3 +1,8 @@
+import type { ServerConfig } from "./config.js";
+import { createAccessPolicy } from "./accessPolicy.js";
+import { nativeMode } from "./nativeMcp.js";
+import { createToolFilterEnvironment } from "./oauthServicePolicy.js";
+
 export const ALL_TOOLS = [
   "add_database_column",
   "add_database_row",
@@ -79,6 +84,9 @@ export const ALL_TOOLS = [
   "move_block",
   "move_doc",
   "move_organize_node",
+  "native_capabilities",
+  "native_read_document",
+  "native_search",
   "publish_doc",
   "read_all_notifications",
   "read_database_cells",
@@ -93,6 +101,7 @@ export const ALL_TOOLS = [
   "restore_doc",
   "revoke_doc",
   "search_docs",
+  "search_workspace",
   "set_doc_journal",
   "set_doc_property",
   "set_mindmap_layout",
@@ -126,7 +135,7 @@ export const ALL_TOOLS = [
 ] as const;
 
 export type ToolName = typeof ALL_TOOLS[number];
-export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring";
+export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring" | keyof typeof FOCUSED_PROFILES;
 type ToolAnnotations = {
   readOnlyHint: boolean;
   destructiveHint: boolean;
@@ -259,6 +268,10 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
   update_workspace: ["workspaces", "workspaces.write", "admin", "write"],
   upload_blob: ["blobs", "blobs.write", "write"],
   get_blob: ["blobs", "blobs.read", "read"],
+  native_capabilities: ["native", "read"],
+  native_read_document: ["native", "docs", "docs.read", "read"],
+  native_search: ["native", "docs", "docs.read", "read"],
+  search_workspace: ["docs", "docs.read", "read"],
 };
 
 const READ_ONLY_TOOLS = new Set<ToolName>([
@@ -298,6 +311,10 @@ const READ_ONLY_TOOLS = new Set<ToolName>([
   "read_doc",
   "search_docs",
   "sign_in",
+  "native_capabilities",
+  "native_read_document",
+  "native_search",
+  "search_workspace",
 ]);
 
 const CORE_TOOLS = new Set<ToolName>([
@@ -365,7 +382,49 @@ const IDEMPOTENT_WRITE_TOOLS = new Set<ToolName>([
   "trash_doc",
 ]);
 
-const KNOWN_PROFILES = new Set<ToolProfile>(["full", "compact", "read_only", "core", "authoring"]);
+const FOCUSED_PROFILES = {
+  essentials: [
+    "get_capabilities", "list_docs", "search_workspace", "search_docs",
+    "read_doc", "get_doc_revision", "create_doc_from_markdown", "append_markdown",
+    "find_blocks", "update_blocks", "export_doc_markdown",
+  ],
+  knowledge: [
+    "get_capabilities", "list_docs", "search_workspace", "search_docs",
+    "read_doc", "find_blocks", "get_doc_revision", "read_database_cells",
+    "get_edgeless_canvas", "export_doc_markdown", "list_comments", "native_capabilities",
+    "native_read_document", "native_search",
+  ],
+  project: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "find_blocks", "get_doc_revision", "compose_database_from_intent", "read_database_cells",
+    "read_database_columns", "add_database_rows", "update_database_rows", "add_database_column",
+    "add_database_view", "update_database_view", "list_tags", "add_tag_to_doc",
+    "list_comments", "create_comment",
+  ],
+  canvas: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "get_doc_revision", "create_doc", "get_edgeless_canvas", "list_surface_elements",
+    "add_surface_elements", "update_surface_elements", "update_frame_children", "get_mindmap",
+    "create_mindmap", "add_mindmap_node", "update_mindmap_node", "reparent_mindmap_node",
+    "set_mindmap_layout", "set_mindmap_style", "set_mindmap_lock",
+  ],
+  automation: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "find_blocks", "get_doc_revision", "create_doc_from_markdown", "append_markdown",
+    "update_blocks", "export_doc_markdown", "compose_database_from_intent", "read_database_cells",
+    "read_database_columns", "add_database_rows", "update_database_rows",
+  ],
+  migration: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "get_doc_revision", "create_doc_from_markdown", "export_with_fidelity_report", "analyze_doc_fidelity",
+    "export_doc_markdown", "get_blob", "upload_blob", "list_workspace_tree",
+  ],
+} as const satisfies Record<string, readonly ToolName[]>;
+
+const KNOWN_PROFILES = new Set<ToolProfile>([
+  "full", "compact", "read_only", "core", "authoring",
+  ...Object.keys(FOCUSED_PROFILES) as (keyof typeof FOCUSED_PROFILES)[],
+]);
 const KNOWN_TOOLS = new Set<string>(ALL_TOOLS);
 const KNOWN_GROUPS = new Set<string>(Object.values(TOOL_GROUPS).flat());
 
@@ -417,6 +476,9 @@ function profileAllowsTool(profile: ToolProfile, toolName: ToolName): boolean {
   }
   if (profile === "core") {
     return CORE_TOOLS.has(toolName);
+  }
+  if (profile !== "authoring") {
+    return (FOCUSED_PROFILES[profile] as readonly ToolName[]).includes(toolName);
   }
   const groups = TOOL_GROUPS[toolName];
   return !groups.some(group => AUTHORING_EXCLUDED_GROUPS.has(group));
@@ -483,6 +545,29 @@ export function createToolFilter(env: NodeJS.ProcessEnv = process.env) {
     enabledWriteTools,
     totalToolCount: ALL_TOOLS.length,
     isEnabled,
+  };
+}
+
+/** Apply deployment limits once, then intersect the result with each verified caller. */
+export function createEffectiveToolFilter(config: ServerConfig, env: NodeJS.ProcessEnv = process.env) {
+  const mode = config.mcpMode ?? nativeMode(env);
+  const environment = createToolFilterEnvironment(config.authMode, {
+    ...env, AFFINE_TOOL_PROFILE: env.AFFINE_TOOL_PROFILE?.trim() || config.toolProfile,
+  });
+  const filter = createToolFilter(environment);
+  const accessPolicy = createAccessPolicy(env, config.defaultWorkspaceId);
+  function isEnabled(name: string) {
+    if (!filter.isEnabled(name) || !accessPolicy.isVisible(name)) return false;
+    const native = TOOL_GROUPS[name as ToolName].includes("native");
+    return mode === "hybrid" || native === (mode === "native");
+  }
+  const enabledTools = filter.enabledTools.filter(isEnabled);
+  if (mode === "native" && !enabledTools.length) {
+    throw new Error("No official tools enabled. Select the knowledge profile and check the access policy.");
+  }
+  return {
+    ...filter, mode, accessPolicy, isEnabled, enabledTools,
+    enabledWriteTools: filter.enabledWriteTools.filter(isEnabled),
   };
 }
 

@@ -20,14 +20,17 @@ import { registerIconTools } from "./tools/icons.js";
 import { runCli } from "./cli.js";
 import { startHttpMcpServer } from "./sse.js";
 import { existsSync } from "fs";
-import { createToolFilter, toolAnnotationsFor } from "./toolSurface.js";
+import { registerNativeTools } from "./tools/native.js";
+import { registerSearchTools } from "./tools/search.js";
+import { resolveNativeMcpConfig } from "./nativeMcp.js";
+import type { AccessPolicy } from "./callerPolicy.js";
+import { createEffectiveToolFilter, toolAnnotationsFor } from "./toolSurface.js";
 import { toolOutputSchemaFor } from "./toolOutputSchemas.js";
 import { coordinateTool } from "./toolCoordination.js";
 import { stripSchemaDialect, withToolErrors } from "./util/mcp.js";
 import { resolveConfiguredAuth } from "./util/configuredAuth.js";
 import {
   assertOAuthServiceWritePolicy,
-  createToolFilterEnvironment,
 } from "./oauthServicePolicy.js";
 
 // CLI commands: affine-mcp login|status|logout|version
@@ -68,10 +71,18 @@ const useHttpTransport = config.transportMode === "http";
 // OAuth callers share one AFFiNE service credential. Default that deployment
 // model to read-only unless operators explicitly enable both a write-capable
 // profile and the service-write acknowledgement.
-const toolFilterEnvironment = createToolFilterEnvironment(config.authMode, process.env);
-
-// Tool filtering is parsed once at module load (not per-session in HTTP mode).
-const toolFilter = createToolFilter(toolFilterEnvironment);
+const toolFilter = createEffectiveToolFilter(config);
+const nativeOnly = toolFilter.mode === "native";
+const nativeDefaults = {
+  baseUrl: config.baseUrl,
+  workspaceId: config.defaultWorkspaceId,
+  token: config.nativeMcpToken,
+  allowInsecureHttp: config.allowInsecureHttp,
+};
+if (toolFilter.mode !== "extended") resolveNativeMcpConfig(nativeDefaults);
+if (!useHttpTransport && process.env.AFFINE_CALLER_POLICIES_JSON !== undefined) {
+  throw new Error("AFFINE_CALLER_POLICIES_JSON requires HTTP OAuth caller authentication.");
+}
 const blobDownloadConfig = loadBlobDownloadConfig(process.env, {
   profile: toolFilter.profile,
   disabledGroups: toolFilter.disabledGroups,
@@ -101,7 +112,7 @@ const authSession = new AuthSession({
   headers: configuredAuth.headers,
 });
 
-if (config.authMode === "oauth" && !authSession.hasConfiguredAuth) {
+if (!nativeOnly && config.authMode === "oauth" && !authSession.hasConfiguredAuth) {
   throw new Error(
     "AFFINE_MCP_AUTH_MODE=oauth requires AFFiNE backend service credentials. " +
     "Set AFFINE_EMAIL and AFFINE_PASSWORD, AFFINE_COOKIE, or a compatible AFFINE_API_TOKEN.",
@@ -112,14 +123,14 @@ if (config.authMode === "oauth" && !authSession.hasConfiguredAuth) {
 config.email = undefined;
 config.password = undefined;
 
-if (loginMode === "async" && authSession.requiresLogin) {
+if (!nativeOnly && loginMode === "async" && authSession.requiresLogin) {
   authSession.start();
 }
 
 // Startup diagnostics (visible in Claude Code MCP server logs via stderr)
 console.error(`[affine-mcp] Config: ${CONFIG_FILE} (${existsSync(CONFIG_FILE) ? 'found' : 'missing'})`);
 console.error(`[affine-mcp] Endpoint: ${config.graphqlEndpoint}`);
-const authSource = authSession.hasConfiguredAuth ? authSession.source : "not configured";
+const authSource = nativeOnly ? "workspace MCP key" : authSession.hasConfiguredAuth ? authSession.source : "not configured";
 console.error(`[affine-mcp] Auth: ${authSource}`);
 if (authSource === "not configured") {
   console.error("[affine-mcp] WARNING: No authentication configured. Some operations may fail.");
@@ -145,7 +156,8 @@ if (
   );
 }
 
-async function buildServer(beginToolCall?: () => () => void) {
+async function buildServer(beginToolCall?: () => () => void, callerPolicy?: AccessPolicy) {
+  const enabledTools = toolFilter.enabledTools.filter(name => !callerPolicy || callerPolicy.isVisible(name));
   const server = new McpServer(
     { name: "affine-mcp", version: VERSION },
     { maxToolInputElements: 20_000 },
@@ -169,12 +181,16 @@ async function buildServer(beginToolCall?: () => () => void) {
     throw new Error(`${message} Refusing to start because the canonical tool surface cannot be enforced.`);
   } else {
     (server as any).registerTool = (name: string, options: any, handler: any) => {
-      if (!toolFilter.isEnabled(name)) return;
+      if (!toolFilter.isEnabled(name) || (callerPolicy && !callerPolicy.isVisible(name))) return;
       const outputSchema = options?.outputSchema ?? toolOutputSchemaFor(name);
       const coordinated = coordinateTool(name, options?.inputSchema || {}, handler, {
         gql, endpoint: config.graphqlEndpoint, workspaceId: config.defaultWorkspaceId,
       });
-      const handleTool = withToolErrors(coordinated.handler, {
+      const handleTool = withToolErrors(async (args: Record<string, unknown>, extra: any) => {
+        toolFilter.accessPolicy.assertAllowed(name, args);
+        callerPolicy?.assertAllowed(name, args);
+        return coordinated.handler(args, extra);
+      }, {
         toolName: name,
         authMode: config.authMode,
         readOnly: Boolean(toolAnnotationsFor(name).readOnlyHint),
@@ -201,14 +217,16 @@ async function buildServer(beginToolCall?: () => () => void) {
     };
   }
   console.error(`[affine-mcp] Tool profile: ${toolFilter.profile}`);
-  console.error(`[affine-mcp] Disabled groups: ${toolFilterEnvironment.AFFINE_DISABLED_GROUPS || "(none)"}`);
-  console.error(`[affine-mcp] Disabled tools: ${toolFilterEnvironment.AFFINE_DISABLED_TOOLS || "(none)"}`);
-  console.error(`[affine-mcp] Enabled tools: ${toolFilter.enabledTools.length}/${toolFilter.totalToolCount}`);
+  console.error(`[affine-mcp] Disabled groups: ${[...toolFilter.disabledGroups].join(",") || "(none)"}`);
+  console.error(`[affine-mcp] Disabled tools: ${[...toolFilter.disabledTools].join(",") || "(none)"}`);
+  console.error(`[affine-mcp] Enabled tools: ${enabledTools.length}/${toolFilter.totalToolCount}`);
 
+  if (toolFilter.mode !== "extended") registerNativeTools(server, gql, nativeDefaults);
+  registerSearchTools(server, gql, { workspaceId: config.defaultWorkspaceId });
   registerWorkspaceTools(server, gql);
   registerDocTools(server, gql, {
     workspaceId: config.defaultWorkspaceId,
-    toolSurface: { profile: toolFilter.profile, enabledTools: toolFilter.enabledTools },
+    toolSurface: { profile: toolFilter.profile, enabledTools },
   });
   registerCommentTools(server, gql, { workspaceId: config.defaultWorkspaceId });
   registerHistoryTools(server, gql, { workspaceId: config.defaultWorkspaceId });
@@ -231,7 +249,7 @@ async function buildServer(beginToolCall?: () => () => void) {
 }
 
 async function start() {
-  if (loginMode === "sync" && authSession.requiresLogin) {
+  if (!nativeOnly && loginMode === "sync" && authSession.requiresLogin) {
     await authSession.ready();
   }
 

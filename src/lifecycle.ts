@@ -1,0 +1,141 @@
+import * as Y from "yjs";
+import {
+  applyWorkspaceDocLifecycle,
+  assertLifecycleWritable,
+  getWorkspaceLifecycleDoc,
+  loadDoc,
+  loadDocForLifecycleVerification,
+  pushProtocol2NewDocument,
+  type WorkspaceSocket,
+} from "./ws.js";
+import { receipt, toolError, ToolFailure } from "./util/mcp.js";
+import { DocumentCreationError } from "./util/mutationSafety.js";
+
+export async function createLifecycleDocument(
+  socket: WorkspaceSocket,
+  workspaceId: string,
+  docId: string,
+  title: string,
+  update: Uint8Array,
+): Promise<void> {
+  assertLifecycleWritable(socket);
+  let cause: unknown;
+  try {
+    await pushProtocol2NewDocument(socket, workspaceId, docId, Buffer.from(update).toString("base64"));
+  } catch (error) {
+    if (error instanceof ToolFailure && error.code !== "write_ack_uncertain") throw error;
+    cause = error;
+  }
+
+  // An uncertain response may follow a successful create. Match the initial
+  // Yjs clocks so an unrelated document with the same ID cannot prove success.
+  let contentPersisted: boolean | null = null;
+  let metadataPersisted: boolean | null = null;
+  try {
+    const document = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+    metadataPersisted = document?.lifecycle === null;
+    if (metadataPersisted) {
+      const snapshot = await loadDoc(socket, workspaceId, docId);
+      if (snapshot.notFound) contentPersisted = false;
+      if (typeof snapshot.missing === "string") {
+        const expected = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(update));
+        const actual = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Buffer.from(snapshot.missing, "base64")));
+        contentPersisted = expected.size > 0 &&
+          [...expected].every(([clientId, clock]) => (actual.get(clientId) ?? 0) >= clock);
+      }
+    }
+  } catch (error) {
+    cause ??= error;
+  }
+  if (metadataPersisted === true && contentPersisted === true) return;
+  throw new DocumentCreationError({
+    workspaceId, docId, title, contentPersisted, metadataPersisted,
+    stage: contentPersisted === true ? "metadata" : "content",
+    cause: cause ?? "AFFiNE did not confirm the initial content and active lifecycle registration",
+  });
+}
+
+export async function setLifecycleDocumentTrashState(
+  socket: WorkspaceSocket,
+  workspaceId: string,
+  docId: string,
+  inTrash: boolean,
+) {
+  assertLifecycleWritable(socket);
+  const before = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+  if (!before) {
+    throw new ToolFailure("AFFiNE did not confirm a physical document ID for this operation.", "document_not_found");
+  }
+  const previouslyInTrash = before.lifecycle === "trashed";
+  const changed = previouslyInTrash !== inTrash;
+  let after = before;
+  if (changed) {
+    await applyWorkspaceDocLifecycle(socket, workspaceId, docId, inTrash ? "trash" : "restore");
+    const observed = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+    if (!observed || observed.lifecycle !== (inTrash ? "trashed" : null)) {
+      throw new ToolFailure("AFFiNE did not confirm the requested trash state.", "doc_lifecycle_unconfirmed");
+    }
+    after = observed;
+  }
+  if (inTrash && after.lifecycleChangedAt === null) {
+    throw new ToolFailure("AFFiNE did not confirm the document trash timestamp.", "doc_lifecycle_unconfirmed");
+  }
+  return receipt(inTrash ? "doc.trash" : "doc.restore", {
+    status: inTrash ? changed ? "trashed" : "already_trashed" : changed ? "restored" : "already_active",
+    workspaceId, docId, title: null, changed, previouslyInTrash, inTrash,
+    trashDate: inTrash ? after.lifecycleChangedAt : null,
+    readBackVerified: true,
+  });
+}
+
+export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspaceId: string, docId: string) {
+  assertLifecycleWritable(socket);
+  const before = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+  const beforeContent = before
+    ? await loadDoc(socket, workspaceId, docId)
+    : await loadDoc(socket, workspaceId, docId).catch(() => undefined);
+  if (!before && beforeContent?.notFound !== true) {
+    throw new ToolFailure("AFFiNE did not confirm a physical document ID for deletion.", "document_not_found");
+  }
+  if (!before) {
+    return receipt("doc.delete", {
+      status: "already_absent", workspaceId, docId, deleted: false, alreadyAbsent: true,
+      metadataExisted: false, metadataRemoved: false, contentExisted: false,
+      contentDeleted: false, contentDeleteAcknowledged: false, contentAbsenceVerified: true, revision: null,
+    });
+  }
+  if (typeof beforeContent?.missing !== "string") {
+    throw new ToolFailure("AFFiNE did not confirm the document content before deletion.", "doc_content_state_unconfirmed");
+  }
+
+  let acknowledged = false;
+  try {
+    const acknowledgement = await applyWorkspaceDocLifecycle(socket, workspaceId, docId, "delete");
+    acknowledged = acknowledgement.deletedDocIds?.length === 1 && acknowledgement.deletedDocIds[0] === docId;
+    const remaining = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+    // The native delete transaction confirms physical storage purging. A
+    // tombstoned document may refuse a new subscription; a readable snapshot,
+    // however, would contradict deletion and must prevent a success receipt.
+    const snapshot = await loadDocForLifecycleVerification(socket, workspaceId, docId).catch(() => undefined);
+    if (acknowledged && !remaining &&
+        typeof snapshot?.missing !== "string" && typeof snapshot?.state !== "string") {
+      return receipt("doc.delete", {
+        status: "deleted", workspaceId, docId, deleted: true, alreadyAbsent: false,
+        metadataExisted: true, metadataRemoved: true, contentExisted: true,
+        contentDeleted: true, contentDeleteAcknowledged: true, contentAbsenceVerified: true, revision: null,
+      });
+    }
+    throw new ToolFailure("AFFiNE did not confirm physical content deletion in its lifecycle state.", "doc_lifecycle_unconfirmed");
+  } catch (error) {
+    return toolError(error, {
+      code: "doc_content_delete_failed",
+      retryable: false,
+      data: {
+        kind: "doc.delete", status: acknowledged ? "partial" : "failed", workspaceId, docId,
+        deleted: false, alreadyAbsent: false, metadataExisted: true, metadataRemoved: false,
+        contentExisted: true, contentDeleted: false, contentDeleteAcknowledged: acknowledged,
+        contentAbsenceVerified: false,
+      },
+    });
+  }
+}

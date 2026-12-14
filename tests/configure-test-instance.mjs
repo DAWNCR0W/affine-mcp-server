@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { isDeepStrictEqual } from 'node:util';
-import './require-destructive-test-safety.mjs';
+import { destructiveTestTarget } from './require-destructive-test-safety.mjs';
 import { acquireCredentials } from './acquire-credentials.mjs';
 
 const baseUrl = process.env.AFFINE_BASE_URL;
@@ -42,6 +42,19 @@ const auth = appConfig?.auth;
 const updates = [{ module: 'throttle', key: 'enabled', value: false }];
 if (typeof appConfig?.throttle?.enabled !== 'boolean') {
   throw new Error('AFFiNE did not expose the expected throttle configuration');
+}
+
+if (process.env.AFFINE_E2E_OFFICIAL_MCP === '1') {
+  const target = new URL(destructiveTestTarget.target);
+  if (!destructiveTestTarget.loopback || target.port !== process.env.PORT
+    || target.protocol !== 'http:' || target.pathname !== '/') {
+    throw new Error('The official MCP test can only enable Copilot on its isolated Compose instance');
+  }
+  if (typeof appConfig?.copilot?.enabled === 'boolean') {
+    updates.push({ module: 'copilot', key: 'enabled', value: true });
+  } else {
+    console.log('[test-instance] This AFFiNE build does not expose the Copilot feature flag');
+  }
 }
 
 if (Number.isFinite(auth?.newAccountActionDelay)) {

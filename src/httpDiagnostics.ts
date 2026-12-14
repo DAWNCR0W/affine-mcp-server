@@ -1,3 +1,4 @@
+import { createNativeMcpClient } from "./nativeMcp.js";
 import type express from "express";
 import type { NextFunction, Request, Response } from "express";
 import { fetch } from "undici";
@@ -78,13 +79,26 @@ export function registerHttpDiagnosticsRoutes(
       }
     }
 
+    let component = "affine-graphql";
     try {
-      await probeAffineGraphql(config);
+      const native = config.mcpMode === "native" || config.mcpMode === "hybrid";
+      if (config.mcpMode !== "native") await probeAffineGraphql(config);
+      if (native) {
+        component = "affine-mcp";
+        const discovered = await createNativeMcpClient({
+          baseUrl: config.baseUrl,
+          workspaceId: config.defaultWorkspaceId,
+          token: config.nativeMcpToken,
+          allowInsecureHttp: config.allowInsecureHttp,
+          timeoutMs: READINESS_TIMEOUT_MS,
+        }).discover();
+        if (!discovered.tools.length) throw new Error("Official AFFiNE MCP reported no supported tools.");
+      }
       res.json({
         status: "ok",
         authMode: config.authMode,
-        upstream: "affine-graphql",
-        graphqlPath: config.graphqlPath,
+        upstream: native ? (config.mcpMode === "native" ? "affine-mcp" : "affine-hybrid") : "affine-graphql",
+        ...(config.mcpMode === "native" ? {} : { graphqlPath: config.graphqlPath }),
         ...(oauthReadiness && authState.oauthConfig
           ? {
               issuer: oauthReadiness.issuer,
@@ -98,7 +112,7 @@ export function registerHttpDiagnosticsRoutes(
       res.status(503).json({
         status: "not_ready",
         authMode: config.authMode,
-        component: "affine-graphql",
+        component,
         error: message,
       });
     }

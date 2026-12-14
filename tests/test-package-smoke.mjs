@@ -121,7 +121,10 @@ async function verifyServerSurface(installedDirectory, installedManifest) {
     command: process.execPath,
     args: [entryPoint],
     cwd: temporaryDirectory,
-    env: serverEnvironment,
+    env: {
+      ...serverEnvironment, AFFINE_MCP_MODE: "hybrid", AFFINE_WORKSPACE_ID: "fixture",
+      AFFINE_NATIVE_MCP_TOKEN: "aff_mcp_v1.fixture.smoke",
+    },
     stderr: "pipe",
   });
 
@@ -157,6 +160,9 @@ async function verifyProxySurface(installedDirectory, installedManifest) {
     cwd: temporaryDirectory,
     env: {
       ...serverEnvironment,
+      AFFINE_MCP_MODE: "hybrid",
+      AFFINE_WORKSPACE_ID: "fixture",
+      AFFINE_NATIVE_MCP_TOKEN: "aff_mcp_v1.fixture.smoke",
       MCP_TRANSPORT: "http",
       PORT: String(port),
       AFFINE_MCP_HTTP_HOST: "127.0.0.1",

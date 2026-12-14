@@ -155,7 +155,14 @@ These controls are environment-only and are not read from the saved config file.
 
 | Variable | Purpose |
 | --- | --- |
-| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `compact`, `read_only`, `core`, `authoring`) |
+| `AFFINE_TOOL_PROFILE` | Override the [setup](setup.md) profile. Choose full, compact, read_only, core, authoring, essentials, knowledge, project, canvas, automation, or migration. |
+| `AFFINE_MCP_MODE` | Select extended (default), native, or hybrid. See [official MCP integration](native-mcp.md). |
+| `AFFINE_NATIVE_MCP_TOKEN` | Separate workspace credential used only with the official endpoint. |
+| `AFFINE_ALLOWED_WORKSPACES` | Optional comma-separated workspace IDs. See [access policy](access-policy.md). |
+| `AFFINE_ALLOWED_DOCUMENTS` | Comma-separated workspaceId/docId pairs. Hides unscoped operations. |
+| `AFFINE_ALLOWED_TOOLS` | Comma-separated tool names, further restricted by profile and denied groups. |
+| `AFFINE_CALLER_POLICIES_JSON` | Optional [per-subject restrictions](caller-policies.md) for verified HTTP OAuth callers. |
+| `AFFINE_WS_PROTOCOL_2_WRITES` | Opt in to verified lifecycle writes on a compatible deployment. |
 | `AFFINE_DISABLED_GROUPS` | Environment-only comma-separated tool groups to disable |
 | `AFFINE_DISABLED_TOOLS` | Environment-only exact canonical tool names to disable |
 
@@ -203,7 +210,7 @@ These controls are environment-only and are not read from the saved config file.
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `AFFINE_WS_JOIN_MODE` | No | `auto` | Environment-only `auto`, `legacy`, or `batch`. Auto uses batch for `0.27.5-beta.3` and later beta releases, stable `0.27.5+`, and date-form canaries from `2026.11.25` onward. Older `0.27.5` prereleases fail with `sync_version_unsupported`. Date-form canaries before `2026.9.8` use legacy; intermediate dates and missing, invalid, or unreachable metadata fall back to legacy with an override hint on timeout. Force batch only for a known beta.3-compatible server when a proxy hides `/info`. |
-| `AFFINE_WS_PROTOCOL_VERSION` | No | `1` | Environment-only batch sync protocol `1` or `2`. Protocol 1 matches the 0.27.5-beta.3 web client and requires an inactive workspace lifecycle. Protocol 2 requires lifecycle activation and supports reads only here; all mutating tools, pushes, and document deletion fail before local or remote mutation. No migration is activated automatically. |
+| `AFFINE_WS_PROTOCOL_VERSION` | No | `1` | Environment-only batch sync protocol `1` or `2`. Protocol 1 matches the 0.27.5-beta.3 web client and requires an inactive workspace lifecycle. Protocol 2 requires lifecycle activation. It defaults to read-only. See [verified lifecycle writes](protocol2.md) for explicit opt-in and version requirements. No migration is activated automatically. |
 | `AFFINE_WS_CLIENT_VERSION` | No | `AFFINE_CLIENT_VERSION` (else batch `0.27.5`, legacy `0.26.0`) | Environment-only AFFiNE web-client version sent on join. This overrides `AFFINE_CLIENT_VERSION`; batch servers require `>=0.27.5-0`. Raising the version alone does not change the join mode. |
 | `AFFINE_WS_INFO_TIMEOUT_MS` | No | `2000` | Environment-only milliseconds allowed for one `/info` compatibility probe, including its response body. A probe that runs out of time counts as unavailable metadata and selects legacy. |
 | `AFFINE_WS_CONNECT_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket connection, after optional discovery (at most `AFFINE_WS_INFO_TIMEOUT_MS`) |

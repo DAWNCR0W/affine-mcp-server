@@ -184,10 +184,10 @@ the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-br
 | MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
 Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
-0.27.5-beta.3. CI runs the end-to-end suite against the AFFiNE `stable` image
+0.27.5-beta.3. CI runs the end-to-end suite against the pinned AFFiNE `0.27.4` image
 and `0.27.5-beta.6` and records the resolved versions. Lifecycle-enabled
-workspaces require the protocol-2 override for reads. Selecting protocol 2
-rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
+workspaces require the protocol-2 override. Writes require a separate
+[explicit opt-in on verified servers](docs/protocol2.md). [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
 ## Tool Surface
 
@@ -219,6 +219,8 @@ images. Markdown cannot restore attachment blocks or their metadata from links.
 | `compact` | Full permissions with five single-item tools hidden in favor of batch calls. |
 
 For clients with a small context window, start with `AFFINE_TOOL_PROFILE=core`.
+For a smaller tool list, use `affine-mcp setup` and choose `essentials`, `knowledge`, `project`, `canvas`, `automation`, or `migration`. See [guided setup](docs/setup.md). [Workspace search](docs/workspace-search.md) works with an index or an explicit list of documents. [Official MCP integration](docs/native-mcp.md) uses a separate workspace key. [Access policies](docs/access-policy.md) restrict what each server can expose.
+
 Use `read_only` for inspection and export. The `compact` profile keeps write access.
 
 Set `AFFINE_TOOL_PROFILE` and limit individual operations further with

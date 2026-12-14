@@ -18,10 +18,10 @@ import {
 import { loginWithPassword } from "./auth.js";
 import { probeOAuthReadiness, validateOAuthConfig } from "./oauth.js";
 import { isAffineCloudUrl, parseBooleanFlag } from "./networkSecurity.js";
-import { connectWorkspaceSocket, wsUrlFromGraphQLEndpoint, type WorkspaceSocket } from "./ws.js";
+import { connectWorkspaceSocket, getWorkspaceSyncStatus, wsUrlFromGraphQLEndpoint, type WorkspaceSocket } from "./ws.js";
 import { readWorkspaceProfile } from "./workspaceProfile.js";
-import { createToolFilter } from "./toolSurface.js";
-import { assertOAuthServiceWritePolicy, createToolFilterEnvironment } from "./oauthServicePolicy.js";
+import { createEffectiveToolFilter } from "./toolSurface.js";
+import { assertOAuthServiceWritePolicy } from "./oauthServicePolicy.js";
 import {
   hasAuthenticationHeader,
   resolveConfiguredAuth,
@@ -31,6 +31,7 @@ import {
 } from "./util/configuredAuth.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
+import { createNativeMcpClient } from "./nativeMcp.js";
 
 const CLI_FETCH_TIMEOUT_MS = 30_000;
 
@@ -63,6 +64,7 @@ type WorkspaceRecord = {
   avatar?: string | null;
   profileStatus?: "available" | "unavailable" | "skipped";
   profileError?: { code: string; detail: string };
+  syncStatus?: ReturnType<typeof getWorkspaceSyncStatus>;
 };
 
 type WorkspaceDiscovery = {
@@ -583,6 +585,7 @@ async function discoverWorkspaces(
           name: profile.name || workspace.name || null,
           avatar: profile.avatar || workspace.avatar || null,
           profileStatus: "available",
+          ...(profileWorkspaceId && { syncStatus: getWorkspaceSyncStatus(socket) }),
         });
       } catch (error) {
         enriched.push({ ...workspace, profileStatus: "unavailable", profileError: workspaceSyncDiagnostic(error) });
@@ -904,7 +907,9 @@ async function loginWithCookie(
   };
 }
 
-async function login(args: string[]) {
+type LoginSetupSettings = (baseUrl: string, workspaceId: string) => Promise<Record<string, string>>;
+
+async function login(args: string[], setupSettings?: LoginSetupSettings): Promise<boolean> {
   if (args.some((arg) => arg === "--cookie" || arg.startsWith("--cookie="))) {
     throw new CliError(
       "The --cookie option is not accepted because command-line arguments may be visible to other processes. Use --cookie-stdin instead.",
@@ -946,7 +951,7 @@ async function login(args: string[]) {
       const overwrite = await ask("Overwrite? [y/N] ");
       if (!/^[yY]$/.test(overwrite)) {
         console.error("Keeping existing config.");
-        return;
+        return false;
       }
       console.error("");
     } else {
@@ -1065,8 +1070,11 @@ async function login(args: string[]) {
     );
   }
 
+  const setupConfig = await setupSettings?.(baseUrl, result.workspaceId);
   writeConfigFile(stripAuthenticationHeadersFromConfig({
     ...existing,
+    AFFINE_NATIVE_MCP_TOKEN: existing.AFFINE_BASE_URL === baseUrl
+      && existing.AFFINE_WORKSPACE_ID === result.workspaceId ? existing.AFFINE_NATIVE_MCP_TOKEN : "",
     AFFINE_BASE_URL: baseUrl,
     AFFINE_GRAPHQL_PATH: graphqlPath === "/graphql" ? "" : graphqlPath,
     AFFINE_API_TOKEN: result.token || "",
@@ -1074,6 +1082,7 @@ async function login(args: string[]) {
     AFFINE_EMAIL: persistEmailPassword ? result.email! : "",
     AFFINE_PASSWORD: persistEmailPassword ? result.password! : "",
     AFFINE_WORKSPACE_ID: result.workspaceId,
+    ...setupConfig,
   }));
 
   console.error(`\n✓ Saved to ${CONFIG_FILE} (mode 600)`);
@@ -1091,6 +1100,153 @@ async function login(args: string[]) {
   console.error("Generate client setup with 'affine-mcp snippet codex' (or claude/cursor), then apply it.");
   console.error("Restart or reconnect your MCP client so it reloads the saved credentials and workspace.");
   printEnvironmentOverrideWarnings(baseUrl, result.workspaceId);
+  return true;
+}
+
+async function setupChoice<const T extends string>(
+  label: string,
+  choices: readonly T[],
+  provided: string | undefined,
+  useDefaults: boolean,
+): Promise<T> {
+  if (provided !== undefined) {
+    const choice = choices.find(value => value === provided.trim().toLowerCase());
+    if (!choice) throw new CliError(`Choose ${label} from ${choices.join(", ")}.`);
+    return choice;
+  }
+  if (useDefaults) return choices[0];
+  const value = await ask(`${label} (${choices.join(", ")}) [${choices[0]}]: `);
+  return value ? setupChoice(label, choices, value, true) : choices[0];
+}
+
+function nativeFailureHint(error: unknown): string {
+  if (error instanceof ToolFailure) {
+    if (error.code === "native_mcp_auth_required") {
+      return "The native MCP token was rejected or expired. Update AFFINE_NATIVE_MCP_TOKEN or run 'affine-mcp setup --mode native'.";
+    }
+    if (error.code === "native_mcp_access_denied") {
+      return "Check that the native MCP token grants access to AFFINE_WORKSPACE_ID.";
+    }
+  }
+  return "Check that the AFFiNE deployment offers workspace MCP and that the token and workspace match.";
+}
+
+async function verifyNativeSetup(baseUrl: string, workspaceId: string | undefined, token: string | undefined) {
+  if (!workspaceId || !token) throw new CliError("Native MCP requires AFFINE_WORKSPACE_ID and AFFINE_NATIVE_MCP_TOKEN.");
+  try {
+    const allowInsecureHttp = parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
+      process.env.AFFINE_ALLOW_INSECURE_HTTP || loadConfigFile().AFFINE_ALLOW_INSECURE_HTTP);
+    const { tools } = await createNativeMcpClient({ baseUrl, workspaceId, token, allowInsecureHttp }).discover();
+    if (!tools.length) {
+      throw new CliError("The endpoint returned no supported native read or search tools. Check the AFFiNE version and workspace MCP settings.");
+    }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    throw new CliError(nativeFailureHint(error));
+  }
+}
+
+function ensureSetupTarget(baseUrl: string, workspaceId: string, stored: Record<string, string>) {
+  const allowInsecureHttp = parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
+    process.env.AFFINE_ALLOW_INSECURE_HTTP || stored.AFFINE_ALLOW_INSECURE_HTTP);
+  if ((process.env.AFFINE_BASE_URL && validateBaseUrl(process.env.AFFINE_BASE_URL, { allowInsecureHttp }) !== baseUrl)
+    || (process.env.AFFINE_WORKSPACE_ID && process.env.AFFINE_WORKSPACE_ID !== workspaceId)) {
+    throw new CliError("The environment overrides the chosen endpoint or workspace. Update those settings and run setup again.");
+  }
+}
+
+async function setup(args: string[]) {
+  const parsed = [...args];
+  const selectedMode = consumeOption(parsed, "--mode");
+  const selectedProfile = consumeOption(parsed, "--profile");
+  const selectedClient = consumeOption(parsed, "--client");
+  const providedUrl = consumeOption(parsed, "--url");
+  const providedWorkspace = consumeOption(parsed, "--workspace-id");
+  const useEnv = consumeFlags(parsed, "--use-env");
+  const force = consumeFlags(parsed, "--force");
+  if (parsed.length) throw new CliError("Unrecognized setup option. See 'affine-mcp setup --help'.");
+
+  const stored = loadConfigFile();
+  const mode = await setupChoice("Connection mode", ["extended", "native", "hybrid"],
+    selectedMode ?? process.env.AFFINE_MCP_MODE, useEnv);
+  const requestedProfile = selectedProfile ?? process.env.AFFINE_TOOL_PROFILE;
+  const profile = mode === "extended"
+    ? await setupChoice("Tool profile", ["essentials", "knowledge", "project", "canvas", "migration", "automation"],
+      requestedProfile, useEnv)
+    : await setupChoice("Tool profile", ["knowledge", "read_only", "full"], requestedProfile, true);
+  const client = await setupChoice("MCP client", ["codex", "claude", "cursor"],
+    selectedClient, useEnv);
+  if (process.env.AFFINE_MCP_MODE && process.env.AFFINE_MCP_MODE.trim().toLowerCase() !== mode) {
+    throw new CliError("AFFINE_MCP_MODE overrides the chosen mode. Update the environment and run setup again.");
+  }
+  if (process.env.AFFINE_TOOL_PROFILE && process.env.AFFINE_TOOL_PROFILE.trim().toLowerCase() !== profile) {
+    throw new CliError("AFFINE_TOOL_PROFILE overrides the chosen profile. Update the environment and run setup again.");
+  }
+  const settings = { AFFINE_MCP_MODE: mode, SETUP_TOOL_PROFILE: profile };
+
+  if (useEnv) {
+    if (providedUrl || providedWorkspace) {
+      throw new CliError("For --use-env, set AFFINE_BASE_URL and AFFINE_WORKSPACE_ID in the environment or saved config.");
+    }
+    const effective = loadConfig({ mcpMode: mode });
+    if (!effective.defaultWorkspaceId) throw new CliError("Set AFFINE_WORKSPACE_ID before running setup --use-env.");
+    if (mode !== "native") {
+      let discovery: WorkspaceDiscovery;
+      try {
+        const { auth } = await resolveCliAuth(effective);
+        discovery = await discoverWorkspaces(effective.graphqlEndpoint, auth, effective.defaultWorkspaceId);
+      } catch {
+        throw new CliError("Could not verify the configured AFFiNE account. Check authentication with 'affine-mcp doctor'.");
+      }
+      if (!discovery.workspaces.length) throw new CliError("The configured workspace is unavailable to the current account.");
+    }
+    if (mode !== "extended") {
+      await verifyNativeSetup(effective.baseUrl, effective.defaultWorkspaceId, effective.nativeMcpToken);
+    }
+    writeConfigFile({ ...stored, ...settings });
+    console.error("Setup settings saved. Supply the same environment credentials to the MCP client if it starts separately.");
+  } else if (mode === "native") {
+    const defaultUrl = process.env.AFFINE_BASE_URL || stored.AFFINE_BASE_URL || "https://app.affine.pro";
+    const rawUrl = providedUrl || await ask(`AFFiNE URL [${defaultUrl}]: `) || defaultUrl;
+    const baseUrl = validateBaseUrl(rawUrl, {
+      allowInsecureHttp: parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
+        process.env.AFFINE_ALLOW_INSECURE_HTTP || stored.AFFINE_ALLOW_INSECURE_HTTP),
+    });
+    const defaultWorkspace = process.env.AFFINE_WORKSPACE_ID || stored.AFFINE_WORKSPACE_ID || "";
+    const workspaceId = (providedWorkspace || await ask(`Workspace ID [${defaultWorkspace}]: `) || defaultWorkspace).trim();
+    ensureSetupTarget(baseUrl, workspaceId, stored);
+    if (process.env.AFFINE_NATIVE_MCP_TOKEN) {
+      throw new CliError("Use setup --mode native --use-env for an environment token or unset AFFINE_NATIVE_MCP_TOKEN before saving a new one.");
+    }
+    if (fs.existsSync(CONFIG_FILE) && !force && !/^y$/i.test(await ask("Update saved setup? [y/N] "))) return;
+    const token = await ask("Workspace MCP token: ", true);
+    await verifyNativeSetup(baseUrl, workspaceId, token);
+    const next = stored.AFFINE_BASE_URL === baseUrl ? stored : {
+      ...stored, AFFINE_API_TOKEN: "", AFFINE_COOKIE: "", AFFINE_EMAIL: "", AFFINE_PASSWORD: "",
+      AFFINE_HEADERS_JSON: "", AFFINE_GRAPHQL_PATH: "",
+    };
+    writeConfigFile({ ...next, ...settings, AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: workspaceId, AFFINE_NATIVE_MCP_TOKEN: token });
+  } else {
+    const loginArgs = [
+      ...(providedUrl ? ["--url", providedUrl] : []),
+      ...(providedWorkspace ? ["--workspace-id", providedWorkspace] : []),
+      ...(force ? ["--force"] : []),
+    ];
+    const saved = await login(loginArgs, async (baseUrl, workspaceId) => {
+      ensureSetupTarget(baseUrl, workspaceId, stored);
+      if (mode !== "hybrid") return settings;
+      if (process.env.AFFINE_NATIVE_MCP_TOKEN) {
+        throw new CliError("Use setup --mode hybrid --use-env for an environment token or unset AFFINE_NATIVE_MCP_TOKEN before saving a new one.");
+      }
+      const token = await ask("Workspace MCP token: ", true);
+      await verifyNativeSetup(baseUrl, workspaceId, token);
+      return { ...settings, AFFINE_NATIVE_MCP_TOKEN: token };
+    });
+    if (!saved) return;
+  }
+
+  console.error(`Mode: ${mode}, tool profile: ${profile}. Run 'affine-mcp doctor' to verify setup.`);
+  snippet([client]);
 }
 
 async function listWorkspaces(args: string[]) {
@@ -1226,7 +1382,11 @@ async function switchWorkspace(args: string[]) {
       "or set AFFINE_WORKSPACE_ID in the MCP client's environment.",
     );
   }
-  writeConfigFile({ ...stored, AFFINE_WORKSPACE_ID: selected.id });
+  writeConfigFile({
+    ...stored,
+    AFFINE_WORKSPACE_ID: selected.id,
+    AFFINE_NATIVE_MCP_TOKEN: stored.AFFINE_WORKSPACE_ID === selected.id ? stored.AFFINE_NATIVE_MCP_TOKEN : "",
+  });
   if (asJson) {
     console.log(JSON.stringify({
       saved: true,
@@ -1321,7 +1481,7 @@ function logout(args: string[]) {
   }
 
   const stored = loadConfigFile();
-  const credentialKeys = ["AFFINE_API_TOKEN", "AFFINE_COOKIE", "AFFINE_EMAIL", "AFFINE_PASSWORD"];
+  const credentialKeys = ["AFFINE_API_TOKEN", "AFFINE_COOKIE", "AFFINE_EMAIL", "AFFINE_PASSWORD", "AFFINE_NATIVE_MCP_TOKEN"];
   let removed = credentialKeys.some((key) => Boolean(stored[key]));
   for (const key of credentialKeys) delete stored[key];
 
@@ -1412,6 +1572,127 @@ function showConfig(args: string[]) {
   );
 }
 
+type DoctorCheck = { name: string; ok: boolean; detail: string; code?: string };
+
+function doctorAuthFailure(error: unknown, authKind: string): string {
+  if (authKind === "none") {
+    return "Could not configure AFFiNE authentication. Run 'affine-mcp login' or check the configured credentials.";
+  }
+  const message = error instanceof Error ? error.message : "";
+  if (/\b401\b|unauthenticated|session expired|invalid token|authentication required/i.test(message)) {
+    return authKind === "email-password"
+      ? "AFFiNE rejected the saved account credentials. Check the email and password and run 'affine-mcp login' again."
+      : "AFFiNE rejected the credential or session. Run 'affine-mcp login' again, or refresh the credential supplied by the client environment.";
+  }
+  if (/\b403\b|forbidden|access denied|permission denied/i.test(message)) {
+    return "AFFiNE denied access. Check account and workspace permissions.";
+  }
+  return "Could not verify connection and authentication. Check the configured AFFiNE endpoint and credentials.";
+}
+
+async function checkExtendedDoctor(effective: ServerConfig, checks: DoctorCheck[]): Promise<string> {
+  let authKind: string = resolveConfiguredAuth(effective).kind;
+  let doctorAuth: CliAuth | undefined;
+  try {
+    const { auth, authKind: resolvedAuthKind } = await resolveCliAuth(effective);
+    doctorAuth = auth;
+    authKind = resolvedAuthKind;
+    checks.push({
+      name: "auth-configured",
+      ok: true,
+      detail: `Using ${resolvedAuthKind}`,
+    });
+
+    try {
+      const data = await inspectConnection(effective.graphqlEndpoint, auth);
+      checks.push({
+        name: "graphql-auth",
+        ok: true,
+        detail: `${data.userEmail} (${data.workspaceCount} workspace(s))`,
+      });
+    } catch (err: any) {
+      checks.push({
+        name: "graphql-auth",
+        ok: false,
+        detail: doctorAuthFailure(err, resolvedAuthKind),
+      });
+    }
+  } catch (err: any) {
+    checks.push({
+      name: "auth-configured",
+      ok: false,
+      detail: doctorAuthFailure(err, authKind),
+    });
+  }
+
+  if (!effective.defaultWorkspaceId) {
+    checks.push({
+      name: "workspace-membership",
+      ok: true,
+      detail: "Skipped because no default workspace is selected. Run affine-mcp workspaces, then affine-mcp workspace <id>.",
+    });
+    checks.push({
+      name: "realtime-root-read",
+      ok: true,
+      detail: "Skipped because no default workspace is selected.",
+    });
+  } else if (doctorAuth) {
+    try {
+      const discovery = await discoverWorkspaces(effective.graphqlEndpoint, doctorAuth, effective.defaultWorkspaceId);
+      const selected = discovery.workspaces.find(workspace => workspace.id === effective.defaultWorkspaceId);
+      checks.push({
+        name: "workspace-membership",
+        ok: Boolean(selected),
+        detail: selected
+          ? `${workspaceDisplayName(selected)} (${selected.id}) is available to the authenticated account`
+          : `Workspace '${effective.defaultWorkspaceId}' is not available to the authenticated account. Run affine-mcp workspaces.`,
+      });
+      const diagnostic = selected?.profileError;
+      const sync = selected?.syncStatus;
+      checks.push({
+        name: "realtime-root-read",
+        ok: selected?.profileStatus === "available",
+        detail: selected?.profileStatus === "available"
+          ? `Read workspace root metadata for ${workspaceDisplayName(selected)} (${selected.id})`
+          : diagnostic?.detail ?? "Could not read workspace root metadata over realtime. Check the workspace URL, membership, and session, then retry.",
+        ...(diagnostic && { code: diagnostic.code }),
+      });
+      if (sync) {
+        checks.push({
+          name: "realtime-capabilities",
+          ok: true,
+          detail: `${sync.mode} sync${sync.mode === "batch" ? ` protocol ${sync.protocolVersion}` : ""}. ` +
+            (sync.writesSupported ? "Reads and writes enabled by the sync protocol." : "Read-only in the current configuration."),
+        });
+      }
+    } catch (error) {
+      checks.push({
+        name: "workspace-membership",
+        ok: false,
+        detail: doctorAuthFailure(error, authKind),
+      });
+      checks.push({
+        name: "realtime-root-read",
+        ok: false,
+        detail: "Skipped because workspace membership could not be confirmed.",
+      });
+    }
+  } else {
+    checks.push({
+      name: "workspace-membership",
+      ok: false,
+      detail: "Skipped because authentication did not resolve.",
+    });
+    checks.push({
+      name: "realtime-root-read",
+      ok: false,
+      detail: "Skipped because authentication did not resolve.",
+    });
+  }
+
+  return authKind;
+}
+
 async function doctor(args: string[]) {
   const parsedArgs = [...args];
   const asJson = consumeFlags(parsedArgs, "--json");
@@ -1419,7 +1700,7 @@ async function doctor(args: string[]) {
 
   const effective = loadConfig();
   const summary = buildEffectiveConfigSummary(effective);
-  const checks: Array<{ name: string; ok: boolean; detail: string; code?: string }> = [];
+  const checks: DoctorCheck[] = [];
 
   checks.push({
     name: "config-source",
@@ -1449,95 +1730,26 @@ async function doctor(args: string[]) {
     clearTimeout(healthTimer);
   }
 
-  let authKind = "none";
-  let doctorAuth: CliAuth | undefined;
-  try {
-    const { auth, authKind: resolvedAuthKind } = await resolveCliAuth(effective);
-    doctorAuth = auth;
-    authKind = resolvedAuthKind;
-    checks.push({
-      name: "auth-configured",
-      ok: true,
-      detail: `Using ${resolvedAuthKind}`,
-    });
-
+  const mode = effective.mcpMode ?? "extended";
+  checks.push({
+    name: "mcp-mode",
+    ok: true,
+    detail: mode === "native" ? "Native workspace MCP read and search tools only."
+      : mode === "hybrid" ? "Extended MCP tools and native workspace MCP read and search."
+        : "Extended MCP tools.",
+  });
+  const authKind = mode === "native" ? "native-token" : await checkExtendedDoctor(effective, checks);
+  if (mode !== "extended") {
     try {
-      const data = await inspectConnection(effective.graphqlEndpoint, auth);
+      await verifyNativeSetup(effective.baseUrl, effective.defaultWorkspaceId, effective.nativeMcpToken);
       checks.push({
-        name: "graphql-auth",
+        name: "native-mcp",
         ok: true,
-        detail: `${data.userEmail} (${data.workspaceCount} workspace(s))`,
-      });
-    } catch (err: any) {
-      checks.push({
-        name: "graphql-auth",
-        ok: false,
-        detail: err?.message || "GraphQL auth failed",
-      });
-    }
-  } catch (err: any) {
-    checks.push({
-      name: "auth-configured",
-      ok: false,
-      detail: err?.message || "No authentication configured",
-    });
-  }
-
-  if (!effective.defaultWorkspaceId) {
-    checks.push({
-      name: "workspace-membership",
-      ok: true,
-      detail: "Skipped because no default workspace is selected. Run affine-mcp workspaces, then affine-mcp workspace <id>.",
-    });
-    checks.push({
-      name: "realtime-root-read",
-      ok: true,
-      detail: "Skipped because no default workspace is selected.",
-    });
-  } else if (doctorAuth) {
-    try {
-      const discovery = await discoverWorkspaces(effective.graphqlEndpoint, doctorAuth, effective.defaultWorkspaceId);
-      const selected = discovery.workspaces.find(workspace => workspace.id === effective.defaultWorkspaceId);
-      checks.push({
-        name: "workspace-membership",
-        ok: Boolean(selected),
-        detail: selected
-          ? `${workspaceDisplayName(selected)} (${selected.id}) is available to the authenticated account`
-          : `Workspace '${effective.defaultWorkspaceId}' is not available to the authenticated account. Run affine-mcp workspaces.`,
-      });
-      const diagnostic = selected?.profileError;
-      checks.push({
-        name: "realtime-root-read",
-        ok: selected?.profileStatus === "available",
-        detail: selected?.profileStatus === "available"
-          ? `Read workspace root metadata for ${workspaceDisplayName(selected)} (${selected.id})`
-          : diagnostic?.detail ?? "Could not read workspace root metadata over realtime. Check the workspace URL, membership, and session, then retry.",
-        ...(diagnostic && { code: diagnostic.code }),
+        detail: "Workspace MCP endpoint is ready for read or search.",
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      checks.push({
-        name: "workspace-membership",
-        ok: false,
-        detail: message,
-      });
-      checks.push({
-        name: "realtime-root-read",
-        ok: false,
-        detail: "Skipped because workspace membership could not be confirmed.",
-      });
+      checks.push({ name: "native-mcp", ok: false, detail: error instanceof CliError ? error.message : nativeFailureHint(error) });
     }
-  } else {
-    checks.push({
-      name: "workspace-membership",
-      ok: false,
-      detail: "Skipped because authentication did not resolve.",
-    });
-    checks.push({
-      name: "realtime-root-read",
-      ok: false,
-      detail: "Skipped because authentication did not resolve.",
-    });
   }
 
   let filterSummary: {
@@ -1554,7 +1766,7 @@ async function doctor(args: string[]) {
     totalToolCount: null,
   };
   try {
-    const filter = createToolFilter(createToolFilterEnvironment(effective.authMode, process.env));
+    const filter = createEffectiveToolFilter(effective);
     assertOAuthServiceWritePolicy({
       authMode: effective.authMode,
       allowServiceWrites: effective.oauthAllowServiceWrites,
@@ -1659,6 +1871,7 @@ async function doctor(args: string[]) {
       ok,
       config: summary,
       checks,
+      mode,
       authKind,
       filter: filterSummary,
     }, null, 2));
@@ -1670,6 +1883,7 @@ async function doctor(args: string[]) {
   console.log(`Base URL: ${summary.baseUrl}`);
   console.log(`GraphQL endpoint: ${summary.graphqlEndpoint}`);
   console.log(`Auth mode: ${summary.authMode}`);
+  console.log(`MCP mode: ${mode}`);
   console.log(
     `Tool filter: ${filterSummary.profile || "invalid"} ` +
     `(${filterSummary.enabledToolCount ?? "?"}/${filterSummary.totalToolCount ?? "?"} enabled)`,
@@ -1794,10 +2008,15 @@ const COMMANDS: Record<string, CliCommandDefinition> = {
     usage: "affine-mcp help [command]",
     handler: help,
   },
+  setup: {
+    summary: "Guide first-time login, tool profile, and MCP client setup",
+    usage: "affine-mcp setup [--mode extended|native|hybrid] [--profile <name>] [--client codex|claude|cursor] [--url <url>] [--workspace-id <id>] [--use-env] [--force]",
+    handler: setup,
+  },
   login: {
     summary: "Interactive login and config bootstrap",
     usage: "affine-mcp login [--url <url>] [--graphql-path <path>] [--token <token> | --cookie-stdin] [--workspace-id <id>] [--save-credentials] [--force]",
-    handler: login,
+    handler: async args => { await login(args); },
   },
   workspaces: {
     summary: "List account workspaces without changing config",

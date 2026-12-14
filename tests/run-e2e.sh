@@ -6,7 +6,8 @@
 #   3. Build the MCP server
 #   4. Run the manifest-defined release integration suite
 #   5. Run Playwright UI verification (all scenarios)
-#   6. Tear down Docker (on exit)
+#   6. Exercise lifecycle writes on pinned protocol 2 AFFiNE builds
+#   7. Tear down Docker (on exit)
 #
 set -euo pipefail
 
@@ -313,6 +314,22 @@ if (/^\d+\.\d+\.\d+(-[\w.-]+)?$/.test(revision) && compatibility?.split('+')[0] 
 }
 JS
 
+# Native MCP needs the Copilot feature flag. Allow the setup helper to enable
+# it only on the per-run Compose instance, using no provider credentials.
+if node --input-type=module - "$SCRIPT_DIR/live-test-safety.mjs" <<'JS'
+import { pathToFileURL } from 'node:url';
+const { isLoopbackTarget } = await import(pathToFileURL(process.argv[2]));
+const target = new URL(process.env.AFFINE_BASE_URL);
+process.exit(isLoopbackTarget(target.href) && target.protocol === "http:"
+  && target.port === process.env.PORT && target.pathname === "/" ? 0 : 1);
+JS
+then
+  # A caller's environment cannot opt a different instance in.
+  export AFFINE_E2E_OFFICIAL_MCP=1
+else
+  unset AFFINE_E2E_OFFICIAL_MCP
+fi
+
 # Repeated test logins must not exhaust the disposable backend's rate limit.
 echo "=== Configuring isolated AFFiNE test instance ==="
 node "$SCRIPT_DIR/configure-test-instance.mjs"
@@ -333,6 +350,17 @@ echo ""
 echo "=== Running Playwright UI verification ==="
 ensure_affine_ui_ready
 npx playwright test --config "$SCRIPT_DIR/playwright/playwright.config.ts"
+
+# AFFiNE's activation is instance-wide. Run only after all legacy writers
+# (including browser tests) have finished and only on the isolated stack.
+case "$AFFINE_REVISION" in
+  0.27.5-beta.6|2026.12.12-canary.905)
+    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" == "1" ]]; then
+      echo "=== Verifying protocol 2 workspace lifecycle writes ==="
+      AFFINE_E2E_PROTOCOL_2=1 node "$SCRIPT_DIR/test-official-live.mjs"
+    fi
+    ;;
+esac
 
 echo ""
 echo "=== E2E test pipeline completed successfully ==="

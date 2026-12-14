@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { createAccessPolicy } from "../src/accessPolicy.ts";
+
+function rejected(policy, toolName, args) {
+  assert.throws(
+    () => policy.assertAllowed(toolName, args),
+    { code: "access_denied", message: "This operation is outside the configured AFFiNE access policy." },
+    toolName,
+  );
+}
+
+const noPolicy = createAccessPolicy({}, "alpha");
+assert.equal(noPolicy.isVisible("future_tool"), true, "an unscoped deployment keeps the normal tool filters");
+noPolicy.assertAllowed("read_doc", { workspaceId: "beta", docId: "draft" });
+
+for (const name of ["AFFINE_ALLOWED_WORKSPACES", "AFFINE_ALLOWED_DOCUMENTS", "AFFINE_ALLOWED_TOOLS"]) {
+  for (const config of ["", " ", ",", "alpha,", "alpha,,beta"]) {
+    assert.throws(() => createAccessPolicy({ [name]: config }, "alpha"), new RegExp(name));
+  }
+}
+for (const entry of ["../draft", "alpha/alpha", "alpha/db$docProperties", "alpha/x/y", "alpha/%61"]) {
+  assert.throws(() => createAccessPolicy({ AFFINE_ALLOWED_DOCUMENTS: entry }, "alpha"), /AFFINE_ALLOWED_DOCUMENTS/);
+}
+assert.throws(() => createAccessPolicy({ AFFINE_ALLOWED_DOCUMENTS: "draft" }), /AFFINE_ALLOWED_DOCUMENTS/);
+assert.throws(() => createAccessPolicy({
+  AFFINE_ALLOWED_WORKSPACES: "alpha",
+  AFFINE_ALLOWED_DOCUMENTS: "beta/draft",
+}), /AFFINE_ALLOWED_DOCUMENTS/);
+assert.throws(() => createAccessPolicy({ AFFINE_ALLOWED_TOOLS: "future_tool" }), /AFFINE_ALLOWED_TOOLS/);
+
+const toolsOnly = createAccessPolicy({ AFFINE_ALLOWED_TOOLS: " read_doc , get_capabilities, read_doc " });
+assert.equal(toolsOnly.isVisible("read_doc"), true);
+assert.equal(toolsOnly.isVisible("delete_doc"), false);
+assert.equal(toolsOnly.isVisible("future_tool"), false);
+toolsOnly.assertAllowed("read_doc", { workspaceId: "beta", docId: "draft" });
+rejected(toolsOnly, "delete_doc", { workspaceId: "alpha", docId: "draft" });
+
+// Require a fail-closed tool decision every time the shipped tool manifest grows.
+const { tools: manifest } = JSON.parse(readFileSync(new URL("../tool-manifest.json", import.meta.url), "utf8"));
+assert.doesNotThrow(() => createAccessPolicy({ AFFINE_ALLOWED_TOOLS: manifest.join(",") }));
+
+const workspace = createAccessPolicy({ AFFINE_ALLOWED_WORKSPACES: "alpha, beta" }, "alpha");
+workspace.assertAllowed("read_doc", { docId: "draft" });
+workspace.assertAllowed("read_doc", { workspaceId: "beta", docId: "draft" });
+workspace.assertAllowed("get_workspace", { id: "beta" });
+workspace.assertAllowed("update_workspace", { id: "alpha", public: false });
+workspace.assertAllowed("search_workspace", { query: "needle" });
+workspace.assertAllowed("native_search", { workspaceId: "alpha", query: "needle" });
+rejected(workspace, "read_doc", { workspaceId: "outside", docId: "draft" });
+rejected(workspace, "read_doc", { workspaceId: "alpha ", docId: "draft" });
+rejected(workspace, "list_histories", { guid: "db$outside$docProperties" });
+rejected(workspace, "read_doc", { docId: "alpha" });
+rejected(workspace, "update_workspace", { workspaceId: "alpha", id: "outside", public: false });
+rejected(workspace, "native_read_document", { workspaceId: "beta", docId: "draft" });
+rejected(workspace, "read_doc", null);
+rejected(workspace, "append_block", {
+  docId: "draft", type: "embed_iframe", url: "https://affine.example/workspace/outside/draft",
+});
+rejected(workspace, "append_block", {
+  docId: "draft", type: "embed_iframe", url: "https://example.com",
+  iframeUrl: "https://affine.example/workspace/outside/draft",
+});
+for (const name of [
+  "create_workspace", "list_workspaces", "list_notifications", "sign_in", "update_comment",
+  "resolve_comment", "delete_comment", "update_profile", "future_tool",
+]) {
+  assert.equal(workspace.isVisible(name), false, name);
+  rejected(workspace, name, { workspaceId: "alpha", docId: "draft" });
+}
+
+const restricted = createAccessPolicy({
+  AFFINE_ALLOWED_WORKSPACES: "alpha,beta",
+  AFFINE_ALLOWED_DOCUMENTS: "alpha/draft,alpha/reference,beta/other",
+}, "alpha");
+restricted.assertAllowed("read_doc", { docId: "draft" });
+restricted.assertAllowed("find_blocks", { workspaceId: "beta", docId: "other", query: "needle" });
+restricted.assertAllowed("get_capabilities", { view: "summary" });
+restricted.assertAllowed("native_read_document", { docId: "reference" });
+restricted.assertAllowed("native_search", { query: "needle", docIds: ["draft", "reference"] });
+rejected(restricted, "native_search", { query: "needle" });
+rejected(restricted, "native_search", { query: "needle", docIds: [] });
+rejected(restricted, "native_search", { query: "needle", docIds: ["draft", "outside"] });
+restricted.assertAllowed("inspect_template_structure", { templateDocId: "reference" });
+restricted.assertAllowed("list_histories", { guid: "reference" });
+restricted.assertAllowed("search_workspace", { query: "needle", docIds: ["draft", "reference"] });
+restricted.assertAllowed("search_workspace", { query: "needle", mode: "scan", docIds: ["draft"] });
+rejected(restricted, "read_doc", { workspaceId: "alpha", docId: "alpha" });
+rejected(restricted, "read_doc", { workspaceId: "beta", docId: "draft" });
+rejected(restricted, "read_doc", { workspaceId: "alpha", docId: "other" });
+rejected(restricted, "read_doc", {});
+rejected(restricted, "inspect_template_structure", { docId: "draft", templateDocId: "outside" });
+rejected(restricted, "list_histories", { docId: "draft", guid: "outside" });
+rejected(restricted, "search_workspace", { query: "needle" });
+rejected(restricted, "search_workspace", { query: "needle", docIds: [] });
+rejected(restricted, "search_workspace", { query: "needle", mode: "indexed", docIds: ["draft"] });
+rejected(restricted, "search_workspace", { query: "needle", mode: "scan", docIds: ["draft", "outside"] });
+rejected(restricted, "native_read_document", { workspaceId: "beta", docId: "other" });
+
+for (const name of [
+  "add_tag_to_doc", "create_comment", "create_doc", "create_workspace_blueprint", "find_doc_by_title",
+  "get_blob", "get_collection", "get_orphan_docs", "get_workspace", "instantiate_template_native",
+  "list_children", "list_doc_properties", "list_docs", "list_docs_by_tag", "list_organize_nodes",
+  "list_tags", "list_workspace_tree", "move_doc", "native_capabilities",
+  "publish_doc", "read_all_notifications", "search_docs", "upload_blob",
+]) {
+  assert.equal(restricted.isVisible(name), false, name);
+  rejected(restricted, name, { workspaceId: "alpha", docId: "draft" });
+}
+
+for (const tool of ["patch_doc_markdown", "upsert_database_rows", "render_diagram", "layout_canvas"]) {
+  restricted.assertAllowed(tool, { docId: "draft" });
+  rejected(restricted, tool, { docId: "outside" });
+}
+restricted.assertAllowed("append_block", {
+  docId: "draft", type: "embed_linked_doc", pageId: "reference", placement: { parentId: "local-block-id" },
+});
+restricted.assertAllowed("update_database_rows", {
+  docId: "draft", rows: [{ rowBlockId: "local-row-id", linkedDocId: "reference", cells: { docId: "Ticket 42" } }],
+});
+rejected(restricted, "add_database_rows", { docId: "draft", rows: [{ linkedDocId: "outside" }] });
+rejected(restricted, "compose_database_from_intent", { docId: "draft", seedRows: [{ linkedDocId: "outside" }] });
+rejected(restricted, "append_block", { docId: "draft", type: "embed_synced_doc", pageId: "outside" });
+rejected(restricted, "append_block", { docId: "draft", placement: { parentDocId: "outside" } });
+const linkedText = id => [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: id } } }];
+restricted.assertAllowed("update_blocks", { docId: "draft", updates: [{ text: linkedText("reference") }] });
+rejected(restricted, "update_blocks", { docId: "draft", updates: [{ text: linkedText("outside") }] });
+rejected(restricted, "update_database_row", { docId: "draft", cells: { Notes: linkedText("outside") } });
+restricted.assertAllowed("append_markdown", { docId: "draft", markdown: "[Reference][ref]\n\n[ref]: LinkedPage:reference" });
+rejected(restricted, "append_markdown", { docId: "draft", markdown: "[Reference][ref]\n\n[ref]: LinkedPage:outside" });
+rejected(restricted, "replace_doc_with_markdown", { docId: "draft", markdown: "[Reference](affine://doc/%6Futside)" });
+rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "AFFINE://DOC./outside" });
+rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "https://affine.example/workspace/beta/other" });
+rejected(restricted, "append_block", { docId: "draft", type: "embed_html", html: "<p>Opaque HTML</p>" });
+rejected(restricted, "append_block", { docId: "draft", type: "image", sourceId: "unverified-blob" });
+restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://example.com/docs/guide" });
+
+const implicit = createAccessPolicy({ AFFINE_ALLOWED_DOCUMENTS: "draft" }, "alpha");
+implicit.assertAllowed("read_doc", { docId: "draft" });
+rejected(implicit, "read_doc", { workspaceId: "beta", docId: "draft" });
+const explicit = createAccessPolicy({
+  AFFINE_ALLOWED_WORKSPACES: "alpha",
+  AFFINE_ALLOWED_DOCUMENTS: "draft",
+  AFFINE_ALLOWED_TOOLS: "read_doc",
+});
+explicit.assertAllowed("read_doc", { workspaceId: "alpha", docId: "draft" });
+rejected(explicit, "read_doc", { docId: "draft" });
+assert.equal(explicit.isVisible("append_block"), false);
+
+// Exercise the production guard and public response across real MCP I/O. The
+// synthetic AFFiNE server should see only the call whose coordinates are allowed.
+const configDir = mkdtempSync(join(tmpdir(), "affine-access-policy-"));
+const requests = [];
+const upstream = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk.toString();
+  requests.push({ method: req.method, url: req.url, body });
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ data: { workspace: { doc: { id: "draft", title: "Allowed draft" } } } }));
+});
+upstream.listen(0, "127.0.0.1");
+await once(upstream, "listening");
+const client = new Client({ name: "access-policy-fixture", version: "1.0.0" });
+const transport = new StdioClientTransport({
+  command: process.execPath,
+  args: ["--import", "tsx", "src/index.ts"],
+  env: {
+    XDG_CONFIG_HOME: configDir,
+    MCP_TRANSPORT: "stdio",
+    AFFINE_BASE_URL: "http://127.0.0.1:" + upstream.address().port,
+    AFFINE_WORKSPACE_ID: "alpha",
+    AFFINE_COOKIE: "affine_session=local-fixture",
+    AFFINE_ALLOWED_WORKSPACES: "alpha",
+    AFFINE_ALLOWED_DOCUMENTS: "draft",
+    AFFINE_ALLOWED_TOOLS: "get_capabilities,get_doc,list_docs",
+  },
+  stderr: "pipe",
+});
+try {
+  await client.connect(transport);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ["get_capabilities", "get_doc"]);
+  const capabilities = await client.callTool({ name: "get_capabilities", arguments: { view: "summary" } });
+  assert.equal(capabilities.structuredContent.server.enabledCount, 2);
+  for (const args of [{ docId: "outside" }, { workspaceId: "outside", docId: "draft" }]) {
+    const denied = await client.callTool({ name: "get_doc", arguments: args });
+    assert.equal(denied.isError, true);
+    assert.equal(denied.structuredContent.code, "access_denied");
+  }
+  assert.equal(requests.length, 0, "denied requests must not reach AFFiNE");
+  const permitted = await client.callTool({ name: "get_doc", arguments: { docId: "draft" } });
+  assert.equal(permitted.structuredContent.title, "Allowed draft");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0].body).variables, { workspaceId: "alpha", docId: "draft" });
+} finally {
+  await transport.close();
+  await new Promise((done, fail) => upstream.close(error => error ? fail(error) : done()));
+  rmSync(configDir, { recursive: true, force: true });
+}
+
+console.log("PASS: AFFiNE tool, workspace and document access rules, alternate IDs, links, defaults and scoped search.");

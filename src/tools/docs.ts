@@ -50,9 +50,12 @@ import {
   loadDoc,
   pushDocUpdate,
   pushPageDocUpdate,
+  usesWorkspaceLifecycle,
+  listWorkspaceLifecycleDocs,
   deleteDoc as wsDeleteDoc,
   type WorkspaceSocket,
 } from "../ws.js";
+import { createLifecycleDocument, deleteLifecycleDocument, setLifecycleDocumentTrashState } from "../lifecycle.js";
 import * as Y from "yjs";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
@@ -929,6 +932,8 @@ type CreateDocInput = {
   workspaceId?: string;
   title?: string;
   content?: string;
+  parentDocId?: string;
+  folderId?: string;
 };
 
 type SemanticPageType = "meeting_notes" | "project_hub" | "spec_page" | "wiki_page";
@@ -985,10 +990,11 @@ export async function deleteDocFromWorkspace(
   workspaceId: string,
   docId: string,
 ) {
-  assertSyncWritable(socket);
   if (docId === workspaceId) {
     throw new Error("delete_doc cannot delete the workspace metadata document; use delete_workspace instead.");
   }
+  if (usesWorkspaceLifecycle(socket)) return deleteLifecycleDocument(socket, workspaceId, docId);
+  assertSyncWritable(socket);
 
   const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
   if (typeof workspaceSnapshot.missing !== "string") {
@@ -1209,6 +1215,7 @@ export async function setDocTrashState(
   if (docId === workspaceId) {
     throw new Error("The workspace metadata document cannot be moved to trash.");
   }
+  if (usesWorkspaceLifecycle(socket)) return setLifecycleDocumentTrashState(socket, workspaceId, docId, inTrash);
 
   const workspaceDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
   const page = workspacePageById(workspaceDoc, docId);
@@ -4892,11 +4899,11 @@ export function registerDocTools(
     try {
       await joinForDocumentCreation(socket, workspaceId);
 
-      const creatorId = await fetchCurrentUserId(gql);
+      assertDocumentCreationPlacementSupported(socket, parsed);
       const docId = generateId();
       const title = parsed.title || "Untitled";
       const docShell = createDocSkeleton(title, parsed.content);
-      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc, creatorId);
+      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc);
 
       return {
         workspaceId,
@@ -4908,6 +4915,17 @@ export function registerDocTools(
       };
     } finally {
       socket.disconnect();
+    }
+  }
+
+  function assertDocumentCreationPlacementSupported(
+    socket: WorkspaceSocket, placement: Pick<CreateDocInput, "parentDocId" | "folderId">,
+  ): void {
+    if (usesWorkspaceLifecycle(socket) && (placement.parentDocId?.trim() || placement.folderId?.trim())) {
+      throw new ToolFailure(
+        "Creating directly in a parent document or folder is unavailable with protocol 2. Create at the workspace root.",
+        "sync_protocol_unsupported",
+      );
     }
   }
 
@@ -4926,6 +4944,7 @@ export function registerDocTools(
     );
     try {
       await joinWorkspace(socket, workspaceId);
+      assertDocumentCreationPlacementSupported(socket, { parentDocId });
       await assertMoveResourcesExist(socket, workspaceId, [normalizedParentDocId]);
     } finally {
       socket.disconnect();
@@ -5489,9 +5508,14 @@ export function registerDocTools(
     docId: string,
     title: string,
     doc: Y.Doc,
-    creatorId: string,
   ): Promise<void> {
-    const contentUpdateBase64 = Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+    const content = Y.encodeStateAsUpdate(doc);
+    if (usesWorkspaceLifecycle(socket)) {
+      await createLifecycleDocument(socket, workspaceId, docId, title, content);
+      return;
+    }
+    const creatorId = await fetchCurrentUserId(gql);
+    const contentUpdateBase64 = Buffer.from(content).toString("base64");
     try {
       await pushForDocumentCreation(socket, workspaceId, docId, contentUpdateBase64);
     } catch (error) {
@@ -5556,7 +5580,7 @@ export function registerDocTools(
     try {
       await joinForDocumentCreation(socket, workspaceId);
 
-      const creatorId = await fetchCurrentUserId(gql);
+      assertDocumentCreationPlacementSupported(socket, parsed);
       const docId = generateId();
       const title = parsed.title || "Untitled";
       const pageType = parsed.pageType ?? "wiki_page";
@@ -5570,7 +5594,7 @@ export function registerDocTools(
         docId
       );
 
-      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc, creatorId);
+      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc);
 
       let parentLinked = false;
       const warnings: string[] = [];
@@ -5672,10 +5696,91 @@ export function registerDocTools(
     }
   }
 
+  type LifecycleDiscoveryPage = Pick<WorkspacePageEntry, "id" | "title" | "createDate" | "updatedDate" | "inTrash" | "tagsArray">;
+
+  async function readLifecycleDiscoveryPages(
+    socket: WorkspaceSocket, workspaceId: string, meta: Y.Map<any>,
+  ): Promise<LifecycleDiscoveryPage[]> {
+    const inventory = await listWorkspaceLifecycleDocs(socket, workspaceId);
+    const previousPages = new Map(getWorkspacePageEntries(meta).map(page => [page.id, page]));
+    return inventory.map(entry => ({
+      id: entry.docId,
+      title: null,
+      createDate: previousPages.get(entry.docId)?.createDate ?? null,
+      updatedDate: normalizeWorkspacePageTimestamp(entry.timestamp),
+      inTrash: entry.lifecycle === "trashed",
+      tagsArray: previousPages.get(entry.docId)?.tagsArray ?? null,
+    }));
+  }
+
+  async function readLifecycleTitles(
+    socket: WorkspaceSocket, workspaceId: string, ids: string[],
+  ): Promise<Map<string, string | null>> {
+    const titles = new Map<string, string | null>();
+    for (let offset = 0; offset < ids.length; offset += 8) {
+      await Promise.all(ids.slice(offset, offset + 8).map(async docId => {
+        const snapshot = await loadDoc(socket, workspaceId, docId);
+        if (snapshot.notFound === true) return;
+        if (typeof snapshot.missing !== "string") {
+          throw new ToolFailure("AFFiNE did not return an authoritative document snapshot.", "doc_lifecycle_unconfirmed");
+        }
+        const doc = new Y.Doc();
+        try {
+          Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+          const blocks = doc.getMap("blocks");
+          const pageId = findBlockIdByFlavour(blocks, "affine:page");
+          const page = pageId ? findBlockById(blocks, pageId) : null;
+          titles.set(docId, asBlockText(page?.get("prop:title")) || null);
+        } finally {
+          doc.destroy();
+        }
+      }));
+    }
+    return titles;
+  }
+
+  async function readWorkspaceSearchPages(socket: WorkspaceSocket, workspaceId: string, meta: Y.Map<any>) {
+    if (!usesWorkspaceLifecycle(socket)) return getWorkspacePageEntries(meta);
+    const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
+    if (pages.length > 500) {
+      throw new ToolFailure(
+        "Protocol 2 title search supports up to 500 readable documents. Use list_docs to browse document pages.",
+        "title_search_workspace_limit",
+      );
+    }
+    const titles = await readLifecycleTitles(socket, workspaceId, pages.map(page => page.id));
+    return pages.filter(page => titles.has(page.id)).map(page => ({ ...page, title: titles.get(page.id) ?? null }));
+  }
+
   const listDocsHandler = async (parsed: { workspaceId?: string; first?: number; offset?: number; after?: string }) => {
       const workspaceId = parsed.workspaceId || defaults.workspaceId;
       if (!workspaceId) {
         throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
+      }
+      if (process.env.AFFINE_WS_PROTOCOL_VERSION === "2") {
+        const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+        const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+        const workspaceDoc = new Y.Doc();
+        try {
+          await joinWorkspace(socket, workspaceId);
+          const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+          if (typeof snapshot.missing === "string") {
+            Y.applyUpdate(workspaceDoc, Buffer.from(snapshot.missing, "base64"));
+          }
+          const meta = workspaceDoc.getMap("meta");
+          const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
+          const tagOptions = getWorkspaceTagOptionMaps(meta).byId;
+          const connection = buildWorkspaceListDocsFallbackConnection(workspaceId, pages.map(page => ({
+            id: page.id, title: null, createdAt: page.createDate, updatedAt: page.updatedDate,
+            inTrash: page.inTrash, tags: resolveTagLabels(getStringArray(page.tagsArray), tagOptions),
+          })), parsed);
+          const titles = await readLifecycleTitles(socket, workspaceId, connection.edges.map(edge => String(edge.node.id)));
+          for (const edge of connection.edges) edge.node.title = titles.get(String(edge.node.id)) ?? null;
+          return text(connection);
+        } finally {
+          workspaceDoc.destroy();
+          socket.disconnect();
+        }
       }
       let data: ListDocsResponse | null = null;
       let workspacePermissionError: unknown = null;
@@ -5954,16 +6059,18 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, snapshot);
+      const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
+        ? undefined
+        : requireWorkspaceRootSnapshot(workspaceId, snapshot);
       const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
       const meta = wsDoc.getMap("meta");
-      const pages = getWorkspacePageEntries(meta);
+      const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
       const compact = parsed.view === "compact";
       const tagOptions = !compact || normalizedTag ? getWorkspaceTagOptionMaps(meta).byId : undefined;
-      const pageTags = (page: WorkspacePageEntry) =>
+      const pageTags = (page: LifecycleDiscoveryPage) =>
         tagOptions ? resolveTagLabels(getStringArray(page.tagsArray), tagOptions) : [];
-      const filtered: Array<{ page: WorkspacePageEntry; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
+      const filtered: Array<{ page: LifecycleDiscoveryPage; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
       for (const page of pages) {
         const rank = getSearchMatchRank(page.title, q, matchMode);
         if (rank === null) continue;
@@ -6066,11 +6173,13 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, snapshot);
+      const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
+        ? undefined
+        : requireWorkspaceRootSnapshot(workspaceId, snapshot);
       const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
       const meta = wsDoc.getMap("meta");
-      const pages = getWorkspacePageEntries(meta);
+      const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
 
       type Match = { id: string; title: string; createdAt: string | null; updatedAt: string | null; inTrash: boolean };
       const matches: Match[] = [];
@@ -7828,6 +7937,8 @@ export function registerDocTools(
     const created = await createDocInternal({
       workspaceId,
       title,
+      parentDocId: parsed.parentDocId,
+      folderId: parsed.folderId,
     });
 
     let applied = {
@@ -8204,8 +8315,8 @@ export function registerDocTools(
       await joinWorkspace(socket, workspaceId);
       const result = await deleteDocFromWorkspace(socket, workspaceId, parsed.docId);
       const deletion = result.structuredContent as { ok?: boolean; status?: string; metadataRemoved?: boolean } | undefined;
-      if (deletion?.metadataRemoved === true
-        || (deletion?.ok === true && (deletion.status === "deleted" || deletion.status === "already_absent"))) {
+      if (!usesWorkspaceLifecycle(socket) && (deletion?.metadataRemoved === true
+        || (deletion?.ok === true && (deletion.status === "deleted" || deletion.status === "already_absent")))) {
         acknowledgedDeletedDocs.remember(workspaceId, parsed.docId);
       }
       return result;

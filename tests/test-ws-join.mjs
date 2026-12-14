@@ -14,8 +14,12 @@ const test = (name, run) => nodeTest(name, { timeout: 4000 }, async context => {
 process.env.AFFINE_WS_CONNECT_TIMEOUT_MS = '500';
 process.env.AFFINE_WS_ACK_TIMEOUT_MS = '150';
 process.env.AFFINE_WS_INFO_TIMEOUT_MS = '250';
-for (const name of ['AFFINE_WS_JOIN_MODE', 'AFFINE_WS_PROTOCOL_VERSION', 'AFFINE_WS_CLIENT_VERSION', 'AFFINE_CLIENT_VERSION']) delete process.env[name];
-const { connectWorkspaceSocket, joinWorkspace, ensureDocJoined, loadDoc, pushDocUpdate, pushPageDocUpdate, deleteDoc } = await import('../dist/ws.js');
+for (const name of ['AFFINE_WS_JOIN_MODE', 'AFFINE_WS_PROTOCOL_VERSION', 'AFFINE_WS_PROTOCOL_2_WRITES', 'AFFINE_WS_CLIENT_VERSION', 'AFFINE_CLIENT_VERSION']) delete process.env[name];
+const {
+  applyWorkspaceDocLifecycle, assertToolSyncWritable, connectWorkspaceSocket, deleteDoc,
+  ensureDocJoined, getWorkspaceLifecycleDoc, getWorkspaceSyncStatus, joinWorkspace,
+  listWorkspaceLifecycleDocs, loadDoc, pushDocUpdate, pushPageDocUpdate, pushProtocol2NewDocument,
+} = await import('../dist/ws.js');
 
 // Discovery is cached by origin, so a recycled port could share another fixture's result.
 const fixturePorts = new Set();
@@ -37,6 +41,8 @@ async function fixture(version, run, options = {}) {
   const events = [];
   const infoHeaders = [], handshakeHeaders = [];
   const sockets = [];
+  const lifecycleDocs = options.lifecycleDocs;
+  const findLifecycleDoc = docId => lifecycleDocs.find(doc => doc.docId === docId);
   let cleanupPromise;
   const cleanup = () => cleanupPromise ??= (async () => {
     for (const socket of sockets) socket.disconnect();
@@ -110,7 +116,34 @@ async function fixture(version, run, options = {}) {
         if (options.batchOnly && !joined.has(key)) return ack({ error: { name: 'NOT_IN_SPACE', code: 'NOT_IN_SPACE', message: 'Document is not subscribed' } });
         return ack({ data: { missing: 'AAA=', timestamp: 1 } });
       }
+      if (event === 'space:load-workspace-state' && lifecycleDocs) {
+        return ack({ data: { docs: lifecycleDocs, clocks: {} } });
+      }
+      if (event === 'space:doc-lifecycle' && lifecycleDocs) {
+        if (options.lifecycleAck) return ack(options.lifecycleAck);
+        const document = findLifecycleDoc(payload.docId);
+        if (!document) return ack({ error: { code: 'DOC_NOT_FOUND' } });
+        if (payload.lifecycle === 'delete') {
+          if (payload.physicalDocId !== document.docId) return ack({ error: { code: 'BAD_REQUEST' } });
+          lifecycleDocs.splice(lifecycleDocs.indexOf(document), 1);
+          return ack({ data: { timestamp: 125, deletedDocIds: [document.docId] } });
+        }
+        document.lifecycle = payload.lifecycle === 'trash' ? 'trashed' : null;
+        document.lifecycleChangedAt = 124;
+        return ack({ data: { timestamp: 124 } });
+      }
       if (event === 'space:push-doc-update') {
+        if (lifecycleDocs) {
+          if (options.pushAck) return ack(options.pushAck);
+          if (payload.intent === 'update') {
+            if (!joined.has(`${payload.spaceId}:${payload.docId}`)) return ack({ error: { code: 'NOT_IN_SPACE' } });
+            if (!findLifecycleDoc(payload.docId)) return ack({ error: { code: 'DOC_NOT_FOUND' } });
+          } else if (payload.intent === 'create') {
+            if (findLifecycleDoc(payload.docId)) return ack({ error: { code: 'DOC_ALREADY_EXISTS' } });
+            lifecycleDocs.push(activeLifecycleDoc(payload.docId));
+          } else return ack({ error: { code: 'BAD_REQUEST' } });
+          return ack({ data: { accepted: true, timestamp: 123, created: payload.intent === 'create' } });
+        }
         if (options.batchOnly && payload.intent !== 'create') return ack({ error: { message: 'Missing legacy upsert intent' } });
         return ack({ data: { accepted: true, timestamp: 123 } });
       }
@@ -412,6 +445,89 @@ test('protocol 2 rejects pushes, raw deletes and tool mutations before side effe
     });
   } finally { delete process.env.AFFINE_WS_PROTOCOL_VERSION; }
 });
+
+function activeLifecycleDoc(docId) {
+  return { docId, timestamp: 1, lifecycle: null, lifecycleChangedAt: null };
+}
+
+async function withLifecycleWrites(run) {
+  process.env.AFFINE_WS_PROTOCOL_VERSION = '2';
+  process.env.AFFINE_WS_PROTOCOL_2_WRITES = 'true';
+  try {
+    await run();
+  } finally {
+    delete process.env.AFFINE_WS_PROTOCOL_VERSION;
+    delete process.env.AFFINE_WS_PROTOCOL_2_WRITES;
+  }
+}
+
+for (const version of ['0.27.5-beta.6', '2026.12.12-canary.905']) {
+  test(`protocol 2 issues verified native create, update and lifecycle commands on ${version}`, () => withLifecycleWrites(() =>
+    fixture(version, async ({ connect, events }) => {
+      const socket = await connect();
+      assert.equal(getWorkspaceSyncStatus(socket).writesSupported, false);
+      await joinWorkspace(socket, 'workspace');
+      assert.deepEqual(getWorkspaceSyncStatus(socket), { mode: 'batch', protocolVersion: 2, writesSupported: true });
+      assertToolSyncWritable('append_markdown');
+      assert.throws(() => assertToolSyncWritable('delete_workspace'), { code: 'sync_protocol_unsupported' });
+      await assert.rejects(pushDocUpdate(socket, 'workspace', 'workspace', 'AAA='), { code: 'sync_protocol_unsupported' });
+      await assert.rejects(pushProtocol2NewDocument(socket, 'workspace', 'db$test', 'AAA='), { code: 'invalid_arguments' });
+
+      assert.equal(await pushProtocol2NewDocument(socket, 'workspace', 'new-doc-id', 'AAA='), 123);
+      assert.equal((await getWorkspaceLifecycleDoc(socket, 'workspace', 'new-doc-id'))?.lifecycle, null);
+      assert.equal(await pushPageDocUpdate(socket, 'workspace', 'new-doc-id', 'AAA='), 123);
+      assert.deepEqual(events.filter(({ event }) => event === 'space:push-doc-update').map(({ payload }) => ({
+        docId: payload.docId, intent: payload.intent,
+      })), [{ docId: 'new-doc-id', intent: 'create' }, { docId: 'new-doc-id', intent: 'update' }]);
+      assert.ok(events.some(({ event, payload }) => event === 'space:join-batch' && payload.spaces[0].docId === 'new-doc-id'));
+      await assert.rejects(pushProtocol2NewDocument(socket, 'workspace', 'new-doc-id', 'AAA='), { code: 'document_id_conflict' });
+      await assert.rejects(pushPageDocUpdate(socket, 'workspace', 'missing', 'AAA='), { code: 'document_not_active' });
+
+      assert.equal((await applyWorkspaceDocLifecycle(socket, 'workspace', 'new-doc-id', 'trash')).timestamp, 124);
+      assert.equal((await getWorkspaceLifecycleDoc(socket, 'workspace', 'new-doc-id'))?.lifecycle, 'trashed');
+      await assert.rejects(pushPageDocUpdate(socket, 'workspace', 'new-doc-id', 'AAA='), { code: 'document_not_active' });
+      await applyWorkspaceDocLifecycle(socket, 'workspace', 'new-doc-id', 'trash');
+      assert.equal(events.filter(({ event }) => event === 'space:doc-lifecycle').length, 1, 'an already trashed document needs no second request');
+      await applyWorkspaceDocLifecycle(socket, 'workspace', 'new-doc-id', 'restore');
+      assert.equal((await getWorkspaceLifecycleDoc(socket, 'workspace', 'new-doc-id'))?.lifecycle, null);
+      assert.deepEqual(await applyWorkspaceDocLifecycle(socket, 'workspace', 'new-doc-id', 'delete'), { timestamp: 125, deletedDocIds: ['new-doc-id'] });
+      assert.deepEqual(await listWorkspaceLifecycleDocs(socket, 'workspace'), []);
+    }, { lifecycleDocs: [] })
+  ));
+}
+
+test('protocol 2 opt-in cannot force a write against an unverified server version', () => withLifecycleWrites(async () => {
+  process.env.AFFINE_WS_JOIN_MODE = 'batch';
+  try {
+    await fixture('0.27.5-beta.5', async ({ connect, events, infoRequests }) => {
+      const socket = await connect();
+      await joinWorkspace(socket, 'workspace');
+      assert.equal(infoRequests(), 1, 'forcing the join mode preserves write compatibility detection');
+      assert.equal(getWorkspaceSyncStatus(socket).writesSupported, false);
+      await assert.rejects(pushPageDocUpdate(socket, 'workspace', 'doc', 'AAA='), { code: 'sync_protocol_unsupported' });
+      assert.deepEqual(events.map(({ event }) => event), ['space:join-batch']);
+    });
+  } finally {
+    delete process.env.AFFINE_WS_JOIN_MODE;
+  }
+}));
+
+test('protocol 2 refuses ambiguous inventory and uncertified acknowledgements', () => withLifecycleWrites(async () => {
+  await fixture('0.27.5-beta.6', async ({ connect, events }) => {
+    const socket = await connect();
+    await assert.rejects(pushPageDocUpdate(socket, 'workspace', 'doc', 'AAA='), { code: 'sync_protocol_mismatch' });
+    assert.ok(!events.some(({ event }) => event === 'space:push-doc-update'));
+  }, { lifecycleDocs: [activeLifecycleDoc('doc'), activeLifecycleDoc('doc')] });
+  await fixture('0.27.5-beta.6', async ({ connect }) => {
+    const socket = await connect();
+    await assert.rejects(pushPageDocUpdate(socket, 'workspace', 'doc', 'AAA='), { code: 'write_ack_uncertain' });
+    await assert.rejects(applyWorkspaceDocLifecycle(socket, 'workspace', 'doc', 'delete'), { code: 'write_ack_uncertain' });
+  }, {
+    lifecycleDocs: [activeLifecycleDoc('doc')],
+    pushAck: { data: { accepted: true, timestamp: 123, created: true } },
+    lifecycleAck: { data: { timestamp: 125, deletedDocIds: ['unexpected-id'] } },
+  });
+}));
 
 test('malformed batch packets return an error acknowledgement', () => fixture('0.27.5-beta.3', async ({ connect }) => {
   const socket = await connect();

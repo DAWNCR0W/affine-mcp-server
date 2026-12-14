@@ -57,6 +57,10 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
  * fields remain backward compatible until they are promoted into this map.
  */
 const OUTPUT_SPECS = {
+  search_workspace: fallible(spec({ workspaceId: "string", mode: "string", coverage: "object", results: "unknownArray", warnings: "unknownArray" })),
+  native_search: fallible(spec({ workspaceId: "string", retrievalMode: "string", hits: "unknownArray" }), { degradedReason: "nullableString" }),
+  native_read_document: fallible(spec({ workspaceId: "string", docId: "string", markdown: "string" })),
+  native_capabilities: fallible(spec({ workspaceId: "string", tools: "unknownArray" })),
   add_mindmap_node: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   create_mindmap: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   get_mindmap: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" }), { offset: "number", limit: "number", hasMore: "boolean", nextOffset: "nullableNumber" }),
