@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { execFile, fork } from "node:child_process";
+import { once } from "node:events";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink } from "node:fs/promises";
+import path from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { z } from "zod/v3";
+import { createOperationRegistry } from "../src/operations.ts";
+import { text } from "../src/util/mcp.ts";
+
+const fixtureScope = "server-and-actor-a";
+const fixtureTool = "create_doc_from_markdown";
+const filename = fileURLToPath(import.meta.url);
+const registry = (directory, scope = fixtureScope, fingerprintContext = []) =>
+  createOperationRegistry({ directory, scope, fingerprintContext });
+const wrap = (operations, handler) => operations.wrap(fixtureTool, {}, handler).handler;
+const secret = "fixture value excluded from durable state";
+
+if (process.argv[2] === "--child") {
+  const [directory, operationId, behavior] = process.argv.slice(3);
+  const run = wrap(registry(directory), async () => {
+    if (behavior === "crash") {
+      process.send("started");
+      await delay(15_000);
+    }
+    await delay(100);
+    return text({ ok: true, docId: "from-child" });
+  });
+  const result = await run({ operationId }, {});
+  process.stdout.write(JSON.stringify(result.structuredContent));
+} else if (process.getuid) {
+  const directory = await mkdtemp(path.join(tmpdir(), "affine-operation-test-"));
+  const rejected = code => error => error.code === code;
+  try {
+    const operations = registry(directory);
+    const missingDirectory = path.join(directory, "never-created");
+    assert.equal((await registry(missingDirectory).status("unsubmitted")).state, "unknown");
+    let calls = 0;
+    const wrapped = operations.wrap(fixtureTool, {}, async inputs => {
+      calls += 1;
+      assert.ok(!Object.hasOwn(inputs, "operationId"));
+      return text({
+        ok: true, docId: "doc-result", revision: "a".repeat(64), title: secret,
+        blockIds: ["block-a", "block-b"], warning: secret,
+      });
+    });
+    assert.ok(wrapped.inputSchema.operationId, "selected writes advertise the optional ID");
+    assert.equal(operations.wrap("read_doc", {}, () => {}).inputSchema.operationId, undefined);
+    await wrapped.handler({ markdown: secret }, {});
+    assert.equal(calls, 1);
+    assert.deepEqual(await readdir(directory), []);
+
+    const inputs = { operationId: "create-one", markdown: secret, nested: { a: 1, b: [2, 3] } };
+    const one = await wrapped.handler(inputs, {});
+    assert.equal(calls, 2);
+    assert.equal(one.structuredContent.title, secret, "the original receipt remains unchanged");
+    assert.deepEqual(one.structuredContent.operation.receipt, {
+      docId: "doc-result", blockIds: ["block-a", "block-b"], revision: "a".repeat(64),
+    });
+    assert.equal(one.structuredContent.operation.state, "applied");
+    const [record] = await readdir(directory);
+    assert.equal((await stat(path.join(directory, record))).mode & 0o777, 0o600);
+    const raw = await readFile(path.join(directory, record), "utf8");
+    for (const unretained of [secret, inputs.operationId, fixtureScope, "markdown", "title", "warning"]) {
+      if (unretained === "markdown") {
+        assert.ok(!raw.includes('"markdown"'));
+      } else {
+        assert.ok(!raw.includes(unretained));
+      }
+    }
+    const reopened = registry(directory);
+    const repeat = wrap(reopened, () => assert.fail("duplicate applied operation ran its handler"));
+    const replayed = await repeat({ nested: { b: [2, 3], a: 1 }, markdown: secret, operationId: "create-one" }, {});
+    assert.equal(replayed.structuredContent.code, "operation_already_applied");
+    assert.equal(replayed.structuredContent.operation.receipt.docId, "doc-result");
+    await assert.rejects(repeat({ ...inputs, markdown: "another body" }, {}), rejected("operation_id_conflict"));
+    await assert.rejects(reopened.wrap("append_markdown", {}, () => assert.fail()).handler(inputs, {}),
+      rejected("operation_id_conflict"));
+    await assert.rejects(wrap(registry(directory, fixtureScope, ["different-default-workspace"]), () => assert.fail())(inputs, {}),
+      rejected("operation_id_conflict"));
+    await assert.rejects(repeat({ ...inputs, operationId: "../outside" }, {}));
+    await assert.rejects(repeat({ operationId: "large", markdown: "x".repeat(4 * 1024 * 1024) }, {}),
+      rejected("invalid_arguments"));
+    await assert.rejects(repeat({ operationId: "nonfinite", value: Infinity }, {}), rejected("invalid_arguments"));
+    assert.equal((await reopened.status(inputs.operationId)).state, "applied");
+    assert.equal((await registry(directory, "different-actor").status(inputs.operationId)).state, "unknown");
+    assert.equal((await registry(directory, (_extra) => "different-upstream-and-actor").status(inputs.operationId)).state, "unknown");
+    const actorB = await wrap(registry(directory, () => "actor-b"), () => text({ ok: true, docId: "actor-b-result" }))(inputs, {});
+    assert.equal(actorB.structuredContent.operation.receipt.docId, "actor-b-result");
+    assert.equal((await reopened.status(inputs.operationId)).receipt.docId, "doc-result");
+    await assert.rejects(registry(directory, () => undefined).status(inputs.operationId), rejected("operation_scope_unavailable"));
+
+    // An exception or partial acknowledgement leaves a durable reconciliation state.
+    const uncertain = await wrap(operations, () => { throw new Error(secret); })({ operationId: "throws" }, {});
+    assert.equal(uncertain.structuredContent.operation.state, "uncertain");
+    assert.equal((await reopened.status("throws")).state, "uncertain");
+    const retried = await repeat({ operationId: "throws" }, {});
+    assert.equal(retried.structuredContent.code, "operation_outcome_uncertain");
+    const partial = await wrap(operations, () => text({
+      status: "partial", docId: "partial-doc-id", failedStage: secret,
+    }))({ operationId: "partial" }, {});
+    assert.equal(partial.structuredContent.operation.state, "uncertain");
+    assert.equal((await reopened.status("partial")).receipt.docId, "partial-doc-id");
+    const verified = await wrap(operations, () => text({ ok: true, verified: false }))({ operationId: "unverified" }, {});
+    assert.equal(verified.structuredContent.operation.state, "uncertain");
+    const preview = operations.wrap("upsert_database_rows", { dryRun: z.boolean().optional() }, () => assert.fail());
+    const previewId = "reject-preview";
+    await assert.rejects(preview.handler({ operationId: previewId }, {}), rejected("invalid_arguments"));
+    await assert.rejects(preview.handler({ operationId: previewId, dryRun: true }, {}), rejected("invalid_arguments"));
+    await assert.rejects(operations.wrap("mermaid_to_canvas", {}, () => assert.fail()).handler({
+      operationId: previewId, mode: "preview",
+    }, {}), rejected("invalid_arguments"));
+    assert.equal((await operations.status(previewId)).state, "unknown");
+    await assert.rejects(registry("").status(previewId), rejected("operation_store_disabled"));
+    assert.ok(!(await Promise.all((await readdir(directory)).map(file => readFile(path.join(directory, file), "utf8")))).join("").includes(secret));
+
+    // A running operation is visible to the owning process and cannot be repeated.
+    let started;
+    const entered = new Promise(resolve => { started = resolve; });
+    let finish;
+    const complete = new Promise(resolve => { finish = resolve; });
+    const slow = wrap(operations, async () => {
+      started();
+      await complete;
+      return text({ ok: true, docId: "slow-doc" });
+    });
+    const pending = slow({ operationId: "same-process" }, {});
+    await entered;
+    try {
+      assert.equal((await reopened.status("same-process")).state, "in_progress");
+      const pendingDupe = await repeat({ operationId: "same-process" }, {});
+      assert.equal(pendingDupe.structuredContent.code, "operation_in_progress");
+    } finally {
+      finish();
+      await pending;
+    }
+
+    // Race two fresh processes for one ID. Only one reaches the write callback.
+    const runChild = promisify(execFile);
+    const args = ["--import", "tsx", filename, "--child", directory, "cross-process", "normal"];
+    const outcomes = await Promise.all([1, 2].map(async () => {
+      const result = await runChild(process.execPath, args, { timeout: 10_000 });
+      return JSON.parse(result.stdout);
+    }));
+    assert.equal(outcomes.filter(result => result.docId === "from-child").length, 1);
+    const duplicate = outcomes.find(result => result.code);
+    assert.ok(["operation_already_applied", "operation_outcome_uncertain"].includes(duplicate?.code));
+    assert.equal((await reopened.status("cross-process")).receipt.docId, "from-child");
+
+    // Interrupt a process after its durable reservation. Even a new process
+    // cannot replay an operation whose upstream outcome is unknown.
+    const child = fork(filename, ["--child", directory, "interrupted", "crash"], {
+      execArgv: ["--import", "tsx"],
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    const exited = once(child, "exit", { signal: AbortSignal.timeout(10_000) });
+    try {
+      assert.equal((await once(child, "message", { signal: AbortSignal.timeout(10_000) }))[0], "started");
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+    }
+    const interrupted = await reopened.status("interrupted");
+    assert.equal(interrupted.state, "uncertain");
+    assert.equal(interrupted.finishedAt, undefined);
+    const blocked = await repeat({ operationId: "interrupted" }, {});
+    assert.equal(blocked.structuredContent.code, "operation_outcome_uncertain");
+
+    const insecure = path.join(directory, "insecure");
+    await mkdir(insecure, { mode: 0o755 });
+    await assert.rejects(wrap(registry(insecure), () => assert.fail())({ operationId: "no-write" }, {}),
+      rejected("operation_store_unavailable"));
+    const symlinkPath = path.join(directory, "redirect");
+    await symlink(directory, symlinkPath, "dir");
+    await assert.rejects(registry(symlinkPath).status(inputs.operationId), rejected("operation_store_unavailable"));
+    await chmod(path.join(directory, record), 0o644);
+    await assert.rejects(reopened.status(inputs.operationId), rejected("operation_store_unavailable"));
+    console.log("Persistent operation IDs, recovery, actor isolation, and file permissions passed");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}

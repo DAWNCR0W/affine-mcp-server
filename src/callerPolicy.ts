@@ -21,9 +21,10 @@ export function recordVerifiedCaller(request: object, subject: string | null): v
 export function callerForRequest(
   request: object,
   callers: ReadonlyMap<string, Caller> | undefined,
-): Caller | undefined {
+): { subject: string; policy?: AccessPolicy } | undefined {
   const subject = verifiedSubjects.get(request);
-  return subject === undefined ? undefined : callers?.get(subject);
+  if (!subject) return undefined;
+  return callers ? callers.get(subject) : { subject };
 }
 
 function isPolicyEntry(value: unknown): value is Record<string, unknown> & { subject: string } {

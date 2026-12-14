@@ -692,9 +692,23 @@ node ownership is rejected before persistence.
 
 ## Additional workflows
 
+See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [Mermaid](mermaid.md), [canvas layout](diagrams.md), [snapshot recovery](snapshots.md) and [operation receipt](operations.md) guides.
+
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
 | `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
 | `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
 | `search_workspace` | Search indexed content or selected documents | Includes snippets, source locations and deep links |
+| `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
+| `patch_doc_markdown` | Update individual native text blocks | Requires the preview revision |
+| `replace_section` | Update text under a heading | Retains native blocks and checks structure |
+| `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
+| `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates before applying |
+| `import_database_csv` | Sync CSV rows by a key column | Preview is the default |
+| `export_database_csv` | Export selected database columns | Returns CSV and row count |
+| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
+| `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
+| `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
+| `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Requires revision and confirmation to apply |
+| `get_operation_status` | Check a durable write receipt | Requires local storage and the same caller identity |

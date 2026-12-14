@@ -166,6 +166,11 @@ export class GraphQLClient {
     }
   }
 
+  /** Explicit sign-in changes the actor associated with a durable operation. */
+  get hasSessionAuthOverride(): boolean {
+    return !!this.authOverride;
+  }
+
   setCookie(cookieHeader: string) {
     this.authOverride = validateAuthSnapshot({ kind: "cookie", cookie: cookieHeader });
     console.error("Session cookies set from email/password login");

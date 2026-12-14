@@ -128,6 +128,8 @@ export function assertSyncWritable(socket?: WorkspaceSocket): void {
 }
 
 const lifecycleTools = new Set([
+  'patch_doc_markdown', 'replace_section', 'upsert_database_rows', 'import_database_csv',
+  'mermaid_to_canvas', 'auto_layout_canvas', 'revert_doc_snapshot',
   'create_doc', 'create_doc_from_markdown', 'create_semantic_page', 'delete_doc', 'restore_doc', 'trash_doc',
   'append_block', 'append_markdown', 'append_semantic_section',
   'add_database_column', 'add_database_row', 'add_database_rows', 'add_database_view',

@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createAccessPolicy } from "../src/accessPolicy.ts";
+import { assertDestructiveTestTarget } from "./live-test-safety.mjs";
+
+assertDestructiveTestTarget({ target: "http://127.0.0.1", env: {} });
 
 function rejected(policy, toolName, args) {
   assert.throws(
@@ -69,6 +72,7 @@ rejected(workspace, "append_block", {
 });
 for (const name of [
   "create_workspace", "list_workspaces", "list_notifications", "sign_in", "update_comment",
+  "get_operation_status",
   "resolve_comment", "delete_comment", "update_profile", "future_tool",
 ]) {
   assert.equal(workspace.isVisible(name), false, name);
@@ -114,10 +118,17 @@ for (const name of [
   rejected(restricted, name, { workspaceId: "alpha", docId: "draft" });
 }
 
-for (const tool of ["patch_doc_markdown", "upsert_database_rows", "render_diagram", "layout_canvas"]) {
+for (const tool of [
+  "preview_doc_changes", "patch_doc_markdown", "replace_section", "verify_doc_changes",
+  "upsert_database_rows", "import_database_csv", "export_database_csv", "mermaid_to_canvas",
+  "auto_layout_canvas", "create_doc_snapshot", "revert_doc_snapshot",
+]) {
   restricted.assertAllowed(tool, { docId: "draft" });
   rejected(restricted, tool, { docId: "outside" });
 }
+rejected(restricted, "revert_doc_snapshot", {
+  docId: "draft", confirmDocId: "outside", snapshotId: "opaque-local-id", dryRun: false,
+});
 restricted.assertAllowed("append_block", {
   docId: "draft", type: "embed_linked_doc", pageId: "reference", placement: { parentId: "local-block-id" },
 });
@@ -131,7 +142,17 @@ rejected(restricted, "append_block", { docId: "draft", placement: { parentDocId:
 const linkedText = id => [{ insert: " ", attributes: { reference: { type: "LinkedPage", pageId: id } } }];
 restricted.assertAllowed("update_blocks", { docId: "draft", updates: [{ text: linkedText("reference") }] });
 rejected(restricted, "update_blocks", { docId: "draft", updates: [{ text: linkedText("outside") }] });
+const outsideMarkdown = "[Not allowed](LinkedPage:outside)";
+for (const tool of ["preview_doc_changes", "patch_doc_markdown", "replace_section"]) {
+  rejected(restricted, tool, { docId: "draft", edits: [{ blockId: "local-block", markdown: outsideMarkdown }] });
+  rejected(restricted, tool, { docId: "draft", section: { headingBlockId: "local-heading", markdown: outsideMarkdown } });
+  rejected(restricted, tool, { docId: "draft", headingBlockId: "local-heading", markdown: outsideMarkdown });
+}
 rejected(restricted, "update_database_row", { docId: "draft", cells: { Notes: linkedText("outside") } });
+restricted.assertAllowed("upsert_database_rows", { docId: "draft", rows: [{ docId: "Ticket 42" }] });
+rejected(restricted, "upsert_database_rows", { docId: "draft", rows: [{ Link: "affine://doc/outside" }] });
+restricted.assertAllowed("import_database_csv", { docId: "draft", csv: "id,link\n1,affine://doc/reference" });
+rejected(restricted, "import_database_csv", { docId: "draft", csv: 'id,link\n1,"affine://doc/outside"' });
 restricted.assertAllowed("append_markdown", { docId: "draft", markdown: "[Reference][ref]\n\n[ref]: LinkedPage:reference" });
 rejected(restricted, "append_markdown", { docId: "draft", markdown: "[Reference][ref]\n\n[ref]: LinkedPage:outside" });
 rejected(restricted, "replace_doc_with_markdown", { docId: "draft", markdown: "[Reference](affine://doc/%6Futside)" });
@@ -166,6 +187,8 @@ const upstream = createServer(async (req, res) => {
 });
 upstream.listen(0, "127.0.0.1");
 await once(upstream, "listening");
+const baseUrl = "http://127.0.0.1:" + upstream.address().port;
+assertDestructiveTestTarget({ target: baseUrl, env: {} });
 const client = new Client({ name: "access-policy-fixture", version: "1.0.0" });
 const transport = new StdioClientTransport({
   command: process.execPath,
@@ -173,7 +196,7 @@ const transport = new StdioClientTransport({
   env: {
     XDG_CONFIG_HOME: configDir,
     MCP_TRANSPORT: "stdio",
-    AFFINE_BASE_URL: "http://127.0.0.1:" + upstream.address().port,
+    AFFINE_BASE_URL: baseUrl,
     AFFINE_WORKSPACE_ID: "alpha",
     AFFINE_COOKIE: "affine_session=local-fixture",
     AFFINE_ALLOWED_WORKSPACES: "alpha",

@@ -1,4 +1,9 @@
 import "./nodeRuntime.js";
+import { createHash, randomUUID } from "node:crypto";
+import { registerPatchTools } from "./tools/patch.js";
+import { registerOperationTools } from "./tools/operations.js";
+import { registerSnapshotTools } from "./tools/snapshots.js";
+import { createOperationRegistry } from "./operations.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
@@ -27,7 +32,7 @@ import type { AccessPolicy } from "./callerPolicy.js";
 import { createEffectiveToolFilter, toolAnnotationsFor } from "./toolSurface.js";
 import { toolOutputSchemaFor } from "./toolOutputSchemas.js";
 import { coordinateTool } from "./toolCoordination.js";
-import { stripSchemaDialect, withToolErrors } from "./util/mcp.js";
+import { stripSchemaDialect, ToolFailure, withToolErrors } from "./util/mcp.js";
 import { resolveConfiguredAuth } from "./util/configuredAuth.js";
 import {
   assertOAuthServiceWritePolicy,
@@ -156,7 +161,7 @@ if (
   );
 }
 
-async function buildServer(beginToolCall?: () => () => void, callerPolicy?: AccessPolicy) {
+async function buildServer(beginToolCall?: () => () => void, callerPolicy?: AccessPolicy, callerSubject?: string) {
   const enabledTools = toolFilter.enabledTools.filter(name => !callerPolicy || callerPolicy.isVisible(name));
   const server = new McpServer(
     { name: "affine-mcp", version: VERSION },
@@ -173,6 +178,23 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
   });
 
 
+  // Scope receipts to the target and the verified actor, including explicit
+  // sign-in overrides. Unidentified OAuth sessions cannot share local state.
+  const caller = config.authMode === "oauth" ? callerSubject ?? randomUUID() : "local";
+  const scope = createHash("sha256").update(JSON.stringify([
+    config.graphqlEndpoint, config.authMode, config.oauthIssuerUrl, caller,
+    configuredAuth.kind, configuredAuth.email ?? sessionBearer ?? sessionCookie,
+  ])).digest("hex");
+  const operations = createOperationRegistry({
+    directory: process.env.AFFINE_OPERATION_DIR ?? "",
+    scope: () => gql.hasSessionAuthOverride
+      ? createHash("sha256").update(JSON.stringify([scope, gql.bearer, gql.cookie])).digest("hex")
+      : authSession.hasConfiguredAuth ? scope : undefined,
+    fingerprintContext: [config.defaultWorkspaceId ?? null],
+  });
+
+  let signingIn = false;
+  let activeCalls = 0;
   const originalRegisterTool = (server as any).registerTool?.bind(server);
   if (typeof originalRegisterTool !== "function") {
     const message =
@@ -186,10 +208,23 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
       const coordinated = coordinateTool(name, options?.inputSchema || {}, handler, {
         gql, endpoint: config.graphqlEndpoint, workspaceId: config.defaultWorkspaceId,
       });
+      const tracked = operations.wrap(name, coordinated.inputSchema, coordinated.handler);
       const handleTool = withToolErrors(async (args: Record<string, unknown>, extra: any) => {
         toolFilter.accessPolicy.assertAllowed(name, args);
         callerPolicy?.assertAllowed(name, args);
-        return coordinated.handler(args, extra);
+        // Never change the session identity between reserving a write and
+        // using its credentials, including while the write is queued.
+        if (signingIn || (name === "sign_in" && activeCalls > 0)) {
+          throw new ToolFailure("Wait for the current session calls to finish before signing in.", "session_busy");
+        }
+        activeCalls++;
+        if (name === "sign_in") signingIn = true;
+        try {
+          return await tracked.handler(args, extra);
+        } finally {
+          activeCalls--;
+          if (name === "sign_in") signingIn = false;
+        }
       }, {
         toolName: name,
         authMode: config.authMode,
@@ -207,7 +242,7 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
         : handleTool;
       return originalRegisterTool(name, {
         ...options,
-        inputSchema: coordinated.inputSchema,
+        inputSchema: tracked.inputSchema,
         ...(outputSchema ? { outputSchema } : {}),
         annotations: {
           ...toolAnnotationsFor(name),
@@ -222,6 +257,9 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
   console.error(`[affine-mcp] Enabled tools: ${enabledTools.length}/${toolFilter.totalToolCount}`);
 
   if (toolFilter.mode !== "extended") registerNativeTools(server, gql, nativeDefaults);
+  registerPatchTools(server, gql, { workspaceId: config.defaultWorkspaceId });
+  registerOperationTools(server, operations);
+  registerSnapshotTools(server, gql, { workspaceId: config.defaultWorkspaceId, scope });
   registerSearchTools(server, gql, { workspaceId: config.defaultWorkspaceId });
   registerWorkspaceTools(server, gql);
   registerDocTools(server, gql, {

@@ -38,9 +38,15 @@ legacy blob endpoint authorizes reads at the workspace level, so
 contain links or text about other documents. The policy does not rewrite that
 stored content.
 
+Document-scoped tools include preview, patch and verify, dataset upserts and CSV
+import/export, Mermaid and automatic canvas layout, and temporary snapshots.
+A snapshot belongs to the document and authenticated connection that created it.
+Operation status currently accepts only an operation ID, so it remains hidden
+when workspace or document filters are active.
+
 Document mutation tools with explicit references validate the supplied document
 IDs, linked-document row targets, internal document links, and links parsed from
-Markdown. Block placements still refer to blocks inside their target document.
+Markdown and database imports. Block placements still refer to blocks inside their target document.
 Opaque embeds with HTML, design payloads, or an explicit iframe URL are
 unavailable under document scope. Direct `append_block` calls also reject raw
 image and attachment keys because the keys have workspace scope. Callers cannot use future unclassified tools

@@ -191,6 +191,12 @@ workspaces require the protocol-2 override. Writes require a separate
 
 ## Tool Surface
 
+For repeated writes, enable [operation receipts](docs/operations.md). Use a new operation ID for each intended write and check the original receipt after an interrupted request. [Temporary snapshots](docs/snapshots.md) support an explicit, revision-checked revert within a running server.
+
+- [Patch selected text blocks](docs/markdown-patch.md) without replacing the surrounding page.
+- [Sync a database by external key](docs/database-sync.md) from records or CSV. Review changes before applying them.
+- [Create editable diagrams and arrange existing elements](docs/diagrams.md) with [supported Mermaid syntax](docs/mermaid.md).
+
 | Workflow | What you can do |
 | --- | --- |
 | Documents | Find, read, tag, move, publish, and export pages. Create native blocks from Markdown, compose pages from sections, or instantiate native templates. |

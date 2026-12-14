@@ -57,6 +57,18 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
  * fields remain backward compatible until they are promoted into this map.
  */
 const OUTPUT_SPECS = {
+  get_operation_status: fallible(spec({ operationId: "string", state: "string" }), { tool: "string", startedAt: "string", finishedAt: "string", receipt: "object", recoveryGuidance: "string" }),
+  revert_doc_snapshot: fallible(spec({ ok: "boolean", status: "string", workspaceId: "string", docId: "string", snapshotId: "string", revision: "string", snapshotRevision: "string", changed: "boolean" })),
+  create_doc_snapshot: fallible(spec({ ok: "boolean", snapshotId: "string", workspaceId: "string", docId: "string", revision: "string", sha256: "string", sizeBytes: "number", expiresAt: "string" })),
+  auto_layout_canvas: fallible(spec({ mode: "string", workspaceId: "string", docId: "string", revision: "string", direction: "string", nodes: "unknownArray", edges: "unknownArray", warnings: "stringArray" })),
+  mermaid_to_canvas: fallible(spec({ mode: "string", workspaceId: "string", docId: "string", revision: "string", direction: "string", nodes: "unknownArray", edges: "unknownArray", warnings: "stringArray" })),
+  export_database_csv: fallible(spec({ docId: "string", databaseBlockId: "string", columns: "stringArray", rowCount: "number", csv: "string" })),
+  import_database_csv: fallible(spec({ docId: "string", databaseBlockId: "string", keyColumnId: "string", dryRun: "boolean", created: "number", updated: "number", unchanged: "number", rows: "unknownArray", revision: "string" })),
+  upsert_database_rows: fallible(spec({ docId: "string", databaseBlockId: "string", keyColumnId: "string", dryRun: "boolean", created: "number", updated: "number", unchanged: "number", rows: "unknownArray", revision: "string" })),
+  verify_doc_changes: fallible(spec({ workspaceId: "string", docId: "string", revision: "string", revisionMatches: "nullableBoolean", verified: "boolean", checks: "unknownArray", warnings: "stringArray" })),
+  replace_section: fallible(spec({ workspaceId: "string", docId: "string", revision: "nullableString", changes: "unknownArray", changedCount: "number", warnings: "stringArray", verified: "boolean" })),
+  patch_doc_markdown: fallible(spec({ workspaceId: "string", docId: "string", revision: "nullableString", changes: "unknownArray", changedCount: "number", warnings: "stringArray", verified: "boolean" })),
+  preview_doc_changes: fallible(spec({ workspaceId: "string", docId: "string", revision: "string", changes: "unknownArray", changedCount: "number", warnings: "stringArray" })),
   search_workspace: fallible(spec({ workspaceId: "string", mode: "string", coverage: "object", results: "unknownArray", warnings: "unknownArray" })),
   native_search: fallible(spec({ workspaceId: "string", retrievalMode: "string", hits: "unknownArray" }), { degradedReason: "nullableString" }),
   native_read_document: fallible(spec({ workspaceId: "string", docId: "string", markdown: "string" })),

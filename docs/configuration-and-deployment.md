@@ -161,6 +161,7 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_ALLOWED_WORKSPACES` | Optional comma-separated workspace IDs. See [access policy](access-policy.md). |
 | `AFFINE_ALLOWED_DOCUMENTS` | Comma-separated workspaceId/docId pairs. Hides unscoped operations. |
 | `AFFINE_ALLOWED_TOOLS` | Comma-separated tool names, further restricted by profile and denied groups. |
+| `AFFINE_OPERATION_DIR` | Absolute private directory for [durable operation receipts](operations.md). Required for operation IDs and status lookups. |
 | `AFFINE_CALLER_POLICIES_JSON` | Optional [per-subject restrictions](caller-policies.md) for verified HTTP OAuth callers. |
 | `AFFINE_WS_PROTOCOL_2_WRITES` | Opt in to verified lifecycle writes on a compatible deployment. |
 | `AFFINE_DISABLED_GROUPS` | Environment-only comma-separated tool groups to disable |

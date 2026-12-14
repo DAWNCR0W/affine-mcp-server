@@ -14,6 +14,7 @@ type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
 // contract; a page-content token must not imply protection for those resources.
 const DOCUMENT_CONTENT_MUTATIONS = new Set<ToolName>([
   "add_database_column", "add_database_row", "add_database_rows", "add_database_view", "add_mindmap_node", "add_surface_element", "add_surface_elements",
+  "upsert_database_rows", "import_database_csv",
   "append_block", "append_markdown", "append_semantic_section", "compose_database_from_intent",
   "create_mindmap", "delete_block", "delete_database_row", "delete_doc", "delete_surface_element", "edit_block_text",
   "delete_database_column", "update_database_column", "update_database_view",
@@ -78,7 +79,15 @@ export function coordinateTool(
   return {
     inputSchema: schema,
     handler: async (args: Record<string, any>, extra: any) => {
-      if (write) assertToolSyncWritable(name);
+      const syncRows = name === "upsert_database_rows" || name === "import_database_csv";
+      const preview = (syncRows || name === "revert_doc_snapshot") ? args.dryRun !== false
+        : (name === "auto_layout_canvas" || name === "mermaid_to_canvas") && args.mode !== "apply";
+      if (write && !preview) assertToolSyncWritable(name);
+      if (syncRows && !preview && !args.expectedRevision) {
+        return toolError("Run a dry run first and supply its expectedRevision before synchronizing rows.", {
+          code: "invalid_arguments",
+        });
+      }
       // Workspace administrative tools use id, not workspaceId.
       const workspaceId = name === "update_workspace" || name === "delete_workspace"
         ? args.id

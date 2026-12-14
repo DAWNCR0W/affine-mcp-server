@@ -86,7 +86,7 @@ function closeHttpServer(server: HttpServer): Promise<void> {
 }
 
 export async function startHttpMcpServer(
-  createMcpServer: (beginToolCall?: () => () => void, callerPolicy?: AccessPolicy) => Promise<McpServer>,
+  createMcpServer: (beginToolCall?: () => () => void, callerPolicy?: AccessPolicy, callerSubject?: string) => Promise<McpServer>,
   config: ServerConfig,
 ): Promise<HttpMcpServerHandle> {
   const runtimeConfig: HttpRuntimeConfig = loadHttpRuntimeConfig();
@@ -411,7 +411,7 @@ export async function startHttpMcpServer(
           }
         };
 
-        const mcpServer = await createMcpServer(undefined, caller?.policy);
+        const mcpServer = await createMcpServer(undefined, caller?.policy, caller?.subject);
         await mcpServer.connect(transport);
       } else if (sessionId && !existing) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
@@ -485,7 +485,7 @@ export async function startHttpMcpServer(
       // Legacy SSE acknowledges POSTs before their dispatched tools settle.
       const mcpServer = await createMcpServer(
         () => beginSessionRequest(sessionId, "POST"),
-        caller?.policy,
+        caller?.policy, caller?.subject,
       );
       await mcpServer.connect(transport);
       console.error(
@@ -527,7 +527,7 @@ export async function startHttpMcpServer(
 
       const session = sessions.get(sessionId);
       const caller = callerForRequest(req, callerPolicies);
-      if (callerPolicies && (!session || session.callerSubject !== caller?.subject)) {
+      if ((callerPolicies && !session) || (session && session.callerSubject !== caller?.subject)) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
         return;
       }

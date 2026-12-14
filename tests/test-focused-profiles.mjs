@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { assertDestructiveTestTarget } from "./live-test-safety.mjs";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -30,6 +31,7 @@ const upstream = createServer((req, res) => {
 });
 await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
 const baseUrl = "http://127.0.0.1:" + upstream.address().port;
+assertDestructiveTestTarget({ target: baseUrl, env: {} });
 const token = "aff_mcp_v1.fake.only_test";
 const configDir = join(configHome, "affine-mcp");
 mkdirSync(configDir);

@@ -1,3 +1,4 @@
+import { parseDatabaseCsv, unescapeDatabaseCsvText } from "./databaseSyncCsv.js";
 import { parseMarkdownToOperations } from "./markdown/parse.js";
 import { normalizeBlockUrl } from "./urlSafety.js";
 import { ToolFailure } from "./util/mcp.js";
@@ -19,8 +20,10 @@ const documentTools = new Set([
   "update_database_column", "update_database_row", "update_database_rows", "update_database_view",
   "update_doc_icon", "update_doc_title", "update_edgeless_block", "update_frame_children",
   "update_mindmap_node", "update_surface_element", "update_surface_elements", "update_table_cell",
-  "update_table_column_widths", "patch_doc_markdown", "upsert_database_rows", "render_diagram",
-  "layout_canvas", "native_read_document",
+  "update_table_column_widths", "preview_doc_changes", "patch_doc_markdown", "replace_section",
+  "verify_doc_changes", "upsert_database_rows", "import_database_csv", "export_database_csv",
+  "mermaid_to_canvas", "auto_layout_canvas", "create_doc_snapshot", "revert_doc_snapshot",
+  "native_read_document",
 ]);
 
 const documentIdAliases = new Map([
@@ -46,7 +49,8 @@ const workspaceTools = new Set([
 const workspaceIdAliases = new Set(["delete_workspace", "get_workspace", "update_workspace"]);
 
 const accountTools = new Set([
-  "create_workspace", "current_user", "delete_comment", "list_notifications", "list_workspaces",
+  "create_workspace", "current_user", "delete_comment", "get_operation_status",
+  "list_notifications", "list_workspaces",
   "read_all_notifications", "resolve_comment", "sign_in", "update_comment", "update_profile",
   "update_settings",
 ]);
@@ -129,7 +133,9 @@ function parseDocuments(
   return result;
 }
 
-function assertReferences(args: Record<string, unknown>, workspaceId: string, allowedDocs?: Set<string>): void {
+function assertReferences(
+  name: string, args: Record<string, unknown>, workspaceId: string, allowedDocs?: Set<string>,
+): void {
   const assertDoc = (docId: unknown) => {
     if (!ordinaryDocumentId(docId, workspaceId) || (allowedDocs && !allowedDocs.has(docId))) deny();
   };
@@ -182,18 +188,27 @@ function assertReferences(args: Record<string, unknown>, workspaceId: string, al
     if (field === "workspaceId" && value !== workspaceId) deny();
     if (allowedDocs && (field === "iframeUrl" || field === "html" || field === "design")) deny();
     if (typeof value === "string") {
-      if (linkFields.has(field)) assertLink(value);
+      if (linkFields.has(field)
+        || (field === "cellValue" && /^(?:affine:|LinkedPage:|https?:\/\/|\/)/i.test(value.trim()))) {
+        assertLink(value);
+      }
+      if (name === "import_database_csv" && field === "csv") {
+        for (const row of parseDatabaseCsv(value).slice(1)) {
+          for (const cell of row) pending.push(["cellValue", unescapeDatabaseCsvText(cell)]);
+        }
+      }
       if (markdownFields.has(field)) {
         const { operations } = parseMarkdownToOperations(value);
         pending.push(["operations", operations]);
       }
     } else if (Array.isArray(value)) {
-      for (const item of value) pending.push(["", item]);
+      const itemField = name === "upsert_database_rows" && field === "rows" ? "cells" : "";
+      for (const item of value) pending.push([itemField, item]);
     } else if (typeof value === "object") {
       // Cell maps use user-defined column names. A column named docId
       // is data. Its value can still contain a real rich-text reference.
       if (field === "cells") {
-        for (const entry of Object.values(value)) pending.push(["", entry]);
+        for (const entry of Object.values(value)) pending.push(["cellValue", entry]);
       } else {
         for (const entry of Object.entries(value)) pending.push(entry);
       }
@@ -240,7 +255,7 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
       if (!documents) {
         const alias = documentIdAliases.get(name);
         if (alias && !ordinaryDocumentId(args[alias], workspaceId)) deny();
-        assertReferences(args, workspaceId);
+        assertReferences(name, args, workspaceId);
         return;
       }
       const allowedDocs = documents.get(workspaceId);
@@ -253,7 +268,7 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
         const primaryDoc = args[documentIdAliases.get(name) ?? "docId"];
         if (typeof primaryDoc !== "string" || !allowedDocs.has(primaryDoc)) deny();
       }
-      assertReferences(args, workspaceId, allowedDocs);
+      assertReferences(name, args, workspaceId, allowedDocs);
     },
   };
 }
