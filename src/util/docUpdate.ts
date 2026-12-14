@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { ToolFailure } from "./mcp.js";
 
 /** A one-shot capture of local transactions made after loading a document. */
 export type DocUpdateCapture = {
@@ -12,6 +13,16 @@ export type DocUpdateCapture = {
 function requireCompleteSnapshot(doc: Y.Doc): void {
   if (doc.store.pendingStructs || doc.store.pendingDs) {
     throw new Error("Cannot edit an incomplete Yjs snapshot. Reload the full document before editing.");
+  }
+}
+
+export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string): void {
+  try {
+    Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+    requireCompleteSnapshot(doc);
+  } catch {
+    throw new ToolFailure("AFFiNE returned a malformed or incomplete Yjs snapshot.", "document_snapshot_unavailable",
+      "Wait for synchronization, then read the document again before acting on its contents.");
   }
 }
 

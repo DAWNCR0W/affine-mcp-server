@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as Y from "yjs";
 import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "./documentRevision.js";
+import { applyReadableDocumentUpdate } from "./docUpdate.js";
 import { ToolFailure } from "./mcp.js";
 
 // Capture the snapshot used by this MCP call and only replay updates acknowledged
@@ -21,11 +22,13 @@ export class DocumentMutation {
 
   observeRegistration(snapshot: string | undefined): void {
     if (this.hasRegistration) return;
-    this.#registered = false;
-    if (!snapshot) return;
+    if (!snapshot) {
+      this.#registered = false;
+      return;
+    }
     const root = new Y.Doc();
     try {
-      Y.applyUpdate(root, Buffer.from(snapshot, "base64"));
+      applyReadableDocumentUpdate(root, snapshot);
       this.#registered = isDocumentRegistered(root, this.docId);
     } finally {
       root.destroy();
@@ -41,7 +44,7 @@ export class DocumentMutation {
     if (this.#wrote) return;
     this.#doc?.destroy();
     this.#doc = snapshot ? new Y.Doc() : null;
-    if (this.#doc && snapshot) Y.applyUpdate(this.#doc, Buffer.from(snapshot, "base64"));
+    if (this.#doc && snapshot) applyReadableDocumentUpdate(this.#doc, snapshot);
     if (this.expectedRevision === undefined) return;
     const currentRevision = this.revision ?? null;
     if (currentRevision !== this.expectedRevision &&

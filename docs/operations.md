@@ -6,7 +6,7 @@ An operation ID lets a client check whether a previous write was applied after a
 
 Set `AFFINE_OPERATION_DIR` to an absolute path on a local POSIX filesystem that supports atomic links, renames, and directory synchronization. The directory must belong to the MCP server's account and have mode `0700`. The server creates it if it is missing. Run processes that should share receipts against the same directory and preserve the directory across restarts. For a container, use persistent local storage owned by the container's runtime account.
 
-Each operation ID belongs to the current caller and AFFiNE connection. Credential or connection changes can produce a separate scope. A different caller's operation ID returns `unknown`. An operation ID is an opaque identifier, so use a randomly generated UUID and keep credentials or document content out of it.
+Each operation ID belongs to the current caller and AFFiNE connection. The connection includes custom upstream headers such as tenant selectors. Changing credentials or header values can produce a separate scope. Keep routing headers stable across retries and restarts. Before upgrading a deployment that used custom headers, reconcile outstanding operation IDs with the original server. A different caller's operation ID returns `unknown`. An operation ID is an opaque identifier, so use a randomly generated UUID and keep credentials or document content out of it.
 
 ## Submit a write and recover its receipt
 

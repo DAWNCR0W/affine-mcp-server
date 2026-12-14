@@ -16,6 +16,8 @@ interface TagVisibilityState {
   docId: string;
   docTitle: string;
   tag: string;
+  historyBefore: string;
+  historyAfter: string;
   error?: string;
 }
 
@@ -153,6 +155,10 @@ test.describe.serial('Tag Visibility Verification', () => {
       await assertBlocksOnlyRoot(state.firstDocId);
       await assertBlocksOnlyRoot(state.docId);
 
+      expect(state.historyBefore, 'Expected text from the original fixture version').toBeTruthy();
+      expect(state.historyAfter, 'Expected text added after the original fixture version').toBeTruthy();
+      const currentText = page.getByText(state.historyAfter, { exact: true });
+      await expect(currentText).toBeVisible({ timeout: 20_000 });
       consoleErrors.length = 0;
       const menuButton = page.locator('[data-testid="header-dropDownButton"]').first();
       await expect(menuButton).toBeVisible({ timeout: 30_000 });
@@ -162,14 +168,18 @@ test.describe.serial('Tag Visibility Verification', () => {
       await expect(historyOption).toBeVisible({ timeout: 10_000 });
       await historyOption.click();
 
-      const restoreCurrent = page.getByRole('button', { name: /Restore current version/i }).first();
-      await expect(restoreCurrent).toBeVisible({ timeout: 30_000 });
-      await restoreCurrent.click();
+      const historyModal = page.getByTestId('page-history-modal');
+      await expect(historyModal.getByText(state.historyBefore, { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(historyModal.getByText(state.historyAfter, { exact: true })).toHaveCount(0);
+      const restoreCurrent = historyModal.getByRole('button', { name: /Restore current version/i });
+      await expect(restoreCurrent).toBeEnabled({ timeout: 10_000 });
+      await restoreCurrent.click({ timeout: 10_000 });
 
-      const restoreConfirmation = page.getByRole('button', { name: /^Restore$/i }).last();
-      await expect(restoreConfirmation).toBeVisible({ timeout: 10_000 });
-      await restoreConfirmation.click();
-      await page.waitForTimeout(2_000);
+      const restoreConfirmation = page.getByTestId('confirm-restore-history-modal').getByRole('button', { name: /^Restore$/i });
+      await restoreConfirmation.click({ timeout: 10_000 });
+      await expect(historyModal).toBeHidden({ timeout: 20_000 });
+      await expect(currentText).toHaveCount(0);
+      await expect(page.getByText(state.historyBefore, { exact: true })).toBeVisible();
 
       expect(
         consoleErrors.some(error => /Only expect this value is ["']blocks["']/.test(error)),

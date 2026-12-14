@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
-import { openWorkspaceBlob, uploadWorkspaceBlobBuffer } from "./tools/blobStorage.js";
-import { cancelResponseBody, consumeLimitedResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
+import {
+  consumeWorkspaceBlobBody, openWorkspaceBlob, readWorkspaceBlobBytes, uploadWorkspaceBlobBuffer,
+} from "./tools/blobStorage.js";
+import { cancelResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
 import { normalizeBlobSourceId, normalizeBlockUrl } from "./urlSafety.js";
 
@@ -274,7 +276,9 @@ async function readBackupBlob(
       const mimeType = mediaType && mediaType.length <= 255 && MIME_TYPE.test(mediaType)
         ? mediaType
         : "application/octet-stream";
-      return { bytes: await readLimitedResponseBuffer(response, maxBytes, "Backup blob"), mimeType };
+      const bytes = await readWorkspaceBlobBytes(response, maxBytes);
+      signal.throwIfAborted();
+      return { bytes, mimeType };
     } finally {
       cancelResponseBody(response);
     }
@@ -299,7 +303,7 @@ async function readFromBackupSources(
   const docIds = typeof sources === "string" || sources === undefined ? [sources] : sources;
   for (const docId of new Set(docIds)) {
     const read = await readBackupBlob(gql, workspaceId, key, docId, maxBytes, requestSignal(phaseSignal));
-    if (read) return read;
+    if (read) return { ...read, docId };
   }
   return null;
 }
@@ -376,15 +380,10 @@ export async function assertRevertBlobsAvailable(
       if (key === "." || key === "..") throw new Error("Invalid blob storage path.");
       const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
       try {
-        const declaredLength = response.headers.get("content-length");
-        if (response.status === 200 && !response.headers.has("content-range") &&
-            (declaredLength === null || /^\d+$/.test(declaredLength))) {
-          const receivedLength = await consumeLimitedResponseBody(
-            response, Number.MAX_SAFE_INTEGER, "Snapshot attachment", () => {},
-          );
-          const matchesLength = declaredLength === null || Number(declaredLength) === receivedLength;
+        if (response.status === 200 && !response.headers.has("content-range")) {
+          await consumeWorkspaceBlobBody(response, Number.MAX_SAFE_INTEGER, () => {});
           signal.throwIfAborted();
-          if (matchesLength) continue;
+          continue;
         }
       } finally {
         cancelResponseBody(response);
@@ -410,8 +409,16 @@ export async function restoreBackupBlobs(
   const decoded = decodeBackupBlobs(blobs, MAX_BACKUP_BLOB_BYTES);
   const phaseSignal = AbortSignal.timeout(MAX_BLOB_PHASE_MS);
   const result: BackupBlobRestoreResult = { keyMap: new Map(), uploaded: [], pendingVerification: [] };
+  const resolvedTargets = new Map<string, BackupBlobRestoreEntry>();
   for (const { blob, bytes } of decoded) {
     const contentKey = Buffer.from(blob.sha256, "hex").toString("base64url");
+    const resolved = resolvedTargets.get(contentKey);
+    if (resolved) {
+      result.keyMap.set(blob.key, contentKey);
+      result.uploaded.push({ ...resolved, sourceKey: blob.key });
+      if (resolved.status === "pending_verification") result.pendingVerification.push(blob.key);
+      continue;
+    }
     let writeMayHaveApplied = false;
     try {
       let existing;
@@ -423,7 +430,9 @@ export async function restoreBackupBlobs(
       if (existing) {
         assertMatchingBlob(existing, blob);
         result.keyMap.set(blob.key, contentKey);
-        result.uploaded.push({ sourceKey: blob.key, targetKey: contentKey, status: "reused" });
+        const entry: BackupBlobRestoreEntry = { sourceKey: blob.key, targetKey: contentKey, status: "reused" };
+        result.uploaded.push(entry);
+        resolvedTargets.set(contentKey, entry);
         continue;
       }
       const signal = requestSignal(phaseSignal);
@@ -446,6 +455,7 @@ export async function restoreBackupBlobs(
       } catch (error) {
         if (!requiresDocument(error)) throw error;
       }
+      resolvedTargets.set(contentKey, entry);
     } catch (error) {
       // Do not copy URLs or arbitrary GraphQL error messages into a restore receipt.
       const message = error instanceof ToolFailure ? error.message : "Backup blob upload or verification failed.";
@@ -467,23 +477,30 @@ export async function verifyRestoredBackupBlobs(
   validateWorkspaceId(workspaceId);
   const blobsByKey = new Map(blobs.map(blob => [blob.key, blob]));
   const phaseSignal = AbortSignal.timeout(MAX_BLOB_PHASE_MS);
+  const verifiedSources = new Map<string, Set<string>>();
   for (const entry of result.uploaded) {
     if (entry.status !== "pending_verification") continue;
     try {
       const blob = blobsByKey.get(entry.sourceKey);
       const sources = targetSourceDocs.get(entry.sourceKey);
       if (!blob || !sources) invalidBlob("A restored blob has no destination document source for verification.");
-      // A just-created page may not yet be visible to the source-scoped
-      // attachment reader. Only retry an absent result. Never replay writes,
-      // retry an explicit denial, or accept bytes with a different hash.
-      let read = await readFromBackupSources(gql, workspaceId, entry.targetKey, sources, blob.sizeBytes, phaseSignal);
-      for (const ms of [150, 450, 1200]) {
-        if (read) break;
-        await delay(ms, undefined, { signal: phaseSignal });
-        read = await readFromBackupSources(gql, workspaceId, entry.targetKey, sources, blob.sizeBytes, phaseSignal);
+      const docIds = typeof sources === "string" ? [sources] : sources;
+      const verified = verifiedSources.get(entry.targetKey) ?? new Set<string>();
+      if (!docIds.some(docId => verified.has(docId))) {
+        // A just-created page may not yet be visible to the source-scoped
+        // attachment reader. Only retry an absent result.
+        const readSource = () => readFromBackupSources(gql, workspaceId, entry.targetKey, docIds, blob.sizeBytes, phaseSignal);
+        let read = await readSource();
+        for (const ms of [150, 450, 1200]) {
+          if (read) break;
+          await delay(ms, undefined, { signal: phaseSignal });
+          read = await readSource();
+        }
+        if (!read) throw new ToolFailure("The restored attachment is not visible yet.", "backup_blob_not_visible");
+        assertMatchingBlob(read, blob);
+        if (read.docId !== undefined) verified.add(read.docId);
+        verifiedSources.set(entry.targetKey, verified);
       }
-      if (!read) throw new ToolFailure("The restored attachment is not visible yet.", "backup_blob_not_visible");
-      assertMatchingBlob(read, blob);
       entry.status = "verified";
       result.pendingVerification = result.pendingVerification.filter(key => key !== entry.sourceKey);
     } catch (error) {

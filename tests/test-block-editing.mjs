@@ -325,6 +325,67 @@ async function main() {
       'update_block normalizes the exact legacy zero-width LinkedPage sentinel',
     );
 
+    const documentScope = { workspaceId: state.workspaceId, docId: state.docId };
+    const textEditDeltas = [
+      { insert: '유지되는 굵은 글자', attributes: { bold: true } },
+      { insert: ' 초안 ' },
+      { insert: ' ', attributes: referenceAttributes },
+      { insert: ' and an italic ending.', attributes: { italic: true } },
+    ];
+    const editTarget = await call('append_block', {
+      ...documentScope,
+      type: 'paragraph',
+      text: textEditDeltas,
+    });
+    expectTruthy(editTarget.blockId, 'editable rich-text paragraph ID');
+    const editScope = { ...documentScope, blockIds: [editTarget.blockId] };
+    const beforeTextEdit = await call('read_doc', editScope);
+    assert.match(beforeTextEdit.revision, /^[a-f\d]{64}$/);
+    assert.deepEqual(beforeTextEdit.blocks[0].deltas, textEditDeltas);
+
+    const textEdit = await call('edit_block_text', {
+      ...documentScope,
+      blockId: editTarget.blockId,
+      expectedRevision: beforeTextEdit.revision,
+      edits: [{ old_str: '초안', new_str: '최종본' }],
+    });
+    assert.equal(textEdit.updated, true);
+    assert.equal(textEdit.blockId, editTarget.blockId);
+    assert.notEqual(textEdit.revision, beforeTextEdit.revision);
+
+    const afterTextEdit = await call('read_doc', editScope);
+    const expectedTextEditDeltas = textEditDeltas.with(1, { insert: ' 최종본 ' });
+    assert.equal(afterTextEdit.revision, textEdit.revision);
+    assert.deepEqual(afterTextEdit.blocks[0].deltas, expectedTextEditDeltas,
+      'the saved text edit preserves surrounding formatting and the native page link');
+
+    await expectCallError('edit_block_text', {
+      ...documentScope,
+      blockId: editTarget.blockId,
+      expectedRevision: beforeTextEdit.revision,
+      edits: [{ old_str: '최종본', new_str: 'stale write' }],
+    }, /STALE_DOCUMENT_REVISION/);
+    const afterStaleTextEdit = await call('read_doc', editScope);
+    assert.equal(afterStaleTextEdit.revision, textEdit.revision);
+    assert.deepEqual(afterStaleTextEdit.blocks[0].deltas, expectedTextEditDeltas);
+
+    const searchScope = {
+      workspaceId: state.workspaceId,
+      mode: 'scan',
+      docIds: [state.docId],
+      kinds: ['block'],
+    };
+    const editedTextSearch = await call('search_workspace', { ...searchScope, query: '최종본' });
+    assert.equal(editedTextSearch.coverage.scope, 'selected_documents');
+    assert.equal(editedTextSearch.coverage.scannedDocuments, 1);
+    assert.deepEqual(editedTextSearch.results.map(hit => [hit.docId, hit.locator.blockId]), [
+      [state.docId, editTarget.blockId],
+    ]);
+    assert.match(editedTextSearch.results[0].snippet, /최종본/);
+    const oldTextSearch = await call('search_workspace', { ...searchScope, query: '초안' });
+    assert.equal(oldTextSearch.coverage.scannedDocuments, 1);
+    assert.deepEqual(oldTextSearch.results, [], 'the replaced text is absent from a fresh selected-document scan');
+
     const referenceTable = await call('append_block', {
       workspaceId: state.workspaceId,
       docId: state.docId,

@@ -76,6 +76,7 @@ export async function embedWithOllama(config: OllamaConfig, input: readonly stri
   const client = new Agent({ connections: 1 });
   try {
     const info = await requestJson(config, "/api/show", { model: config.model }, deadline, client);
+    signal?.throwIfAborted();
     if (!isRecord(info) || !Array.isArray(info.capabilities) || !info.capabilities.includes("embedding") ||
       !isRecord(info.model_info) || !Object.keys(info.model_info).length ||
       (info.remote_host !== undefined && info.remote_host !== "") ||
@@ -103,7 +104,13 @@ export async function embedWithOllama(config: OllamaConfig, input: readonly stri
         vectors.push(embedding);
       }
     }
+    signal?.throwIfAborted();
     return vectors;
+  } catch (error) {
+    // Fetch and response decoding can both fail when the caller cancels.
+    // Preserve cancellation while continuing to classify provider timeouts.
+    signal?.throwIfAborted();
+    throw error;
   } finally {
     await client.destroy();
   }

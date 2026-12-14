@@ -3,6 +3,7 @@ import "./require-destructive-test-safety.mjs";
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -11,7 +12,7 @@ import { fetch as undiciFetch } from "undici";
 import nodeFetch from "node-fetch";
 
 import { loginWithPassword } from "../dist/auth.js";
-import { GraphQLClient } from "../dist/graphqlClient.js";
+import { GraphQLClient, GraphQLResponseError } from "../dist/graphqlClient.js";
 import {
   fetchResponseBody,
   MAX_HTTP_RESPONSE_BYTES,
@@ -39,6 +40,12 @@ async function startResponseServer() {
     ["/graphql-error-with-data", {
       data: { update: true },
       errors: [{ message: "Session check failed", extensions: { code: "BAD_REQUEST", name: "SESSION_EXPIRED" } }],
+    }],
+    ["/graphql-unavailable-index", {
+      errors: [{
+        message: "Search provider unavailable",
+        extensions: { name: "", code: "SEARCH_PROVIDER_NOT_FOUND" },
+      }],
     }],
     ["/graphql-ok", { data: {} }],
   ]);
@@ -113,6 +120,7 @@ async function startResponseServer() {
     if (request.url === "/slow") {
       response.writeHead(200, { "Content-Type": "application/json" });
       response.flushHeaders();
+      server.emit("slow-response");
       const timer = setTimeout(() => response.end('{"ok":true}'), 500);
       response.once("close", () => clearTimeout(timer));
       return;
@@ -134,6 +142,7 @@ async function startResponseServer() {
     baseUrl: `http://127.0.0.1:${address.port}`,
     workspaceActorCookies,
     redirectedRequests: () => redirectedRequests,
+    waitForSlowResponse: () => once(server, "slow-response"),
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -285,6 +294,19 @@ try {
   resolveAuth({ kind: "none" });
   assert.deepEqual(await concurrent, {});
   assert.equal(authCalls, 1);
+
+  const typedErrorClient = new GraphQLClient({ endpoint: server.baseUrl + "/graphql-unavailable-index" });
+  await assert.rejects(typedErrorClient.request("query { __typename }"), error =>
+    error instanceof GraphQLResponseError && error.identifier === "SEARCH_PROVIDER_NOT_FOUND");
+
+  const slowClient = new GraphQLClient({ endpoint: server.baseUrl + "/slow" });
+  const responseStarted = server.waitForSlowResponse();
+  const requestAbort = new AbortController();
+  const slowRequest = slowClient.request("query { __typename }", undefined, requestAbort.signal);
+  await responseStarted;
+  const cancelReason = new Error("Cancelled while consuming the GraphQL response");
+  requestAbort.abort(cancelReason);
+  await assert.rejects(slowRequest, error => error === cancelReason);
 
   const actorClient = new GraphQLClient({
     endpoint: server.baseUrl + "/workspace-actor",

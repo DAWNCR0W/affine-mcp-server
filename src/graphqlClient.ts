@@ -266,7 +266,11 @@ export class GraphQLClient {
         signal: callerSignal ? AbortSignal.any([signal, callerSignal]) : signal,
       }),
       { label: "GraphQL request", timeoutMs: GQL_FETCH_TIMEOUT_MS },
-    );
+    ).catch(error => {
+      callerSignal?.throwIfAborted();
+      throw error;
+    });
+    callerSignal?.throwIfAborted();
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -339,8 +343,10 @@ export class GraphQLClient {
       }
       if (errors.length === 1) {
         const extensions = isRecord(errors[0].extensions) ? errors[0].extensions : {};
-        const identifier = extensions.name ?? errors[0].name ?? extensions.code;
-        if (typeof identifier === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(identifier)) {
+        const identifier = [extensions.name, errors[0].name, extensions.code].find(
+          (value): value is string => typeof value === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(value),
+        );
+        if (identifier) {
           throw new GraphQLResponseError(message, identifier);
         }
       }

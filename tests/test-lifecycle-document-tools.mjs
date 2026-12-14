@@ -23,6 +23,7 @@ const docs = new Map();
 const events = [];
 let time = 100;
 let createAck = "normal";
+let createReadback = "normal";
 let retainDeletedBytes = false;
 let failedPostDeleteRead = false;
 let unavailableReadId;
@@ -30,6 +31,14 @@ let trashAckUncertain = false;
 let ignoreTrashWrite = false;
 let protocol1Lists = 0;
 let absentDocError = { name: "DOC_NOT_FOUND", message: "Not found" };
+let contradictoryAbsenceData;
+
+const dependent = new Y.Doc();
+dependent.getMap("fixture").set("base", true);
+const beforeEdit = Y.encodeStateVector(dependent);
+dependent.getMap("fixture").set("delta", true);
+const deltaWithoutBase = Y.encodeStateAsUpdate(dependent, beforeEdit);
+dependent.destroy();
 
 const server = createServer((request, response) => {
   assert.equal(request.url, "/info");
@@ -62,19 +71,31 @@ sockets.on("connection", socket => {
       } };
     } else if (event === "space:load-doc") {
       if (params.docId === unavailableReadId) return;
-      const doc = params.docId === workspaceId ? root : docs.get(params.docId)?.doc;
-      ack = doc ? { data: { missing: Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64") } }
-        : { error: absentDocError };
+      const state = docs.get(params.docId);
+      const doc = params.docId === workspaceId ? root : state?.doc;
+      const snapshot = doc ? Y.encodeStateAsUpdate(doc) : undefined;
+      const update = snapshot && state?.incomplete ? Y.mergeUpdates([snapshot, deltaWithoutBase]) : snapshot;
+      ack = update ? { data: { missing: Buffer.from(update).toString("base64") } }
+        : { error: absentDocError, ...(contradictoryAbsenceData && { data: contradictoryAbsenceData }) };
     } else if (event === "space:push-doc-update") {
       assert.notEqual(params.docId, workspaceId, "protocol 2 must not write legacy root metadata");
       const created = params.intent === "create";
       assert.equal(docs.has(params.docId), !created);
       if (created && createAck !== "missing") {
-        docs.set(params.docId, { doc: new Y.Doc(), lifecycle: null, lifecycleChangedAt: null, timestamp: 0 });
+        docs.set(params.docId, {
+          doc: new Y.Doc(), lifecycle: null, lifecycleChangedAt: null, timestamp: 0,
+          incomplete: createReadback === "incomplete",
+        });
       }
       if (docs.has(params.docId)) {
         const state = docs.get(params.docId);
         Y.applyUpdate(state.doc, Buffer.from(params.update, "base64"));
+        if (created && createReadback === "removed-page") {
+          const blocks = state.doc.getMap("blocks");
+          const page = [...blocks].find(([, block]) => block.get("sys:flavour") === "affine:page");
+          assert.ok(page);
+          blocks.delete(page[0]);
+        }
         state.timestamp = ++time;
       }
       ack = created && createAck !== "normal" ? { data: {} }
@@ -283,6 +304,32 @@ try {
   assert.equal(uncertain.retryable, false);
   assert.equal(typeof uncertain.docId, "string");
   assert.equal(creates(), 9);
+
+  createAck = "normal";
+  for (const mode of ["incomplete", "removed-page"]) {
+    createReadback = mode;
+    const unconfirmed = await call("create_doc", { title: `Cannot confirm ${mode}` });
+    assert.equal(unconfirmed.code, "DOCUMENT_CREATE_UNCERTAIN");
+    assert.equal(unconfirmed.contentPersisted, null);
+    assert.equal(unconfirmed.metadataPersisted, true);
+    assert.equal(unconfirmed.retryable, false);
+    assert.ok(docs.has(unconfirmed.docId));
+  }
+  assert.equal(creates(), 11);
+
+  createReadback = undefined;
+  const contradictory = await call("create_doc", { title: "Contradictory deletion readback" });
+  contradictoryAbsenceData = { missing: "AAA=", timestamp: 100 };
+  const ambiguous = await call("delete_doc", { docId: contradictory.docId, confirmDocId: contradictory.docId });
+  assert.equal(ambiguous.status, "partial");
+  assert.equal(ambiguous.contentDeleteAcknowledged, true);
+  assert.equal(ambiguous.contentAbsenceVerified, false);
+  assert.equal(ambiguous.absenceEvidence, undefined);
+  await assert.rejects(
+    call("delete_doc", { docId: contradictory.docId, confirmDocId: contradictory.docId }),
+    { code: "document_not_found" },
+    "contradictory errors cannot prove a document is already absent",
+  );
   assert.deepEqual(Y.encodeStateAsUpdate(root), initialRoot);
   console.log("PASS: lifecycle-native creation, inventory discovery, trash/restore and verified deletion");
 } finally {

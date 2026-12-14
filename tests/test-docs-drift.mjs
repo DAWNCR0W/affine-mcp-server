@@ -60,6 +60,12 @@ assert.deepEqual(runtimeConfigVariables, [
 ]);
 assert.deepEqual(readmeTargets, ["CHANGELOG.md", "docs/guide.md"]);
 
+assert.deepEqual(extractRelativeMarkdownTargets([
+  '<source media="(prefers-color-scheme: dark)" srcset="docs/dark.png 1x, docs/dark@2x.png 2x">',
+  '<img src="docs/light.png" alt="canvas">',
+  '<img src="https://example.test/badge.svg">',
+].join("\n")), ["docs/dark.png", "docs/dark@2x.png", "docs/light.png"]);
+
 const validInput = {
   manifestTools: ["read_doc", "write_doc"],
   documentedTools,

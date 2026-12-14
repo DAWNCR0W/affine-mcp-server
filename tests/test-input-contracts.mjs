@@ -542,6 +542,7 @@ console.log("Input contract tests passed");
   assert.ok(requests.slice(0, -1).every(({ query }) => !/\bcontent\b/.test(query)), "offset skipping does not fetch comment bodies");
   assert.ok(requests.slice(0, -1).every(({ signal }) => signal instanceof AbortSignal), "offset skipping uses a shared deadline");
   assert.equal(requests[0].signal, requests[1].signal);
+  assert.equal(requests[0].signal, requests.at(-1).signal, "the final comment page shares the offset deadline");
   assert.equal(requests.at(-1).includeContent, false);
 
   requests.length = 0;
@@ -642,8 +643,18 @@ console.log("Input contract tests passed");
   await assert.rejects(call("list_histories", { guid: "doc-1" }), { code: "history_list_failed" });
   response = { workspace: { comments: { totalCount: 10, pageInfo: { hasNextPage: true, endCursor: "skip" }, edges: [] } } };
   await assert.rejects(call("list_comments", { docId: "doc-1", offset: 5 }), { code: "comment_pagination_failed" });
+  await assert.rejects(call("list_comments", { docId: "doc-1", first: 1 }), { code: "comment_pagination_failed" });
+  response.workspace.comments.edges = [{ node: { id: "first" } }, { node: { id: "second" } }];
+  await assert.rejects(call("list_comments", { docId: "doc-1", first: 1 }), { code: "comment_pagination_failed" });
   response = { workspace: { histories: [] } };
   assert.deepEqual(parseResult(await call("list_histories", { guid: "doc-1" })), { items: [] });
+  const history = { id: "history-1", workspaceId: "workspace-1", timestamp: "2026-12-01T00:00:00.000Z" };
+  for (const invalid of [{ ...history, workspaceId: "other" }, { ...history, timestamp: "not-a-date" }, { ...history, id: "" }]) {
+    response.workspace.histories = [invalid];
+    await assert.rejects(call("list_histories", { guid: "doc-1" }), { code: "history_list_failed" });
+  }
+  response.workspace.histories = [history];
+  assert.deepEqual(parseResult(await call("list_histories", { guid: "doc-1", take: 1 })), { items: [history] });
   response = { currentUser: {} };
   await assert.rejects(call("current_user", {}), { code: "invalid_response" });
   response = { currentUser: null };
@@ -651,4 +662,10 @@ console.log("Input contract tests passed");
   response = { updateProfile: { id: " " }, updateSettings: "true" };
   assert.equal((await call("update_profile", { name: "fixture" })).isError, true);
   assert.equal((await call("update_settings", { settings: { receiveCommentEmail: false } })).isError, true);
+  response.updateProfile = { id: "actor", name: "unchanged", avatarUrl: null };
+  assert.equal((await call("update_profile", { name: "fixture" })).isError, true);
+  assert.equal((await call("update_profile", { avatarUrl: "https://example.invalid/avatar.png" })).isError, true);
+  assert.equal(parseResult(await call("update_profile", { avatarUrl: "" })).id, "actor");
+  response.updateProfile.name = "fixture";
+  assert.equal(parseResult(await call("update_profile", { name: "fixture" })).name, "fixture");
 }

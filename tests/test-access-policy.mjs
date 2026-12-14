@@ -256,7 +256,10 @@ const upstream = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk.toString();
   requests.push({ method: req.method, url: req.url, body });
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ data: { workspace: { doc: { id: "draft", title: "Allowed draft" } } } }));
+  const doc = requests.length === 1
+    ? { id: "draft", workspaceId: "alpha", title: "Allowed draft" }
+    : { id: "draft", workspaceId: "outside", title: "Unexpected document" };
+  res.end(JSON.stringify({ data: { workspace: { doc } } }));
 });
 upstream.listen(0, "127.0.0.1");
 await once(upstream, "listening");
@@ -294,6 +297,10 @@ try {
   assert.equal(permitted.structuredContent.title, "Allowed draft");
   assert.equal(requests.length, 1);
   assert.deepEqual(JSON.parse(requests[0].body).variables, { workspaceId: "alpha", docId: "draft" });
+  const mismatch = await client.callTool({ name: "get_doc", arguments: { docId: "draft" } });
+  assert.equal(mismatch.isError, true);
+  assert.equal(mismatch.structuredContent.code, "doc_metadata_unconfirmed");
+  assert.ok(!JSON.stringify(mismatch).includes("Unexpected document"));
 } finally {
   await transport.close();
   await new Promise((done, fail) => upstream.close(error => error ? fail(error) : done()));

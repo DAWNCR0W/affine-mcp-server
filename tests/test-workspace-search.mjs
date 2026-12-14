@@ -67,8 +67,11 @@ function rootSnapshot() {
 let deniedBySchema = false;
 let useNativeDenialMessage = false;
 let permissionHttpStatus = 200;
+let workspaceDeniedAt;
+let localizedDocumentErrors = false;
 let cancelOnPermission;
 let stallJoin = false;
+let stallScope = false;
 let expireOnLoad = false;
 let failJoin = false;
 let snapshotOverride;
@@ -86,10 +89,20 @@ const http = createServer(async (request, response) => {
     const { query, variables } = JSON.parse(body);
     requests.push({ query, variables });
     assert.equal(variables.workspaceId, workspaceId);
+    if (workspaceDeniedAt && query.includes(workspaceDeniedAt)) {
+      response.writeHead(status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ errors: [
+        { message: "워크스페이스 권한이 없습니다.", extensions: { name: "SPACE_ACCESS_DENIED" } },
+      ] }));
+      return;
+    }
     if (query.includes("WorkspaceSearchCapabilities")) {
       data = { data: { workspace: { id: workspaceId }, serverConfig: { features } } };
     }
-    if (query.includes("WorkspaceSearchScope")) data = { data: { workspace: { id: workspaceId } } };
+    if (query.includes("WorkspaceSearchScope")) {
+      if (stallScope) return;
+      data = { data: { workspace: { id: workspaceId } } };
+    }
     if (query.includes("WorkspaceSearchIndex")) {
       assert.match(query, /searchDocs\(input: \$input\) \{ docId title blockId highlight \}/);
       assert.ok(["release", "릴리스일정", "absent-phrase"].includes(variables.input.keyword));
@@ -115,7 +128,10 @@ const http = createServer(async (request, response) => {
         data = { errors: [{ message: "Permission service route not found" }] };
       } else if (deniedBySchema) data = { errors: [{ message: "Unknown field pageMeta" }] };
       else if ((variables.docId === visible || variables.docId === "b-timeout-fixture") && !revoked) data = { data: { workspace: { id: workspaceId, pageMeta: { __typename: "WorkspaceDocMeta" } } } };
-      else if (variables.docId === inaccessible) {
+      else if (localizedDocumentErrors) {
+        const name = variables.docId === inaccessible ? "DOC_ACTION_DENIED" : "DOC_NOT_FOUND";
+        data = { errors: [{ message: "이 문서를 읽을 수 없습니다.", extensions: { name } }] };
+      } else if (variables.docId === inaccessible) {
         data = { errors: [useNativeDenialMessage
           ? { message: "You do not have permission to perform Doc.Read action on doc " + inaccessible + "." }
           : { message: "Forbidden", extensions: { code: "FORBIDDEN" } }] };
@@ -249,6 +265,19 @@ try {
   assert.equal(loads.length, 0, "a denial, malformed response or valid empty index must not trigger a wider search");
   unavailable = undefined;
 
+  for (const [operation, args] of [
+    ["WorkspaceSearchCapabilities", { query: "release" }],
+    ["WorkspaceSearchIndex", { query: "release" }],
+    ["WorkspaceSearchScope", { query: "release", mode: "local" }],
+    ["WorkspaceSearchScope", { query: "release", docIds: [visible] }],
+    ["WorkspaceSearchDocumentAccess", { query: "release", docIds: [visible] }],
+  ]) {
+    workspaceDeniedAt = operation;
+    await assert.rejects(search(args), { code: "access_denied" });
+  }
+  workspaceDeniedAt = undefined;
+  assert.equal(loads.length, 0, "an AFFiNE workspace denial must never trigger discovery or return as a document skip");
+
   features = ["Copilot"];
   const beforeProbe = requests.length;
   await assert.rejects(search({ query: "release", mode: "indexed", limit: 5 }), { code: "workspace_search_index_unavailable" });
@@ -278,6 +307,10 @@ try {
   permissionHttpStatus = 200;
   assert.equal(loads.length, 0);
 
+  stallScope = true;
+  await assert.rejects(collectWorkspaceSearchCorpus(gql, workspaceId, [visible], { deadlineMs: 80 }),
+    { code: "upstream_unavailable" }, "an unverified workspace must return an error rather than scan coverage");
+  stallScope = false;
   stallJoin = true;
   const joinsBefore = joinCount;
   const expired = await collectWorkspaceSearchCorpus(gql, workspaceId, [visible], { deadlineMs: 350 });
@@ -319,6 +352,12 @@ try {
   assert.equal(limited.results.length, 1);
   assert.equal(limited.coverage.resultLimitReached, true);
   assert.equal((await search({ query: "orphan-only", docIds: [visible] })).results.length, 0);
+
+  localizedDocumentErrors = true;
+  const localized = await search({ query: "릴리스 일정", docIds: [visible, inaccessible, missing] });
+  assert.deepEqual(localized.results, scanned.results);
+  assert.equal(localized.coverage.skippedDocuments, 2, "typed document denials and misses are skipped in any language");
+  localizedDocumentErrors = false;
 
   const greek = await search({ query: "ΟΣ", docIds: [visible] });
   assert.equal(greek.results[0]?.snippet, "ΟΣΑ literal [a.] text");

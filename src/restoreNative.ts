@@ -372,15 +372,20 @@ function remapDatabaseCells(columns: unknown, cells: unknown, context: RenameRef
         }
         if (typeof files !== "object") invalid("Native backup has an invalid attachment cell.");
         const entries = files instanceof Y.Map ? [...files.entries()] : Object.entries(files);
-        const updated = new Map<string, Record<string, unknown>>();
+        const updated = new Map<string, unknown>();
         for (const [key, entry] of entries) {
           if (valueAt(entry, "id") !== key) invalid("Native backup attachment keys do not match their references.");
           const mapped = remapBlobId(key, context);
           if (updated.has(mapped)) invalid("Native restore would merge duplicate attachment entries in a cell.");
-          const attributes = entry instanceof Y.Map ? entry.toJSON() : entry;
-          updated.set(mapped, { ...attributes, id: mapped });
+          if (entry instanceof Y.Map) {
+            const attachment = entry.clone();
+            attachment.set("id", mapped);
+            updated.set(mapped, attachment);
+          } else {
+            updated.set(mapped, { ...entry, id: mapped });
+          }
         }
-        replaceKey(cell, "value", Object.fromEntries(updated));
+        replaceKey(cell, "value", files instanceof Y.Map ? new Y.Map(updated) : Object.fromEntries(updated));
       }
     }
     // Clone the integrated map to give it a new parent when assembling the page.

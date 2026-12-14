@@ -66,8 +66,17 @@ const ACCESS_QUERY = `query WorkspaceSearchDocumentAccess($workspaceId: String!,
   workspace(id: $workspaceId) { id pageMeta(pageId: $docId) { __typename } }
 }`;
 
+export function searchWorkspaceAccessFailure(error: unknown): ToolFailure | undefined {
+  if (error instanceof GraphQLResponseError && error.identifier === "SPACE_ACCESS_DENIED") {
+    return new ToolFailure("The requested workspace is unavailable.", "access_denied");
+  }
+}
+
 function isDocumentUnavailable(error: unknown, workspaceId: string, docId: string): boolean {
   if (error instanceof ToolFailure) return error.code === "access_denied";
+  if (error instanceof GraphQLResponseError && ["DOC_ACTION_DENIED", "DOC_NOT_FOUND"].includes(error.identifier)) {
+    return true;
+  }
   if (!(error instanceof Error)) return false;
   const message = error.message.replace(/^GraphQL error: /, "").trim();
   if (message === "Doc " + docId + " under Space " + workspaceId + " not found." ||
@@ -104,6 +113,8 @@ export async function hasDocumentAccess(
     return data?.workspace?.id === workspaceId && data.workspace.pageMeta?.__typename === "WorkspaceDocMeta";
   } catch (error) {
     signal?.throwIfAborted();
+    const workspaceDenial = searchWorkspaceAccessFailure(error);
+    if (workspaceDenial) throw workspaceDenial;
     if (isDocumentUnavailable(error, workspaceId, docId)) return false;
     const knownFailure = error instanceof ToolFailure &&
       ["auth_required", "rate_limited", "upstream_unavailable"].includes(error.code);
@@ -152,7 +163,7 @@ async function checkIndexCapability(gql: SearchGraphQL, workspaceId: string, sig
     // Older servers without feature discovery can still implement searchDocs.
     if (!(error instanceof ToolFailure) && error instanceof Error &&
       /Cannot query field ["'](?:serverConfig|features)["'] on type ["'](?:Query|ServerConfigType)["']/i.test(error.message)) return;
-    throw error;
+    throw searchWorkspaceAccessFailure(error) ?? error;
   }
   if (data?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
   const features = data.serverConfig?.features;
@@ -198,7 +209,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
       : provider.test(message) || unavailable.test(message) || notReady.test(message) || missingSearch) {
       throw indexUnavailable();
     }
-    throw error;
+    throw searchWorkspaceAccessFailure(error) ?? error;
   }
   signal?.throwIfAborted();
   if (data?.workspace?.id !== workspaceId) {
@@ -431,6 +442,7 @@ export async function collectWorkspaceSearchCorpus(
   };
   let socket: Awaited<ReturnType<typeof connectWorkspaceSocket>> | undefined;
   let processedDocuments = 0;
+  let workspaceVerified = false;
   let timedOut = false;
   const kinds = new Set(options.kinds ?? SEARCH_KINDS);
   let bytes = 0;
@@ -439,6 +451,7 @@ export async function collectWorkspaceSearchCorpus(
     const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }, budget), budget);
     budget.throwIfAborted();
     if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
+    workspaceVerified = true;
     // Check permission close to each read. A slow workspace can still make
     // progress without waiting for the entire inventory to be authorized.
     pages: for (let start = 0; start < docIds.length; start += 4) {
@@ -539,7 +552,10 @@ export async function collectWorkspaceSearchCorpus(
     }
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (!deadlineSignal.aborted || error !== deadlineSignal.reason) throw error;
+    if (!deadlineSignal.aborted || error !== deadlineSignal.reason) throw searchWorkspaceAccessFailure(error) ?? error;
+    if (!workspaceVerified) {
+      throw new ToolFailure("AFFiNE did not confirm workspace access before the search deadline.", "upstream_unavailable");
+    }
     coverage.corpusTruncated = true;
   } finally {
     socket?.disconnect();

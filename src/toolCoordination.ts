@@ -2,6 +2,7 @@ import { z, type ZodRawShape } from "zod/v3";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
+import { applyReadableDocumentUpdate } from "./util/docUpdate.js";
 import { documentRevision, isDocumentRegistered } from "./util/documentRevision.js";
 import { DocumentMutation, documentRevisionUnavailable, runDocumentMutation } from "./util/documentMutation.js";
 import { text, toolError, ToolFailure } from "./util/mcp.js";
@@ -51,10 +52,10 @@ export async function currentDocumentRevision(gql: GraphQLClient, workspaceId: s
   try {
     await joinWorkspace(socket, workspaceId);
     const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-    if (workspaceSnapshot.missing) Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+    if (workspaceSnapshot.missing) applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
     const snapshot = await loadDoc(socket, workspaceId, docId);
     if (!snapshot.missing) return null;
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+    applyReadableDocumentUpdate(doc, snapshot.missing);
     return documentRevision(doc, isDocumentRegistered(workspaceDoc, docId));
   } finally {
     doc.destroy();

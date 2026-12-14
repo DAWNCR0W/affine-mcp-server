@@ -52,6 +52,14 @@ const documents = new Map([[workspaceId, workspace], [docId, document]]);
 const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 let pushes = 0;
 let dropWrite = false;
+let partialSnapshot;
+let partialReadback = false;
+const dependent = new Y.Doc();
+dependent.getMap("fixture").set("base", true);
+const baseVector = Y.encodeStateVector(dependent);
+dependent.getMap("fixture").set("delta", true);
+const deltaWithoutBase = Y.encodeStateAsUpdate(dependent, baseVector);
+dependent.destroy();
 server.on("connection", socket => {
   socket.send(`0${JSON.stringify({ sid: "patch-engine", upgrades: [], pingInterval: 25000, pingTimeout: 20000, maxPayload: 1_000_000 })}`);
   socket.on("message", message => {
@@ -66,12 +74,15 @@ server.on("connection", socket => {
     if (event === "space:join") acknowledgment = undefined;
     else if (event === "space:load-doc") {
       const doc = documents.get(input.docId);
-      acknowledgment = { data: doc ? { missing: Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64") } : {} };
+      const update = doc ? Y.encodeStateAsUpdate(doc) : undefined;
+      const snapshot = update && input.docId === partialSnapshot ? Y.mergeUpdates([update, deltaWithoutBase]) : update;
+      acknowledgment = { data: snapshot ? { missing: Buffer.from(snapshot).toString("base64") } : {} };
     } else if (event === "space:push-doc-update") {
       const target = documents.get(input.docId);
       assert.ok(target);
       if (input.docId === docId) pushes += 1;
       if (input.docId !== docId || !dropWrite) Y.applyUpdate(target, Buffer.from(input.update, "base64"));
+      if (partialReadback && input.docId === docId) partialSnapshot = docId;
       acknowledgment = { data: { accepted: true, timestamp: pushes } };
     } else throw new Error(`Unexpected socket event ${event}`);
     socket.send(`43${ackId}${JSON.stringify(acknowledgment === undefined ? [] : [acknowledgment])}`);
@@ -154,6 +165,40 @@ try {
   });
   assert.equal(unverified.verified, false);
   assert.match(unverified.warnings.join(" "), /acknowledged.*differs/);
+
+  for (const id of [workspaceId, docId]) {
+    partialSnapshot = id;
+    const rejectIncomplete = error => error.code === "document_snapshot_incomplete";
+    await assert.rejects(call("preview_doc_changes", { edits: linkedEdit }), rejectIncomplete);
+    await assert.rejects(call("verify_doc_changes", { checks }), rejectIncomplete);
+    await assert.rejects(call("patch_doc_markdown", { edits: linkedEdit, expectedRevision: linked.revision }), rejectIncomplete);
+  }
+  partialSnapshot = undefined;
+  assert.equal(pushes, 3, "incomplete reads must not send a patch");
+
+  dropWrite = false;
+  partialReadback = true;
+  const partial = await call("patch_doc_markdown", {
+    expectedRevision: linked.revision, edits: [{ blockId: "body", markdown: "Saved but incomplete readback" }],
+  });
+  assert.equal(bodyText.toString(), "Saved but incomplete readback");
+  assert.equal(partial.verified, false);
+  assert.equal(partial.revision, null);
+  assert.match(partial.warnings.join(" "), /read-back verification is unavailable/);
+  partialSnapshot = undefined;
+  partialReadback = false;
+
+  addBlock("callout", "affine:callout", ["body"]);
+  blocks.get("note").get("sys:children").push(["callout"]);
+  await assert.rejects(call("preview_doc_changes", { edits: linkedEdit }), /not reachable/);
+
+  addBlock("other-note", "affine:note", ["task"]);
+  blocks.get("page").get("sys:children").push(["other-note"]);
+  await assert.rejects(call("preview_doc_changes", {
+    edits: [{ blockId: "nested", markdown: "- Would edit both notes" }],
+  }), /not reachable/);
+  assert.equal(blocks.get("nested").get("prop:text").toString(), "Keep nested");
+  assert.equal(pushes, 4, "multiply owned blocks must not be patched");
   console.log("Markdown patch preview, revision checks, native block preservation, and read-back verification passed");
 } finally {
   for (const socket of server.clients) socket.terminate();

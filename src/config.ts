@@ -356,8 +356,8 @@ function parseTransportMode(raw: string | undefined): TransportMode {
   );
 }
 
-function parseLoginAtStart(raw: string | undefined): LoginAtStartMode {
-  const normalized = (raw || "async").trim().toLowerCase();
+export function parseLoginAtStart(raw: string | undefined): LoginAtStartMode {
+  const normalized = raw?.trim().toLowerCase() || "async";
   if (normalized === "async" || normalized === "sync") return normalized;
   throw new Error(`Invalid AFFINE_LOGIN_AT_START: ${raw}. Expected 'async' or 'sync'.`);
 }

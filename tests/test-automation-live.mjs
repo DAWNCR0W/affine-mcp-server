@@ -235,10 +235,10 @@ async function verifyDatabaseAutomation(workspaceId) {
   assert.equal(exported.rowCount, 3);
   assert.match(exported.csv, /"Follow-up, details"/);
   assert.match(exported.csv, /TASK-3/);
-  const exportPlan = await call('import_database_csv', { ...database, keyColumn, csv: exported.csv });
+  const exportPlan = await call('import_database_csv', { ...database, keyColumn, csv: exported.csv, spreadsheetEscaped: true });
   assert.deepEqual([exportPlan.created, exportPlan.updated, exportPlan.unchanged], [0, 0, 3]);
   const roundTrip = await call('import_database_csv', {
-    ...database, keyColumn, csv: exported.csv, dryRun: false, expectedRevision: exportPlan.revision,
+    ...database, keyColumn, csv: exported.csv, spreadsheetEscaped: true, dryRun: false, expectedRevision: exportPlan.revision,
   });
   assert.deepEqual([roundTrip.created, roundTrip.updated, roundTrip.unchanged], [0, 0, 3]);
   assert.deepEqual(await rowValues(database), afterImport, 'CSV round trip must preserve native row identities and values');

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -64,7 +65,10 @@ async function checkEveryTool() {
       },
     });
     connection.stderr?.on('data', chunk => { diagnostics += chunk; });
-    const invoke = (name, args = {}) => probe.callTool({ name, arguments: args }, undefined, { timeout: 5000 });
+    // Ask the server directly so client-side tool caching cannot mask a missing guard.
+    const invoke = (name, args = {}) => probe.request({
+      method: 'tools/call', params: { name, arguments: args },
+    }, CallToolResultSchema, { timeout: 5000 });
     try {
       await probe.connect(connection);
       const { tools } = await probe.listTools();
@@ -78,7 +82,9 @@ async function checkEveryTool() {
           assert.equal(result.isError, true, tool.name);
           assert.match(textOf(result), ceilingMessage, tool.name);
           if (tool.inputSchema.required?.length) {
-            assert.equal((await invoke(tool.name)).isError, true, tool.name);
+            const missing = await invoke(tool.name);
+            assert.equal(missing.isError, true, tool.name);
+            assert.match(textOf(missing), /invalid (arguments|params|input)/i, tool.name);
             required++;
           }
         }

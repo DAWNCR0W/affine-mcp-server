@@ -6,7 +6,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod/v3";
 import { requiredApplyRevision } from "./toolCoordination.js";
 import { text, toolError, ToolFailure } from "./util/mcp.js";
-import { isWriteNotApplied } from "./util/writeOutcome.js";
+import { isWriteNotApplied, writeNotApplied } from "./util/writeOutcome.js";
 
 export const OPERATION_TOOLS = new Set([
   "create_doc", "create_doc_from_markdown", "create_semantic_page", "instantiate_template_native",
@@ -60,6 +60,7 @@ const RecordFormat = z.object({
 type OperationRecord = z.infer<typeof RecordFormat>;
 type JsonArgs = Record<string, unknown>;
 type Handler = (args: JsonArgs, extra: any) => CallToolResult | Promise<CallToolResult>;
+type ConfirmationValidator = (payload: JsonArgs) => boolean;
 type Scope = string | ((extra: any) => string | undefined | Promise<string | undefined>);
 export const OPERATION_STATES = ["unknown", "in_progress", "applied", "not_applied", "uncertain"] as const;
 type PublicState = typeof OPERATION_STATES[number];
@@ -157,9 +158,11 @@ function safeReceipt(payload: JsonArgs | undefined) {
 
 function receivedAppliedResult(result: CallToolResult | undefined): boolean {
   const payload = result?.structuredContent;
-  if (!payload || result?.isError || payload.ok === false || payload.success === false ||
+  if (!payload || !Object.keys(payload).some(key => key !== "text") ||
+      result?.isError || payload.ok === false || payload.success === false ||
       payload.applied === false || payload.requiresManualRepair === true ||
-      payload.verified === false || payload.revisionMatches === false) return false;
+      payload.verified === false || payload.revisionMatches === false ||
+      payload.error !== undefined || payload.dryRun === true || payload.mode === "preview") return false;
   const status = payload.status;
   return typeof status !== "string" ||
     !["preview", "partial", "failed", "pending", "unknown", "uncertain", "unconfirmed", "not_applied"].includes(status.trim().toLowerCase());
@@ -270,13 +273,14 @@ function publicOperation(operationId: string, record?: OperationRecord, file?: s
 }
 
 function withOperation(result: CallToolResult, operation: ReturnType<typeof publicOperation>): CallToolResult {
+  const guidance = operation.state === "not_applied" ? RETRY_NOT_APPLIED
+    : operation.state === "uncertain" && (result.isError || typeof result.structuredContent?.retryable === "boolean")
+      ? CHECK_TARGET : undefined;
   const payload = {
     ...result.structuredContent,
-    ...(operation.state === "not_applied" ? {
-      // Preserve the underlying failure code. Retrying an ID whose final
-      // state is recorded cannot dispatch a new write.
+    ...(guidance ? {
       retryable: false,
-      recoveryGuidance: [result.structuredContent?.recoveryGuidance, RETRY_NOT_APPLIED]
+      recoveryGuidance: [result.structuredContent?.recoveryGuidance, guidance]
         .filter(value => typeof value === "string" && value).join(" "),
     } : {}),
     operation,
@@ -291,6 +295,18 @@ function withOperation(result: CallToolResult, operation: ReturnType<typeof publ
   };
 }
 
+function confirmationMatches(
+  validate: ConfirmationValidator,
+  result: CallToolResult,
+  operation: ReturnType<typeof publicOperation>,
+): boolean {
+  try {
+    return validate({ ...result.structuredContent, operation });
+  } catch {
+    return false;
+  }
+}
+
 export type OperationRegistry = ReturnType<typeof createOperationRegistry>;
 
 export function createOperationRegistry(options: {
@@ -300,7 +316,7 @@ export function createOperationRegistry(options: {
 }) {
   async function scopeFor(extra: any): Promise<string> {
     const scope = typeof options.scope === "function" ? await options.scope(extra) : options.scope;
-    if (!scope || scope.length > 2048) {
+    if (typeof scope !== "string" || !scope || scope.length > 2048) {
       throw failure("operation_scope_unavailable", "This request has no stable operation scope.", SCOPE_HELP);
     }
     return scope;
@@ -347,7 +363,7 @@ export function createOperationRegistry(options: {
   }
 
   return {
-    wrap(name: string, inputSchema: ZodRawShape, handler: Handler) {
+    wrap(name: string, inputSchema: ZodRawShape, handler: Handler, validateConfirmation?: ConfirmationValidator) {
       if (!OPERATION_TOOLS.has(name)) return { inputSchema, handler };
       return {
         inputSchema: { ...inputSchema, operationId: OperationId.optional() },
@@ -400,19 +416,26 @@ export function createOperationRegistry(options: {
             let result: CallToolResult;
             let rejectedBeforeWrite: boolean;
             try {
-              result = await handler(inputs, extra);
+              result = extra?.signal?.aborted
+                ? writeNotApplied("The write was cancelled before dispatch.", { code: "WRITE_QUEUE_ABORTED" }) as CallToolResult
+                : await handler(inputs, extra);
               rejectedBeforeWrite = isWriteNotApplied(result?.structuredContent);
             } catch (error) {
               rejectedBeforeWrite = isWriteNotApplied(error);
               result = toolError(error, { retryable: false }) as CallToolResult;
             }
-            const finished: OperationRecord = {
+            let finished: OperationRecord = {
               ...reservation,
               state: rejectedBeforeWrite ? "not_applied"
                 : receivedAppliedResult(result) ? "applied" : "uncertain",
               finishedAt: new Date().toISOString(),
               receipt: safeReceipt(result?.structuredContent),
             };
+            const invalidConfirmation = finished.state === "applied" && validateConfirmation &&
+              !confirmationMatches(validateConfirmation, result, publicOperation(operationId, finished));
+            if (invalidConfirmation) {
+              finished = { ...finished, state: "uncertain", receipt: undefined };
+            }
             try {
               await installRecord(file, finished, true);
             } catch {
@@ -420,7 +443,13 @@ export function createOperationRegistry(options: {
               return toolError("The write ran but its final operation state could not be persisted.",
                 { code: "operation_outcome_uncertain", retryable: false, data: { operation }, recoveryGuidance: CHECK_TARGET });
             }
-            return withOperation(result, publicOperation(operationId, finished));
+            const operation = publicOperation(operationId, finished);
+            if (invalidConfirmation) {
+              return toolError("The tool returned an invalid confirmation after the write was attempted.", {
+                code: "operation_outcome_uncertain", retryable: false, data: { operation }, recoveryGuidance: CHECK_TARGET,
+              });
+            }
+            return withOperation(result, operation);
           } finally {
             activeRecords.delete(file);
           }

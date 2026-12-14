@@ -21,7 +21,7 @@ import { registerUserTools } from "./tools/user.js";
 import { registerUserCRUDTools } from "./tools/userCRUD.js";
 import { loadBlobDownloadConfig, registerBlobTools } from "./tools/blobStorage.js";
 import { registerNotificationTools } from "./tools/notifications.js";
-import { AuthSession, parseLoginMode } from "./authSession.js";
+import { AuthSession } from "./authSession.js";
 import { registerAuthTools } from "./tools/auth.js";
 import { registerOrganizeTools } from "./tools/organize.js";
 import { registerPropertyTools } from "./tools/properties.js";
@@ -37,7 +37,7 @@ import { createEffectiveToolFilter, toolAnnotationsFor } from "./toolSurface.js"
 import { toolOutputSchemaFor } from "./toolOutputSchemas.js";
 import { coordinateTool } from "./toolCoordination.js";
 import { stripSchemaDialect, ToolFailure, withToolErrors } from "./util/mcp.js";
-import { resolveConfiguredAuth } from "./util/configuredAuth.js";
+import { resolveConfiguredAuth, withoutAuthenticationHeaders } from "./util/configuredAuth.js";
 import {
   assertOAuthServiceWritePolicy,
 } from "./oauthServicePolicy.js";
@@ -101,13 +101,11 @@ const blobDownloadConfig = loadBlobDownloadConfig(process.env, {
 if (config.authMode === "oauth" && !useHttpTransport) {
   throw new Error("AFFINE_MCP_AUTH_MODE=oauth requires MCP_TRANSPORT=http (or streamable/sse).");
 }
-if (config.authMode === "oauth" && process.env.AFFINE_LOGIN_AT_START) {
+if (config.authMode === "oauth" && config.loginAtStart === "sync") {
   console.error("[affine-mcp] AFFINE_LOGIN_AT_START is ignored when AFFINE_MCP_AUTH_MODE=oauth.");
 }
 
-const loginMode = config.authMode === "oauth"
-  ? "async"
-  : parseLoginMode(process.env.AFFINE_LOGIN_AT_START);
+const loginMode = config.authMode === "oauth" ? "async" : config.loginAtStart;
 
 const configuredAuth = resolveConfiguredAuth(config);
 const sessionBearer = configuredAuth.apiToken;
@@ -181,9 +179,13 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
   // Scope receipts to the target and the verified actor, including explicit
   // sign-in overrides. Unidentified OAuth sessions cannot share local state.
   const caller = config.authMode === "oauth" ? callerSubject ?? randomUUID() : "local";
+  // Custom headers can select a different tenant at the same GraphQL URL.
+  // Match Fetch case folding and ordering, and preserve headerless receipt keys.
+  const headers = withoutAuthenticationHeaders(gqlHeaders);
   const scope = createHash("sha256").update(JSON.stringify([
     config.graphqlEndpoint, config.authMode, config.oauthIssuerUrl, caller,
     configuredAuth.kind, configuredAuth.email ?? sessionBearer ?? sessionCookie,
+    ...(headers ? [Array.from(new Headers(headers))] : []),
   ])).digest("hex");
   const operations = createOperationRegistry({
     directory: process.env.AFFINE_OPERATION_DIR ?? "",
@@ -208,7 +210,10 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
       const coordinated = coordinateTool(name, options?.inputSchema || {}, handler, {
         gql, endpoint: config.graphqlEndpoint, workspaceId: config.defaultWorkspaceId,
       });
-      const tracked = operations.wrap(name, coordinated.inputSchema, coordinated.handler);
+      const tracked = operations.wrap(
+        name, coordinated.inputSchema, coordinated.handler,
+        outputSchema ? payload => outputSchema.safeParse(payload).success : undefined,
+      );
       const handleTool = withToolErrors(async (args: Record<string, unknown>, extra: any) => {
         toolFilter.accessPolicy.assertAllowed(name, args);
         callerPolicy?.assertAllowed(name, args);

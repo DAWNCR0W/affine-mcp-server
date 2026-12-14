@@ -42,7 +42,10 @@ function makeInventory(ids = [nativePageId, duplicatePageId, deniedId, missingId
   for (const docId of ids) {
     const page = new Y.Map();
     page.set("id", docId);
-    if (docId === archivedId) page.set("trashDate", 100);
+    if (docId === archivedId) {
+      page.set("inTrash", false);
+      page.set("trashDate", 100);
+    }
     pages.push([page]);
   }
   const update = Y.encodeStateAsUpdate(document);
@@ -67,9 +70,13 @@ const inline = inspectAuditPage(makePage("inline", "Root", [], "", [
   "https://affine.example/prefix/workspace/audit-workspace/same-origin",
   "https://unrelated.example/prefix/workspace/audit-workspace/other-origin",
   "/prefix/workspace/other-workspace/other-page",
+  "/prefix/workspace/audit-workspace/trash",
   "affine://doc/native-uri",
+  "affine://affine.example/prefix/workspace/audit-workspace/desktop-link?mode=edgeless",
+  "affine://unrelated.example/prefix/workspace/audit-workspace/other-desktop",
+  "LinkedPage:plain-native-link",
 ]), { docId: "inline" }, { workspaceId, baseUrl });
-assert.deepEqual([...inline.references], ["local-page", "same-origin", "native-uri"]);
+assert.deepEqual([...inline.references], ["local-page", "same-origin", "native-uri", "desktop-link", "plain-native-link"]);
 
 function surfacePage(populated) {
   const document = new Y.Doc();
@@ -176,6 +183,7 @@ try {
   assert.equal(first.coverage.nextOffset, 2);
   assert.equal(first.coverage.scope, "legacy_registered_inventory");
   const inventory = await auditWorkspace(gql, { workspaceId });
+  assert.equal(observedLoads.includes(archivedId), false, "a stale false flag cannot make a trashed page active");
   assert.deepEqual(inventory.referenceIssues.find(row => row.sourceDocId === nativePageId)?.trashedTargetDocIds, [archivedId]);
   assert.equal(inventory.coverage.nextOffset, null);
 

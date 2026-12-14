@@ -6,7 +6,8 @@ import FormData from "form-data";
 import fetch from "node-fetch";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import { secureAffineId } from "../util/random.js";
-import { ensureDocumentCreator, fetchCurrentUserId } from "../util/docCreator.js";
+import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
+import { documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
 import { fetchResponseBody } from "../util/httpResponse.js";
 import { buildMultipartHeaders } from "../util/multipart.js";
 import { readWorkspaceProfile } from "../workspaceProfile.js";
@@ -37,12 +38,16 @@ type WorkspaceToolDependencies = {
   connectWorkspaceSocket: typeof connectWorkspaceSocket;
   joinWorkspace: typeof joinWorkspace;
   loadDoc: typeof loadDoc;
+  pushDocUpdate: typeof pushDocUpdate;
+  profileBudgetMs: number;
 };
 
 const DEFAULT_WORKSPACE_TOOL_DEPENDENCIES: WorkspaceToolDependencies = {
   connectWorkspaceSocket,
   joinWorkspace,
   loadDoc,
+  pushDocUpdate,
+  profileBudgetMs: 5_000,
 };
 
 const WORKSPACE_CREATE_TIMEOUT_MS = 30_000;
@@ -90,34 +95,48 @@ async function enrichWorkspaceProfiles(
     return [];
   }
 
-  let socket: WorkspaceSocket;
-  try {
+  const enriched = workspaces.map(workspace => summarizeWorkspace(workspace, baseUrl, "unavailable"));
+  let expired = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<undefined>(resolve => {
+    timeout = setTimeout(() => {
+      expired = true;
+      resolve(undefined);
+    }, dependencies.profileBudgetMs);
+  });
+  const openProfileSocket = async () => {
     const { endpoint: connectionEndpoint, cookie, bearer } = await gql.getConnectionAuth();
-    socket = await dependencies.connectWorkspaceSocket(
+    if (expired) return undefined;
+    const connection = await dependencies.connectWorkspaceSocket(
       wsUrlFromGraphQLEndpoint(connectionEndpoint),
       cookie,
       bearer,
     );
-  } catch {
-    return workspaces.map(workspace => summarizeWorkspace(workspace, baseUrl, "unavailable"));
-  }
+    if (!expired) return connection;
+    connection.disconnect();
+    return undefined;
+  };
 
+  let socket: WorkspaceSocket | undefined;
   try {
-    const enriched: WorkspaceSummary[] = [];
-    for (const workspace of workspaces) {
-      try {
-        const profile = await readWorkspaceProfile(socket, workspace.id, {
+    socket = await Promise.race([openProfileSocket().catch(() => undefined), budget]);
+    if (!socket) return enriched;
+    for (let index = 0; index < workspaces.length && !expired; index++) {
+      const workspace = workspaces[index];
+      const profile = await Promise.race([
+        readWorkspaceProfile(socket, workspace.id, {
           joinWorkspace: dependencies.joinWorkspace,
           loadDoc: dependencies.loadDoc,
-        });
-        enriched.push(summarizeWorkspace(workspace, baseUrl, "available", profile));
-      } catch {
-        enriched.push(summarizeWorkspace(workspace, baseUrl, "unavailable"));
-      }
+        }).catch(() => undefined),
+        budget,
+      ]);
+      if (profile) enriched[index] = summarizeWorkspace(workspace, baseUrl, "available", profile);
     }
     return enriched;
   } finally {
-    socket.disconnect();
+    expired = true;
+    clearTimeout(timeout);
+    socket?.disconnect();
   }
 }
 
@@ -229,6 +248,37 @@ function createInitialWorkspaceData(workspaceName: string = 'New Workspace', ava
     firstDocId,
     docUpdate
   };
+}
+
+async function verifyWorkspaceInitialization(
+  socket: WorkspaceSocket, workspaceId: string, firstDocId: string, creatorId: string,
+  initialPageUpdate: Uint8Array, dependencies: WorkspaceToolDependencies,
+) {
+  const [root, page, creator] = await Promise.all([
+    dependencies.loadDoc(socket, workspaceId, workspaceId),
+    dependencies.loadDoc(socket, workspaceId, firstDocId),
+    readDocumentCreator(socket, workspaceId, firstDocId, dependencies),
+  ]);
+  if (typeof root.missing !== "string" || typeof page.missing !== "string"
+    || creator?.id !== firstDocId || creator.createdBy !== creatorId) {
+    throw new Error("AFFiNE did not confirm the initial workspace document and creator.");
+  }
+  const rootDoc = new Y.Doc();
+  const pageDoc = new Y.Doc();
+  const expectedPage = new Y.Doc();
+  try {
+    Y.applyUpdate(rootDoc, Buffer.from(root.missing, "base64"));
+    Y.applyUpdate(pageDoc, Buffer.from(page.missing, "base64"));
+    Y.applyUpdate(expectedPage, initialPageUpdate);
+    if (rootDoc.store.pendingStructs || rootDoc.store.pendingDs || pageDoc.store.pendingStructs || pageDoc.store.pendingDs
+      || !isDocumentRegistered(rootDoc, firstDocId) || documentRevision(pageDoc) !== documentRevision(expectedPage)) {
+      throw new Error("AFFiNE did not confirm the initial workspace document's registration and contents.");
+    }
+  } finally {
+    expectedPage.destroy();
+    pageDoc.destroy();
+    rootDoc.destroy();
+  }
 }
 
 export function registerWorkspaceTools(
@@ -396,45 +446,45 @@ export function registerWorkspaceTools(
         if (errors != null && (!Array.isArray(errors) || !messages.every(message => typeof message === "string" && message.trim()))) {
           throw new Error("Workspace creation returned invalid GraphQL errors.");
         }
-        if (messages.length > 0) throw new Error(messages[0]);
-
         const workspace = result.data?.createWorkspace;
-        if (typeof workspace?.id !== "string" || !workspace.id.trim()) {
-          throw new Error("Workspace creation returned no workspace ID.");
+        if (!isWorkspaceRecord(workspace)) {
+          throw new Error(typeof messages[0] === "string" ? messages[0] : "Workspace creation returned no workspace ID.");
         }
         const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
         const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
+        const partialInitialization = () => receipt("workspace.create", {
+          ...workspace,
+          workspaceId: workspace.id,
+          name,
+          avatar,
+          firstDocId,
+          syncStatus: "partial",
+          status: "partial",
+          message: "Workspace created; initial document or creator sync could not be verified. No automatic retry is scheduled.",
+          requiresManualRepair: true,
+          recoveryGuidance: `Workspace ${workspace.id} was created, but initial document or creator synchronization did not complete. Read workspace ${workspace.id} and document ${firstDocId} before any repair because the timed-out write may have persisted. Repair the existing document manually if needed; do not call create_workspace again. No automatic retry is scheduled.`,
+          url: `${baseUrl}/workspace/${encodeURIComponent(workspace.id)}`,
+        });
+        if (messages.length > 0) return partialInitialization();
 
         try {
           const socket = await dependencies.connectWorkspaceSocket(wsUrl, cookie, bearer);
           try {
-            await joinWorkspace(socket, workspace.id);
+            await dependencies.joinWorkspace(socket, workspace.id);
             const docUpdateBase64 = Buffer.from(docUpdate).toString('base64');
-            await pushDocUpdate(socket, workspace.id, firstDocId, docUpdateBase64);
-            await ensureDocumentCreator(socket, workspace.id, firstDocId, creatorId);
+            await dependencies.pushDocUpdate(socket, workspace.id, firstDocId, docUpdateBase64);
+            await ensureDocumentCreator(socket, workspace.id, firstDocId, creatorId, dependencies);
+            await verifyWorkspaceInitialization(socket, workspace.id, firstDocId, creatorId, docUpdate, dependencies);
           } finally {
             socket.disconnect();
           }
         } catch (_wsError) {
-          // Keep workspace creation successful even if initial websocket sync fails.
-          return receipt("workspace.create", {
-            workspaceId: workspace.id,
-            ...workspace,
-            name,
-            avatar,
-            firstDocId,
-            syncStatus: "partial",
-            status: "partial",
-            message: "Workspace created; initial document or creator sync failed. No automatic retry is scheduled.",
-            requiresManualRepair: true,
-            recoveryGuidance: `Workspace ${workspace.id} was created, but initial document or creator synchronization did not complete. Read workspace ${workspace.id} and document ${firstDocId} before any repair because the timed-out write may have persisted. Repair the existing document manually if needed; do not call create_workspace again. No automatic retry is scheduled.`,
-            url: `${baseUrl}/workspace/${encodeURIComponent(workspace.id)}`
-          });
+          return partialInitialization();
         }
 
         return receipt("workspace.create", {
-          workspaceId: workspace.id,
           ...workspace,
+          workspaceId: workspace.id,
           name,
           avatar,
           firstDocId,

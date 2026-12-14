@@ -53,6 +53,11 @@ const row = new Y.Map([
   ["files", new Y.Map([["value", { [originalBlob]: { id: originalBlob, order: "a0", name: "document.txt" } }]])],
   ["related", new Y.Map([["value", `affine://doc/${secondId}`]])],
 ]);
+const collaborativeRow = new Y.Map([
+  ["files", new Y.Map([["value", new Y.Map([[originalBlob, new Y.Map([
+    ["id", originalBlob], ["order", "a0"], ["name", new Y.Text("native title")],
+  ])]])]])],
+]);
 const surface = new Y.Map([["value", new Y.Map([["shape", new Y.Map([
   ["type", "shape"], ["comments", { "surface-comment": true }], ["rotate", 10],
 ])]])]]);
@@ -75,7 +80,10 @@ const first = source(firstId, "First title", [
   ["surface", block("surface", "affine:surface", [], [["prop:elements", surface]])],
   ["image", block("image", "affine:image", [], [["prop:sourceId", originalBlob]])],
   ["blob-link", block("blob-link", "affine:bookmark", [], [["prop:url", `affine://blob/${originalBlob}`]])],
-  ["database", block("database", "affine:database", [], [["prop:columns", columns], ["prop:cells", new Y.Map([["row", row]])]])],
+  ["database", block("database", "affine:database", [], [
+    ["prop:columns", columns],
+    ["prop:cells", new Y.Map([["row", row], ["collaborative-row", collaborativeRow]])],
+  ])],
 ]);
 const second = source(secondId, "Second title");
 const literalOnly = planNativeBackupRestore([
@@ -138,6 +146,15 @@ assert.deepEqual(blocks.get("relative-links").get("prop:text").toDelta().filter(
 assert.deepEqual(blocks.get("database").get("prop:cells").get("row").get("files").get("value"), {
   [restoredBlob]: { id: restoredBlob, order: "a0", name: "document.txt" },
 });
+const nativeFiles = blocks.get("database").get("prop:cells").get("collaborative-row").get("files").get("value");
+assert.ok(nativeFiles instanceof Y.Map);
+assert.equal(nativeFiles.has(originalBlob), false);
+const nativeFile = nativeFiles.get(restoredBlob);
+assert.ok(nativeFile instanceof Y.Map);
+assert.equal(nativeFile.get("id"), restoredBlob);
+assert.equal(nativeFile.get("order"), "a0");
+assert.ok(nativeFile.get("name") instanceof Y.Text);
+assert.equal(nativeFile.get("name").toString(), "native title");
 restored.destroy();
 
 process.env.AFFINE_WS_PROTOCOL_VERSION = "1";

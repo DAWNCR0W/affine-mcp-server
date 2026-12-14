@@ -3,7 +3,7 @@ import {
   clipLayoutObstacle, layoutDiagram, DIAGRAM_LAYOUT_LIMITS, MAX_DIAGRAM_COORDINATE,
   type DiagramLayoutBounds, type DiagramLayoutDirection, type DiagramLayoutEdge,
 } from "./diagramLayout.js";
-import { parseXywhString, formatXywhString } from "./edgeless/layout.js";
+import { encloseBounds, parseXywhString, formatXywhString } from "./edgeless/layout.js";
 import type { MermaidDiagram, MermaidNode } from "./mermaid.js";
 import type { BatchItem } from "./tools/surfaceBatch.js";
 import { ToolFailure } from "./util/mcp.js";
@@ -185,7 +185,8 @@ function endpoint(value: unknown): ConnectorEnd {
   const read = (key: string) => value instanceof Y.Map ? value.get(key) :
     value && typeof value === "object" && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
   const id = read("id");
-  const position = read("position");
+  const rawPosition = read("position");
+  const position = rawPosition instanceof Y.Array ? rawPosition.toArray() : rawPosition;
   return {
     ...(typeof id === "string" && id ? { id } : {}),
     ...(Array.isArray(position) && position.length === 2 && position.every(Number.isFinite) ?
@@ -228,6 +229,34 @@ function connectorAnchor(end: ConnectorEnd, nodeBounds: DiagramLayoutBounds | nu
   const [x, y] = end.position ?? [0.5, 0.5];
   const anchor = { x: nodeBounds.x + x * nodeBounds.width, y: nodeBounds.y + y * nodeBounds.height };
   return Number.isFinite(anchor.x) && Number.isFinite(anchor.y) ? anchor : null;
+}
+
+/** Groups and mindmaps use their children's geometry rather than a stored box. */
+function canvasEndpointBounds(values: Values | undefined, blocks: Values, id: string): DiagramLayoutBounds | null {
+  const pending = [id];
+  const visited = new Set<string>();
+  const members: Parameters<typeof encloseBounds>[0] = [];
+  while (pending.length) {
+    const childId = pending.pop()!;
+    if (visited.has(childId)) continue;
+    visited.add(childId);
+    const element = values?.get(childId);
+    const block = blocks.get(childId);
+    const bound = element instanceof Y.Map ? positiveBounds(element.get("xywh"))
+      : block instanceof Y.Map ? positiveBounds(block.get("prop:xywh")) : null;
+    if (bound) {
+      if (childId === id) return bound;
+      const rotated = rotatedBounds(bound, element instanceof Y.Map ? element.get("rotate")
+        : block instanceof Y.Map ? block.get("prop:rotate") : undefined);
+      members.push({ x: rotated.x, y: rotated.y, w: rotated.width, h: rotated.height });
+      continue;
+    }
+    if (!(element instanceof Y.Map) || (element.get("type") !== "group" && element.get("type") !== "mindmap")) continue;
+    const children = element.get("children");
+    if (children instanceof Y.Map) for (const memberId of children.keys()) pending.push(memberId);
+  }
+  const bound = encloseBounds(members, { padding: 0, titleBand: 0 });
+  return bound ? { x: bound.x, y: bound.y, width: bound.w, height: bound.h } : null;
 }
 
 export type CanvasPatch = {
@@ -324,14 +353,13 @@ export function planCanvasLayout(
 
   const updated = new Map(nodes.map(node => [node.id, node]));
   const moved = new Set(patches.map(patch => patch.id));
+  const otherBounds = new Map<string, DiagramLayoutBounds | null>();
   const lookup = (id: string | undefined, after: boolean) => {
     if (!id) return null;
     const node = (after ? updated : currentNodes).get(id);
     if (node) return node;
-    const value = values?.get(id);
-    if (value instanceof Y.Map) return positiveBounds(value.get("xywh"));
-    const block = blocks.get(id);
-    return block instanceof Y.Map ? positiveBounds(block.get("prop:xywh")) : null;
+    if (!otherBounds.has(id)) otherBounds.set(id, canvasEndpointBounds(values, blocks, id));
+    return otherBounds.get(id)!;
   };
   for (const { id, value, source, target, fixed } of connectors) {
     if (fixed || (!moved.has(source.id ?? "") && !moved.has(target.id ?? ""))) continue;
@@ -342,8 +370,9 @@ export function planCanvasLayout(
     const afterSource = connectorAnchor(source, lookup(source.id, true));
     const afterTarget = connectorAnchor(target, lookup(target.id, true));
     if (!beforeSource || !beforeTarget || !afterSource || !afterTarget) continue;
-    const labelOffset = value.get("labelOffset") as { distance?: unknown } | null;
-    const rawDistance = labelOffset?.distance;
+    const labelOffset = value.get("labelOffset");
+    const rawDistance = labelOffset instanceof Y.Map ? labelOffset.get("distance")
+      : (labelOffset as { distance?: unknown } | null)?.distance;
     const t = typeof rawDistance === "number" && Number.isFinite(rawDistance) ? Math.max(0, Math.min(1, rawDistance)) : 0.5;
     const center = { x: (1 - t) * afterSource.x + t * afterTarget.x, y: (1 - t) * afterSource.y + t * afterTarget.y };
     const priorLabel = xywhArray(value.get("labelXYWH"));
@@ -361,11 +390,12 @@ type LabelBounds = [number, number, number, number];
 type NewConnectorLabel = { elementId: string; source: DiagramNode; target: DiagramNode; label: string };
 
 function shiftLabelPastObstacles(
-  bounds: LabelBounds, obstacles: readonly DiagramLayoutBounds[], axis: "x" | "y",
+  bounds: LabelBounds, obstacles: readonly DiagramLayoutBounds[], axis: "x" | "y", reverse = false,
 ): LabelBounds | null {
   const [x, y, w, h] = bounds;
   const horizontal = axis === "x";
   const alignStart = horizontal ? y : x;
+  if (Math.abs(alignStart) > MAX_DIAGRAM_COORDINATE) return null;
   const alignEnd = alignStart + (horizontal ? h : w);
   const shiftSize = horizontal ? w : h;
   const positionIndex = horizontal ? 0 : 1;
@@ -375,18 +405,35 @@ function shiftLabelPastObstacles(
     if (alignStart >= fixedStart + fixedSize || alignEnd <= fixedStart) return [];
     const start = obstacle[axis];
     const end = start + (horizontal ? obstacle.width : obstacle.height);
-    return [{ start, end }];
+    return [reverse ? { start: -end, end: -start } : { start, end }];
   }).sort((left, right) => left.start - right.start);
 
-  let position = bounds[positionIndex];
+  // Reflect intervals for a leftward/upward search, so the same sweep
+  // finds the first slot that fits in all four directions.
+  const offset = reverse ? -shiftSize : 0;
+  let position = Math.max(reverse ? -bounds[positionIndex] + offset : bounds[positionIndex], -MAX_DIAGRAM_COORDINATE + offset);
   for (const { start, end } of intervals) {
     if (position + shiftSize <= start) break;
     if (position < end) position = Math.ceil(end) + 8;
   }
-  if (!Number.isFinite(position) || position > MAX_DIAGRAM_COORDINATE) return null;
+  if (!Number.isFinite(position) || position > MAX_DIAGRAM_COORDINATE + offset) return null;
   const placed: LabelBounds = [...bounds];
-  placed[positionIndex] = position;
+  placed[positionIndex] = reverse ? -position + offset : position;
   return placed;
+}
+
+function nearestExteriorLabel(
+  bounds: LabelBounds, obstacles: readonly DiagramLayoutBounds[],
+): LabelBounds | null {
+  const distance = (candidate: LabelBounds) =>
+    Math.abs(candidate[0] - bounds[0]) + Math.abs(candidate[1] - bounds[1]);
+  const candidates = [
+    shiftLabelPastObstacles(bounds, obstacles, "x"),
+    shiftLabelPastObstacles(bounds, obstacles, "y"),
+    shiftLabelPastObstacles(bounds, obstacles, "x", true),
+    shiftLabelPastObstacles(bounds, obstacles, "y", true),
+  ].filter(candidate => candidate !== null);
+  return candidates.sort((a, b) => distance(a) - distance(b))[0] ?? null;
 }
 
 /** Place editable connector labels before sending the document update. */
@@ -408,15 +455,13 @@ export function sizeNewConnectorLabels(
       x: (start.x + end.x) / 2, y: (start.y + end.y) / 2,
     });
     if (source.id === target.id) {
-      // Imported self-loops use the right and top ports. Either corridor
-      // from the exterior corner keeps the label outside the node.
+      // Imported self-loops use the right and top ports. Prefer that
+      // corner and fall back to the opposite corner if the first is boxed in.
       bounds[0] = Math.ceil(source.x + source.width + 8);
       bounds[1] = Math.floor(source.y - bounds[3] - 8);
-      const right = shiftLabelPastObstacles(bounds, obstacles, "x");
-      const down = shiftLabelPastObstacles(bounds, obstacles, "y");
-      const best = right && down
-        ? right[0] - bounds[0] <= down[1] - bounds[1] ? right : down
-        : right ?? down;
+      const best = nearestExteriorLabel(bounds, obstacles) ?? nearestExteriorLabel([
+        Math.floor(source.x - bounds[2] - 8), Math.ceil(source.y + source.height + 8), bounds[2], bounds[3],
+      ], obstacles);
       if (!best) throw new RangeError("No free canvas space for the self-loop label. Choose a different origin.");
       bounds = best;
     }

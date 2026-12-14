@@ -441,7 +441,7 @@ async function testToolContract() {
     expectToolFailure(await deleteBlob({ workspaceId: "workspace-1", key: "blob-key" }), {
       code: "blob_delete_failed",
       retryable: false,
-      status: "failed",
+      status: "unconfirmed",
       error: /blob deletion timed out/,
     }, "delete exception");
     mutationBehavior.cleanup = "throw";
@@ -451,7 +451,7 @@ async function testToolContract() {
     }), {
       code: "blob_cleanup_failed",
       retryable: false,
-      status: "failed",
+      status: "unconfirmed",
       error: /blob cleanup timed out/,
     }, "cleanup exception");
 
@@ -1093,6 +1093,21 @@ async function testGetBlobOutputPathContract() {
     assert.equal(await readFile(path.join(limitDirectory, "keep.bin"), "utf8"), "keep", "a failed download must keep the existing file");
     assert.deepEqual(await entries(limitDirectory), ["keep.bin"]);
     assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "c.bin"), maxBytes: 16 })).size, 16);
+
+    // Even a stream that reports a clean end must agree with a declared wire length.
+    for (const overwrite of [false, true]) {
+      const filename = overwrite ? "keep.bin" : "incomplete.bin";
+      const output = path.join(limitDirectory, filename);
+      const target = await resolveBlobOutputTarget(output, filename, [root]);
+      const body = (async function* () { yield Buffer.from("short"); })();
+      const headers = new Headers({ "content-length": "10" });
+      await assert.rejects(
+        writeBlobOutput({ body, headers }, target, { maxBytes: 16, overwrite, fileRoots: [root] }),
+        /did not match its declared Content-Length/,
+      );
+    }
+    assert.equal(await readFile(path.join(limitDirectory, "keep.bin"), "utf8"), "keep");
+    assert.deepEqual((await entries(limitDirectory)).sort(), ["c.bin", "keep.bin"]);
 
     // A missing blob creates neither the file nor its parent directories.
     failed(await getBlob({ workspaceId: "workspace-1", key: "missing.png", outputPath: path.join(root, "never", "missing.png") }), /was not found/, "missing blob", "blob_not_found");
