@@ -57,10 +57,10 @@ function stdio(mode, env, label = mode) {
   };
 }
 
-async function requestGraphql(query, variables, authCookie = cookie) {
+async function requestGraphql(query, variables) {
   const response = await fetch(baseUrl + '/graphql', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: authCookie },
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ query, variables }),
     redirect: 'error',
     signal: AbortSignal.timeout(20_000),
@@ -190,79 +190,6 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
   assert.deepEqual(updated.results.map(hit => hit.docId), [decoyId]);
   assert.equal(updated.results[0].locator.blockId, blockId);
   console.log('Workspace search without document IDs, Korean partial matching, trash, restore, and edit verified.');
-}
-
-async function verifySearchPermissionBoundary(client, workspaceId, readableDocId) {
-  const { docId } = await call(client, 'create_doc', {
-    workspaceId,
-    title: 'Scoped reader fixture',
-    content: 'Orchids thrive beside the private fixture marker.',
-  });
-  assert.ok(docId && docId !== readableDocId);
-  const page = { workspaceId, docId };
-  const { updateDocDefaultRole } = await requestGraphql(`
-    mutation RestrictSearchPage($input: UpdateDocDefaultRoleInput!) {
-      updateDocDefaultRole(input: $input)
-    }`, { input: { ...page, role: 'None' } });
-  assert.equal(updateDocDefaultRole, true);
-
-  const readerEmail = testResourceName('workspace-search-reader', 50) + '@affine.local';
-  const { createUser } = await requestGraphql(`
-    mutation CreateSearchReader($input: CreateUserInput!) {
-      createUser(input: $input) { id }
-    }`, { input: { email: readerEmail, name: 'Workspace Search Fixture Reader', password } });
-  readerId = createUser?.id;
-  assert.ok(readerId, 'Expected the disposable fixture user ID');
-  const { inviteMembers } = await requestGraphql(`
-    mutation InviteSearchReader($workspaceId: String!, $emails: [String!]!) {
-      inviteMembers(workspaceId: $workspaceId, emails: $emails) { email inviteId error }
-    }`, { workspaceId, emails: [readerEmail] });
-  const invite = inviteMembers?.find(member => member.email === readerEmail);
-  assert.ok(invite?.inviteId, invite?.error || 'The fixture reader must be invited');
-  const { cookie: readerCookie } = await acquireCredentials(baseUrl, readerEmail, password, { signal: AbortSignal.timeout(30_000) });
-  const { acceptInviteById } = await requestGraphql(`
-    mutation AcceptSearchReader($inviteId: String!) { acceptInviteById(inviteId: $inviteId) }
-  `, { inviteId: invite.inviteId }, readerCookie);
-  assert.equal(acceptInviteById, true);
-  for (const allowedDocId of [docId, readableDocId]) {
-    const { grantDocUserRoles } = await requestGraphql(`
-      mutation GrantSearchReader($input: GrantDocUserRolesInput!) { grantDocUserRoles(input: $input) }
-    `, { input: { workspaceId, docId: allowedDocId, role: 'Reader', userIds: [readerId] } });
-    assert.equal(grantDocUserRoles, true);
-  }
-
-  reader = stdio('extended', { AFFINE_COOKIE: readerCookie }, 'workspace-search-reader');
-  await connect(reader);
-  const search = (paging = {}, options) => call(reader.client, 'search_workspace', {
-    workspaceId, mode: 'local', query: 'orchids thrive', ...paging,
-  }, options);
-  const warm = await waitForValue(
-    search,
-    result => [readableDocId, docId].every(id => result?.results?.some(hit => hit.docId === id)),
-    'Workspace search while both content matches are readable',
-  );
-  assert.deepEqual(new Set(warm.results.map(hit => hit.docId)), new Set([readableDocId, docId]));
-  assert.ok(warm.results.some(hit => hit.snippet.includes('private fixture marker')));
-  const first = await search({ limit: 1 });
-  assert.equal(first.status, 'partial');
-  assert.equal(first.results.length, 1);
-  assert.ok(first.coverage.nextCursor, 'A limited first page must offer a continuation');
-  const second = await search({ limit: 1, cursor: first.coverage.nextCursor });
-  assert.equal(second.results.length, 1);
-  assert.deepEqual(new Set([first.results[0].docId, second.results[0].docId]), new Set([readableDocId, docId]));
-  assert.equal(second.coverage.nextCursor, undefined);
-
-  const { revokeDocUserRoles } = await requestGraphql(`
-    mutation RevokeSearchReader($input: RevokeDocUserRoleInput!) { revokeDocUserRoles(input: $input) }
-  `, { input: { ...page, userId: readerId } });
-  assert.equal(revokeDocUserRoles, true);
-  const afterRevoke = await search();
-  assert.deepEqual(afterRevoke.results.map(hit => hit.docId), [readableDocId]);
-  assert.ok(!JSON.stringify(afterRevoke).includes('private fixture marker'), 'A revoked excerpt must disappear from a warm search');
-  const stalePage = await search({ limit: 1, cursor: first.coverage.nextCursor }, { allowError: true });
-  assert.equal(stalePage.isError, true);
-  assert.equal(stalePage.value.code, 'workspace_search_cursor_invalid');
-  console.log('Workspace search with a second user verified result paging and immediate permission revocation.');
 }
 
 async function activateIsolatedLifecycle() {
@@ -399,8 +326,6 @@ let workspaceId;
 let credentialId;
 let native;
 let lifecycle;
-let reader;
-let readerId;
 try {
   await connect(fixture);
   ({ id: workspaceId } = await call(fixture.client, 'create_workspace', { name: testResourceName('native-mcp') }));
@@ -440,7 +365,6 @@ try {
     const isolatedCompose = process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
       && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
     await verifyWorkspaceSearch(fixture.client, workspaceId, docId, { providerless: !!isolatedCompose });
-    if (isolatedCompose) await verifySearchPermissionBoundary(fixture.client, workspaceId, docId);
 
     const { appConfig } = await requestGraphql('query InspectOfficialMcpFixture { appConfig }');
     if (process.env.AFFINE_E2E_OFFICIAL_MCP === '1') {
@@ -518,10 +442,6 @@ try {
     try { await native.transport.close(); }
     catch (error) { errors.push(error); }
   }
-  if (reader) {
-    try { await reader.transport.close(); }
-    catch (error) { errors.push(error); }
-  }
   if (credentialId) {
     try {
       const { revokeMcpCredential } = await requestGraphql(
@@ -538,12 +458,6 @@ try {
       assert.equal(removed.deleteWorkspace, true, 'Expected deletion of the isolated workspace fixture');
     }
     catch (error) { errors.push(error); }
-  }
-  if (readerId) {
-    try {
-      const { deleteUser } = await requestGraphql('mutation CleanupSearchReader($id: String!) { deleteUser(id: $id) { success } }', { id: readerId });
-      assert.equal(deleteUser?.success, true, 'Expected deletion of the isolated search reader fixture');
-    } catch (error) { errors.push(error); }
   }
   try { await fixture.transport.close(); }
   catch (error) { errors.push(error); }

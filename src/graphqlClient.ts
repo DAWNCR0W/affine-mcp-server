@@ -334,6 +334,9 @@ export class GraphQLClient {
       if (codes.some(code => /^(FORBIDDEN|ACCESS_DENIED|PERMISSION_DENIED)$/i.test(code))) {
         throw new ToolFailure(message, "access_denied");
       }
+      if (codes.some(code => /^(?:TOO_MANY_REQUESTS?|RATE_LIMITED)$/i.test(code))) {
+        throw new ToolFailure(message, "rate_limited");
+      }
       if (errors.length === 1) {
         const extensions = isRecord(errors[0].extensions) ? errors[0].extensions : {};
         const identifier = extensions.name ?? errors[0].name ?? extensions.code;

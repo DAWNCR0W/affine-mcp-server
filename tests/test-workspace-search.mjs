@@ -206,6 +206,8 @@ try {
   }
   unavailable = undefined;
   unavailable = "Search provider not found.";
+  errorName = "TOO_MANY_REQUEST";
+  await assert.rejects(search({ query: "release", limit: 5 }), { code: "rate_limited" });
   errorName = "SEARCH_PERMISSION_SYNCING";
   await assert.rejects(search({ query: "release", limit: 5 }));
   unavailable = undefined;
