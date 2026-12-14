@@ -2,21 +2,27 @@
 
 # AFFiNE MCP Server
 
-**Connect your AI client to AFFiNE workspaces.**
+**Search, edit and back up AFFiNE workspaces from your MCP client.**
 
-Search and edit documents, update databases, and build edgeless canvases with MCP.
+Find text in pages, database cells and Edgeless canvases. Preview a Markdown
+patch, sync rows by external key or turn a diagram into editable shapes.
+Connect to AFFiNE Cloud or a self-hosted instance.
 
-[![Release version](https://img.shields.io/badge/version-3.18.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.19.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
-[Quick start](#quick-start) · [Docker and HTTP](#choose-your-path) · [Tool reference](docs/tool-reference.md) · [Troubleshooting](#verify-your-setup)
+[Quick start](#quick-start) · [Search](#search-with-or-without-an-index) · [Workflows](#tool-surface) · [Docker and HTTP](#docker-and-http) · [Tool reference](docs/tool-reference.md)
 
 </div>
 
 ## Quick Start
 
-Use Node.js **20.18.1 or newer** for the local CLI. The server connects to AFFiNE Cloud or a self-hosted AFFiNE instance.
+Use Node.js **24** for the local CLI (minimum **20.18.1**) and a server-backed
+AFFiNE workspace. Browser-local workspaces are inaccessible to this server.
+
+> **Upgrading from 3.18.0?** See the [3.19.0 release notes](RELEASE_NOTES.md#version-3190-2026-12-14)
+> for changes to saved credentials, CSV imports and Markdown links.
 
 ### 1. Install and sign in
 
@@ -69,7 +75,9 @@ affine-mcp workspace your-workspace-id
 codex mcp add affine -- affine-mcp
 ```
 
-**Claude Code**
+**Claude Code and other JSON clients**
+
+Add this entry to your MCP configuration (for example, `.mcp.json` for Claude Code).
 
 ```json
 {
@@ -90,7 +98,86 @@ affine-mcp status
 affine-mcp doctor
 ```
 
-Once connected, ask your client to list the AFFiNE workspaces it can access.
+For a read-only first check, ask your client to list the first five pages in
+the selected workspace. If a tool is missing, check `tools/list` and the active
+[profile](#control-what-clients-see). See [connection diagnostics](#verify-your-setup).
+
+## Choose an AFFiNE connection
+
+| `AFFINE_MCP_MODE` | Credentials | With the full profile |
+| --- | --- | --- |
+| `extended` (default) | Your AFFiNE account | 143 tools for search, reading, writing and maintenance |
+| `native` | A workspace key issued by AFFiNE's official MCP service | `native_capabilities`, `native_search` and `native_read_document` |
+| `hybrid` | Both, configured separately | All 146 tools, with native reads under the workspace key and extended operations under the account |
+
+For a new installation, [guided setup](docs/setup.md) combines login,
+workspace selection and client configuration. Start with `knowledge` for
+reading and search, or `essentials` for a small editing toolkit. Apply the
+printed snippet and reconnect the client.
+
+```bash
+affine-mcp setup --mode extended --profile essentials --client codex
+affine-mcp doctor
+```
+
+Extended tools use the account session. Native calls always use the
+[official workspace key](docs/native-mcp.md). A hosted client's bearer
+token or OAuth login authenticates the client to this MCP server separately.
+
+## Search with or without an index
+
+Call `search_workspace` in extended or hybrid mode. With a default workspace,
+the following is a complete input.
+
+```json
+{"query":"release checklist","limit":10}
+```
+
+The default `auto` mode tries AFFiNE's keyword index. If a search provider
+is unavailable, as on some self-hosted 0.27.4 installations, the server can
+discover pages, check access and search their current text. A successful empty
+index result stays empty. Access, authentication and network failures do not
+trigger a broader search.
+
+| Need | What to use |
+| --- | --- |
+| Find a recent edit before reindexing | `search_workspace` with `mode: "local"`. It also matches Hangul across spacing differences such as `릴리스일정` and `릴리스 일정`. |
+| Prefer exact matches, then related passages | `mode: "hybrid"` ranks locally. This search option works in an extended deployment without an official key. |
+| Limit the search to known pages | Supply 1–20 permitted `docIds`. They are required with a document allowlist. |
+| Require the server index | `mode: "indexed"` reports an unavailable index without falling back to document downloads. |
+| Use only the official MCP credential | `native_search` can check Markdown for supplied `docIds` when the provider is unavailable. Without IDs it cannot enumerate the workspace in this case. |
+
+**Check coverage before concluding there are no matches.** Local discovery
+examines up to 100 candidate documents per page. When `coverage.nextCursor`
+is present, repeat the same request in the same session with that value in
+`cursor`, even if there were no hits. Check `status`, `coverage` and `warnings`
+for skipped or truncated content. Local matching reads from AFFiNE and keeps
+its optional SQLite index in memory. It does not search file contents.
+
+[Search modes and limits](docs/workspace-search.md) · [Semantic search in selected pages](docs/semantic-search.md) · [Official search fallback](docs/native-mcp.md#search-without-a-provider)
+
+## Tool Surface
+
+| Workflow | Start here |
+| --- | --- |
+| Edit a page | Find the block with `find_blocks`, [preview a patch](docs/markdown-patch.md) and pass its `revision` as `expectedRevision` to `patch_doc_markdown`. Check the result with `verify_doc_changes`. |
+| Maintain a database | [Preview upserts or CSV imports](docs/database-sync.md) by external key. Apply with `dryRun: false` and the preview revision. Use `spreadsheetEscaped: true` when reimporting this server's CSV exports. |
+| Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
+| Organize a workspace | [Audit duplicate pages and broken links](docs/workspace-audit.md), then review the candidates before changing tags, collections or page placement. |
+| Migrate data | Use `prepare_external_import` on caller-supplied [documents](docs/integration-documents.md) or [rows](docs/integration-rows.md). Review warnings before writing. |
+| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. |
+| Collaborate | [Read comments, check notifications and handle attachments](docs/tool-reference.md). |
+
+A single server process [coordinates writes per workspace](docs/configuration-and-deployment.md#concurrent-writes).
+On `STALE_DOCUMENT_REVISION`, read and preview again. Other processes and
+AFFiNE editors can still write concurrently. For repeated jobs, enable
+[operation receipts](docs/operations.md) and use one ID per intended write.
+Check an interrupted write before retrying.
+
+Before a Markdown migration, run `export_with_fidelity_report`. Markdown
+stores image and attachment links without the files. Reimporting those links
+into a new page cannot restore the original attachments. Protect native
+backup bundles like the original documents.
 
 ### Try a canvas
 
@@ -101,52 +188,33 @@ Once connected, ask your client to list the AFFiNE workspaces it can access.
   <img src="docs/assets/readme-release-plan-light.png" alt="Release plan canvas with arrows connecting Draft, Review, and Ship" width="760">
 </picture>
 
-The illustration renders the shapes and connectors saved by `add_surface_elements` and read back with `get_edgeless_canvas`. [Edgeless canvas cookbook](docs/edgeless-canvas-cookbook.md)
+Use the `canvas` or `full` profile for this example. The illustration renders the shapes and connectors saved by `add_surface_elements` and read back with `get_edgeless_canvas`. [Edgeless canvas cookbook](docs/edgeless-canvas-cookbook.md)
 
-## Overview
-
-The MCP server uses the workspace permissions of the configured AFFiNE account
-and returns structured results that a client can use in its next tool call.
-
-<details>
-<summary>How requests reach AFFiNE</summary>
-
-```mermaid
-flowchart LR
-    client["MCP client"] -->|"stdio or HTTP"| server["AFFiNE MCP Server"]
-    server -->|"GraphQL, REST, WebSocket"| affine["AFFiNE Cloud or self-hosted"]
-```
-
-</details>
-
-With one server process, writes are coordinated per workspace. Pass the revision
-from a document read as `expectedRevision` to reject edits based on stale
-content. [Concurrent writes](docs/configuration-and-deployment.md#concurrent-writes)
-
-## Choose Your Path
+## Docker and HTTP
 
 | Setup | Where the server runs | Guide |
 | --- | --- | --- |
 | Local stdio | The MCP client starts the CLI on your machine | [Quick start](#quick-start) |
 | Docker | A container exposes an authenticated HTTP endpoint | [Docker setup](docs/getting-started.md#path-c-run-from-the-docker-image) |
-| Hosted HTTP | Your server serves remote MCP clients over HTTPS | [HTTP mode and OAuth](docs/configuration-and-deployment.md#http-mode) |
+| Hosted HTTP | Your server serves remote MCP clients over HTTPS | [HTTP mode and OAuth](docs/configuration-and-deployment.md#http-mode-1) |
 
 <details>
 <summary>Run a local Docker example</summary>
 
-This self-hosted AFFiNE example publishes the MCP port on loopback. Replace the
-AFFiNE credentials and use a strong, unique MCP bearer token.
+This self-hosted AFFiNE example publishes the MCP port on loopback. First export
+`AFFINE_EMAIL`, `AFFINE_PASSWORD` and a strong, unique `AFFINE_MCP_HTTP_TOKEN`
+from your secret manager. Replace the example AFFiNE URL and set the same
+MCP token in the client in place of `your-strong-secret`.
 
 ```bash
 docker run -d \
   -p 127.0.0.1:3000:3000 \
   -e MCP_TRANSPORT=http \
   -e AFFINE_BASE_URL=https://your-affine-instance.com \
-  -e AFFINE_EMAIL=you@example.com \
-  -e AFFINE_PASSWORD=your-password \
+  -e AFFINE_EMAIL -e AFFINE_PASSWORD \
   -e AFFINE_MCP_AUTH_MODE=bearer \
-  -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.18.0
+  -e AFFINE_MCP_HTTP_TOKEN \
+  ghcr.io/dawncr0w/affine-mcp-server:3.19.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -181,47 +249,34 @@ the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-br
 | Node.js | 20.18.1 minimum, with CI on release lines 20, 22, 24, and 26 |
 | AFFiNE Cloud | Signed-in browser session cookie for the external GraphQL connection |
 | Self-hosted AFFiNE | Email/password or session cookie. Compatible GraphQL bearer tokens work on deployments that still accept them. |
+| Official MCP adapters | Enable MCP for the target workspace and supply its own read-only key in native or hybrid mode. |
 | MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
 Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
-0.27.5-beta.3. This release was tested with 0.27.4 and 0.27.5-beta.4. Lifecycle-enabled
-workspaces require the protocol-2 override for reads. Selecting protocol 2
-rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
+0.27.5-beta.3. CI runs the end-to-end suite against the pinned AFFiNE `0.27.4` image
+and `0.27.5-beta.6` and records the resolved versions. Lifecycle-enabled
+workspaces require the protocol-2 override. Writes require a separate
+[explicit opt-in on verified servers](docs/protocol2.md). [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
-## Tool Surface
+## Control what clients see
 
-| Workflow | What you can do |
+Profiles reduce the tools advertised by the active connection. Set
+`AFFINE_TOOL_PROFILE` or choose a [setup profile](docs/setup.md).
+
+| Profile | Use it for |
 | --- | --- |
-| Documents | Find, read, tag, move, publish, and export pages. Create native blocks from Markdown, compose pages from sections, or instantiate native templates. |
-| Databases | Compose tables from intent, query and edit rows, and update columns, select options, and view settings. |
-| Edgeless canvas | Arrange frames, notes, and images. Add shapes and connectors, then read back geometry and ownership. |
-| Workspace organization | Browse linked documents, manage collections and custom properties, and create workspace blueprints. |
-| Collaboration | Read and manage comments, check notifications, and work with blob attachments. |
+| `knowledge`, `read_only` | Focused retrieval or broader inspection and export. OAuth defaults to `read_only`. |
+| `essentials`, `core`, `authoring` | Focused page edits, everyday workspace tasks or broader authoring. |
+| `project`, `canvas` | Database and project work or visual editing. |
+| `automation`, `migration` | Scripted workflows or moving content between systems. |
+| `full`, `compact` | All tools for the connection or a shorter list that favors batch operations. Both can include writes. A fresh non-OAuth server defaults to `full` without a saved profile. |
 
-The [edgeless cookbook](docs/edgeless-canvas-cookbook.md) shows a canvas assembled
-from frames, connectors, and native notes. See the [tool reference](docs/tool-reference.md)
-for supported operations and exact arguments.
-
-Use `export_with_fidelity_report` before a Markdown migration. Markdown re-import
-cannot restore attachment blocks or their metadata from blob links.
-
-### Control what clients see
-
-| Profile | Surface |
-| --- | --- |
-| `full` | Complete tool surface. Default outside OAuth mode. |
-| `authoring` | Writing and editing tools for content authors. |
-| `core` | Everyday workspace discovery, document editing, tags, and database tasks. |
-| `read_only` | Discovery, reading, inspection, and exports. Default in OAuth mode. |
-| `compact` | Full permissions with five single-item tools hidden in favor of batch calls. |
-
-Set `AFFINE_TOOL_PROFILE` and limit individual operations further with
-`AFFINE_DISABLED_GROUPS` or `AFFINE_DISABLED_TOOLS`. [Profile reference and migration examples](docs/configuration-and-deployment.md#use-a-tool-profile)
-
-Use `tools/list` to inspect the tools a client can call. `get_capabilities`
-reports feature support and the currently enabled tool names. The
-[tool manifest](tool-manifest.json) lists the canonical names. Pass
-`{"view":"summary"}` for the active profile and tool counts.
+Use [access policies](docs/access-policy.md) to restrict tools, workspaces
+or documents, including per-caller rules for OAuth. You can also disable
+[groups or individual tools](docs/configuration-and-deployment.md#use-a-tool-profile).
+Check `tools/list` for the actual surface. Where enabled, `get_capabilities`
+accepts `{"view":"summary"}` for the active profile and counts. The
+[manifest](tool-manifest.json) lists all canonical names.
 
 ### Keep responses focused
 
@@ -263,12 +318,14 @@ Use `affine-mcp help <command>` for subcommand options. Snippets for
 `claude`, `cursor`, or `all` are also available. Add `--env` only when you want
 an explicit environment snapshot that can include credentials.
 Settings that support saved config resolve in the order environment, saved
-config, then defaults. HTTP limits and WebSocket overrides use environment variables only.
+config, then defaults. Saved credentials, headers and the GraphQL path apply
+only to their saved AFFiNE base URL. When changing servers, provide matching
+credentials or log in again. HTTP limits and WebSocket overrides use environment variables only.
 [Snippet options](docs/client-setup.md#advanced-explicit-environment-snapshot) · [Environment and advanced connection settings](docs/configuration-and-deployment.md#configuration-precedence) · [First-run troubleshooting](docs/getting-started.md#common-first-run-failures)
 
 ## Security and Scope
 
-- Use a dedicated, least-privilege AFFiNE account for unattended deployments. This server accesses server-backed workspaces. Browser-local workspaces stay in the browser.
+- Use a dedicated, least-privilege AFFiNE account for unattended deployments. OAuth clients share the configured upstream identity.
 - Protect hosted MCP endpoints with HTTPS and authentication. Send bearer tokens in the authorization header. In OAuth mode, a write-capable profile requires `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true`.
 - Keep passwords and session cookies out of source control. For GUI clients, put both `affine-mcp` and `node` on the client's `PATH`. [GUI troubleshooting](docs/client-setup.md#gui-client-path-troubleshooting)
 - Use `trash_doc` for recoverable cleanup. Some AFFiNE versions acknowledge `delete_doc` while retaining the body. Use `contentAbsenceVerified` to confirm permanent deletion. [Deletion contract](docs/tool-reference.md#documents)
@@ -284,8 +341,17 @@ npm ci
 npm run ci
 ```
 
-Run the built server with `node dist/index.js`. Use `npm run test:docs` for
-documentation checks, `npm run test:comprehensive` for the Docker-backed tool
+Run `node bin/affine-mcp --version` to check the build. To try this checkout
+without replacing a global installation, run `node bin/affine-mcp setup`
+and register the absolute path to this checkout's `bin/affine-mcp` in place
+of the bare command in the printed snippet. For Codex CLI on macOS or Linux,
+run this from the project root.
+
+```bash
+codex mcp add affine-dev -- node "$PWD/bin/affine-mcp"
+```
+
+Use `npm run test:docs` for documentation checks, `npm run test:comprehensive` for the Docker-backed tool
 suite, or `npm run test:e2e` for the API and browser suites. Live tests require
 a disposable AFFiNE instance. [Contributor guide](CONTRIBUTING.md)
 

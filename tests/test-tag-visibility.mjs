@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { testResourceName, testTempPath } from './require-destructive-test-safety.mjs';
+import { destructiveTestTarget, testResourceName, testRunId, testTempPath } from './require-destructive-test-safety.mjs';
 
 /**
  * E2E regression test: tag visibility data path.
@@ -9,12 +9,17 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  *
  * Writes tests/test-tag-visibility-state.json for Playwright verification.
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { acquireCredentials } from './acquire-credentials.mjs';
+import { resolveIsolatedComposeGateway } from './compose-gateway.mjs';
+import { connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from '../dist/ws.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_PATH = path.resolve(__dirname, '..', 'dist', 'index.js');
@@ -30,6 +35,57 @@ function parseContent(result) {
   const text = result?.content?.[0]?.text;
   if (!text) return null;
   try { return JSON.parse(text); } catch { return text; }
+}
+
+async function archiveFixtureVersion(compose, { workspaceId, docId }) {
+  if (!/^[0-9a-f-]{36}$/i.test(workspaceId) || !/^[\w-]{10}$/.test(docId)) {
+    throw new Error('Invalid generated history fixture IDs');
+  }
+  const { cookie } = await acquireCredentials(BASE_URL, EMAIL, PASSWORD, { signal: AbortSignal.timeout(10_000) });
+  const endpoint = new URL('/graphql', destructiveTestTarget.target).href;
+  const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie);
+  let version;
+  try {
+    await joinWorkspace(socket, workspaceId);
+    version = await loadDoc(socket, workspaceId, docId);
+  } finally {
+    socket.disconnect();
+  }
+  const { missing, timestamp } = version;
+  if (typeof missing !== 'string' || missing.length > 32_768 || !Number.isSafeInteger(timestamp) || timestamp <= 0) {
+    throw new Error('AFFiNE did not return the original fixture version');
+  }
+  const snapshot = Buffer.from(missing, 'base64');
+  if (snapshot.length <= 2) throw new Error('AFFiNE returned an empty original fixture version');
+  const snapshotTime = new Date(timestamp).toISOString();
+  // The newer native reader merges pending updates without saving history.
+  // Archive the real original snapshot in the per-run database before editing.
+  // The browser still exercises AFFiNE's history list, preview and recover APIs.
+  const sql = `
+    INSERT INTO snapshot_histories (workspace_id, guid, timestamp, blob, expired_at)
+    SELECT :'workspace_id', :'doc_id', :'snapshot_time'::timestamptz,
+           decode(:'snapshot_hex', 'hex'), now() + interval '1 day'
+      WHERE EXISTS (SELECT 1 FROM snapshots WHERE workspace_id = :'workspace_id' AND guid = :'doc_id'
+                    UNION ALL SELECT 1 FROM updates WHERE workspace_id = :'workspace_id' AND guid = :'doc_id')
+    ON CONFLICT (workspace_id, guid, timestamp) DO NOTHING;
+    SELECT EXISTS (
+      SELECT 1 FROM snapshot_histories WHERE workspace_id = :'workspace_id' AND guid = :'doc_id'
+        AND timestamp = :'snapshot_time'::timestamptz AND blob = decode(:'snapshot_hex', 'hex')
+    );
+  `;
+  let persisted;
+  try {
+    persisted = execFileSync('docker', [
+      ...compose, 'exec', '-T', 'postgres', 'sh', '-c',
+      'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -X -qAt -v ON_ERROR_STOP=1 ' +
+        '-v workspace_id="$1" -v doc_id="$2" -v snapshot_time="$3" -v snapshot_hex="$4"',
+      'archive-fixture', workspaceId, docId, snapshotTime, snapshot.toString('hex'),
+    ], { input: sql, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 12_000 });
+  } catch {
+    throw new Error('The isolated database did not accept the original history fixture version');
+  }
+  if (persisted.trim() !== 't') throw new Error('The isolated database did not preserve the original fixture version');
+  return snapshotTime;
 }
 
 async function main() {
@@ -69,18 +125,20 @@ async function main() {
     docId: null,
     docTitle: null,
     tag: null,
+    historyBefore: 'Tag visibility regression verification',
+    historyAfter: 'Text added after the original document version',
     createTagResult: null,
     addTagResult: null,
     readDocResult: null,
     listDocsByTagResult: null,
   };
 
-  async function call(toolName, args = {}) {
+  async function call(toolName, args = {}, timeout = TOOL_TIMEOUT_MS) {
     console.log(`  → ${toolName}(${JSON.stringify(args)})`);
     const result = await client.callTool(
       { name: toolName, arguments: args },
       undefined,
-      { timeout: TOOL_TIMEOUT_MS },
+      { timeout },
     );
 
     if (result?.isError) {
@@ -114,7 +172,7 @@ async function main() {
     const doc = await call('create_doc', {
       workspaceId: state.workspaceId,
       title: state.docTitle,
-      content: 'Tag visibility regression verification',
+      content: state.historyBefore,
     });
     state.docId = doc?.docId;
     if (!state.docId) throw new Error('create_doc did not return docId');
@@ -148,6 +206,31 @@ async function main() {
     if (totalDocs < 1) {
       throw new Error(`list_docs_by_tag totalDocs expected >= 1, got ${totalDocs}`);
     }
+
+    const docScope = { workspaceId: state.workspaceId, docId: state.docId };
+    const archive = process.env.AFFINE_REVISION !== '0.27.4' && process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
+      && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
+    const archivedAt = archive && await archiveFixtureVersion(archive, docScope);
+    const { blockId } = await call('append_block', { ...docScope, type: 'paragraph', text: state.historyAfter });
+    if (!blockId) throw new Error('append_block did not return the history fixture block ID');
+    const updated = await call('read_doc', { ...docScope, blockIds: [blockId] });
+    if (!JSON.stringify(updated?.blocks ?? []).includes(state.historyAfter)) {
+      throw new Error('The current document did not contain the appended history fixture text');
+    }
+    let historyReady = false;
+    const attempts = archivedAt ? 1 : 8;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const histories = await call('list_histories', {
+        workspaceId: state.workspaceId, guid: state.docId, take: 1,
+      }, Math.min(5_000, TOOL_TIMEOUT_MS));
+      if (Array.isArray(histories) && Number.isFinite(Date.parse(histories[0]?.timestamp))
+        && (!archivedAt || Date.parse(histories[0].timestamp) === Date.parse(archivedAt))) {
+        historyReady = true;
+        break;
+      }
+      if (attempt + 1 < attempts) await delay(500);
+    }
+    if (!historyReady) throw new Error('AFFiNE did not persist a restorable history entry for the fixture document');
 
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));
     console.log();

@@ -100,12 +100,35 @@ function flatAxis(block: Block, axis: Axis) {
   };
 }
 
-function tableLayout(block: Block) {
-  const nestedRows = nestedAxis(block, "row");
-  const nestedColumns = nestedAxis(block, "column");
-  const nested = nestedRows.entries.length > 0 && nestedColumns.entries.length > 0;
-  const row = nested ? nestedRows : flatAxis(block, "row");
-  const column = nested ? nestedColumns : flatAxis(block, "column");
+// Resolve the storage once before any destructive mutation. Empty legacy
+// containers may coexist with a flat layout, but two populated layouts would
+// cause edits to disappear or bring old cells back after a later deletion.
+export function writableTableLayout(block: Block) {
+  let nested = false;
+  for (const key of ["prop:rows", "prop:columns", "prop:cells"]) {
+    const value = block.get(key);
+    if (value == null) continue;
+    if (value instanceof Y.Map) nested ||= value.size > 0;
+    else if (record(value)) nested ||= Object.keys(value as object).length > 0;
+    else throw new Error(`Unsupported storage for table ${key}.`);
+  }
+  for (const key of block.keys()) {
+    if (!/^prop:(rows|columns|cells)\./.test(key)) continue;
+    if (nested) throw new Error("Table mixes flat and nested storage. Resolve the conflicting layout before editing.");
+    if (/^prop:(rows|columns)\./.test(key) && key.endsWith(".order") && !/^prop:(rows|columns)\.[^.]+\.order$/.test(key)) {
+      throw new Error("Invalid flat table row or column ID.");
+    }
+  }
+  const row = nested ? nestedAxis(block, "row") : flatAxis(block, "row");
+  const column = nested ? nestedAxis(block, "column") : flatAxis(block, "column");
+  for (const { entries } of [row, column]) {
+    const orders = new Set<string>();
+    for (const { id, order } of entries) {
+      if (!id || id.includes(":")) throw new Error("Invalid table row or column ID.");
+      if (orders.has(order)) throw new Error("Ambiguous table layout with duplicate order keys.");
+      orders.add(order);
+    }
+  }
   if (!row.entries.length || !column.entries.length) {
     throw new Error("Table has no readable row/column layout.");
   }
@@ -173,7 +196,10 @@ export function registerTableMutationTools(server: McpServer, deps: {
 
   function insertColumn(args: Target & { index?: number; header?: string | TextDelta[]; width?: number }) {
     return deps.mutate(args, block => {
-      const table = tableLayout(block);
+      const table = writableTableLayout(block);
+      if (table.row.entries.length > MAX_TABLE_CELLS) {
+        throw new Error(`Table insertion supports at most ${MAX_TABLE_CELLS} new cells per request.`);
+      }
       const { entries, writeAll } = table.column;
       const at = args.index ?? entries.length;
       checkIndex("column", at, entries.length);
@@ -192,7 +218,7 @@ export function registerTableMutationTools(server: McpServer, deps: {
 
   function remove(axis: Axis, args: Target & { index: number }) {
     return deps.mutate(args, block => {
-      const table = tableLayout(block);
+      const table = writableTableLayout(block);
       const { entries, remove } = table[axis];
       checkIndex(axis, args.index, entries.length - 1);
       if (entries.length === 1) throw new Error(`Cannot delete the final table ${axis}.`);
@@ -209,10 +235,13 @@ export function registerTableMutationTools(server: McpServer, deps: {
     inputSchema: {
       ...target,
       index: z.number().int().min(1).optional().describe("Zero-based position of the first new row, from 1 through the current row count. Omit to append. Row 0 is the header."),
-      rows: z.array(z.array(richText)).min(1).optional().describe("Rows to add. Each supplied row must contain exactly one rich-text cell per existing column. Omit to add one empty row."),
+      rows: z.array(z.array(richText)).min(1).max(MAX_TABLE_CELLS).optional().describe("Rows to add. Each supplied row must contain exactly one rich-text cell per existing column. Omit to add one empty row."),
     },
   }, args => deps.mutate(args, block => {
-    const table = tableLayout(block);
+    const table = writableTableLayout(block);
+    if ((args.rows?.length ?? 1) * table.column.entries.length > MAX_TABLE_CELLS) {
+      throw new Error(`Table insertion supports at most ${MAX_TABLE_CELLS} new cells per request.`);
+    }
     const index = args.index ?? table.row.entries.length;
     checkIndex("row", index, table.row.entries.length);
     const rows = args.rows ?? [table.column.entries.map(() => "")];

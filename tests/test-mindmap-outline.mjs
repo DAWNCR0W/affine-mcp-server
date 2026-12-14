@@ -46,6 +46,21 @@ test('invalid or oversized outlines are rejected before any element is written',
   }
 });
 
+test('deep untrusted outlines fail the depth limit before recursive validation or mutation', () => {
+  const f = fixture(), before = f.values.toJSON();
+  let node = { text: 'leaf' };
+  for (let depth = 0; depth < 2000; depth++) node = { text: 'parent', children: [node] };
+  const registered = new Map();
+  registerMindmapTools({ registerTool: (name, options) => registered.set(name, options) }, {}, {}, {});
+  const create = z.object(registered.get('create_mindmap').inputSchema);
+  const outcome = create.safeParse({ docId: 'doc', text: 'Root', children: [node] });
+  assert.equal(outcome.success, false);
+  assert.match(outcome.error.issues[0].message, /maximum depth 64/);
+  assert.throws(() => f.mutate('create', { text: 'Root', children: [node] }), /maximum depth 64/);
+  assert.deepEqual(f.values.toJSON(), before);
+  f.doc.destroy();
+});
+
 test('a maximum-size outline produces a bounded final update with native styles and layout', () => {
   const f = fixture();
   const base = Y.encodeStateAsUpdate(f.doc);

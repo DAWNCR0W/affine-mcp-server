@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { waitForHealthy } from './acquire-credentials.mjs';
 
 import {
   announceRemoteDestructiveTestTarget,
@@ -142,6 +144,83 @@ const unsafeConfiguration = spawnSync(process.execPath, ['tests/configure-test-i
 assert.notEqual(unsafeConfiguration.status, 0, 'remote instance configuration must fail closed');
 assert.match(unsafeConfiguration.stderr, /Refusing destructive tests against non-loopback target/);
 
+const composeFixture = fs.mkdtempSync(path.join(tmpdir(), 'affine-gateway-test-'));
+try {
+  const envFile = path.join(composeFixture, 'compose.env');
+  fs.writeFileSync(envFile, '');
+  fs.writeFileSync(path.join(composeFixture, 'docker'), `#!/bin/sh
+[ "$1" = compose ] && [ "$3" = "$AFFINE_TEST_ENV_FILE" ] &&
+  [ "$5" = affine_mcp_e2e_gateway_run_1 ] || exit 42
+shift 7
+case "$*" in
+  'ps --status running --quiet affine_gateway') printf '%s' "$MOCK_GATEWAY_RUNNING" ;;
+  'port affine_gateway 3010') printf '%s' "$MOCK_GATEWAY_BINDING" ;;
+  *) exit 42 ;;
+esac
+`, { mode: 0o700 });
+  const denyNetwork = 'data:text/javascript,' + encodeURIComponent(
+    'globalThis.fetch = () => { throw new Error("Fixture attempted authentication"); };',
+  );
+  const runGateway = (overrides = {}, args = ['--is-compose-gateway'], script = 'tests/configure-test-instance.mjs') => spawnSync(
+    process.execPath,
+    ['--import', denyNetwork, script, ...args],
+    {
+      cwd: repositoryRoot, encoding: 'utf8', timeout: 5_000,
+      env: {
+        ...process.env,
+        PATH: composeFixture + path.delimiter + process.env.PATH,
+        AFFINE_TEST_RUN_ID: 'Gateway.Run.1',
+        AFFINE_TEST_TMP_DIR: composeFixture,
+        AFFINE_TEST_ENV_FILE: envFile,
+        AFFINE_BASE_URL: 'http://127.0.0.1:37123/',
+        AFFINE_ADMIN_EMAIL: 'fixture@example.test',
+        AFFINE_ADMIN_PASSWORD: 'fixture-password',
+        COMPOSE_PROJECT_NAME: 'affine_mcp_e2e_gateway_run_1',
+        PORT: '37123',
+        MOCK_GATEWAY_RUNNING: 'test-running-gateway',
+        MOCK_GATEWAY_BINDING: '127.0.0.1:37123',
+        ...overrides,
+      },
+    },
+  );
+  assert.equal(runGateway().status, 0, 'the running Compose gateway can enable the official fixture');
+  for (const mismatch of [
+    { AFFINE_BASE_URL: 'http://127.0.0.2:37123' },
+    { AFFINE_BASE_URL: 'http://localhost:37123' },
+    { AFFINE_BASE_URL: 'https://127.0.0.1:37123' },
+    { AFFINE_BASE_URL: 'http://127.0.0.1:37123/subpath' },
+    { AFFINE_BASE_URL: 'http://127.0.0.1:37124', PORT: '37124' },
+    { MOCK_GATEWAY_RUNNING: '' },
+    { MOCK_GATEWAY_BINDING: '0.0.0.0:37123' },
+    { COMPOSE_PROJECT_NAME: 'affine_mcp_e2e_another_run' },
+  ]) {
+    assert.equal(runGateway(mismatch).status, 1, JSON.stringify(mismatch));
+  }
+  const wrongGateway = runGateway({
+    AFFINE_E2E_OFFICIAL_MCP: '1',
+    AFFINE_BASE_URL: 'http://127.0.0.2:37123',
+  }, []);
+  assert.equal(wrongGateway.status, 1);
+  assert.match(wrongGateway.stderr, /official MCP test can only enable Copilot on its isolated Compose gateway/);
+
+  // An explicit lifecycle run outside this disposable stack must fail before
+  // authentication, even if an unrelated remote test was authorized.
+  for (const target of ['http://127.0.0.2:37123', remoteTarget]) {
+    const refused = runGateway({
+      AFFINE_E2E_OFFICIAL_MCP: '1',
+      AFFINE_E2E_PROTOCOL_2: '1',
+      AFFINE_BASE_URL: target,
+      AFFINE_ALLOW_REMOTE_DESTRUCTIVE_TESTS: '1',
+      AFFINE_REMOTE_DESTRUCTIVE_TEST_CONFIRM: confirmation,
+    }, [], 'tests/test-official-live.mjs');
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /Lifecycle activation requires the isolated Compose gateway/);
+    assert.doesNotMatch(refused.stderr, /Fixture attempted authentication/);
+  }
+} finally {
+  fs.rmSync(composeFixture, { recursive: true, force: true });
+}
+
 const generatedEnv = spawnSync(
   'bash',
   ['-c', '. tests/generate-test-env.sh >/dev/null; printf "%s" "$AFFINE_TEST_ENV_FILE"'],
@@ -170,6 +249,50 @@ try {
 
 // Exercise the actual shell retry function without Docker or a live AFFiNE target.
 const e2eRunner = fs.readFileSync(path.join(testDirectory, 'run-e2e.sh'), 'utf8');
+const shellSetupStart = e2eRunner.indexOf('set -euo pipefail');
+const shellSetupEnd = e2eRunner.indexOf('\nSCRIPT_DIR=', shellSetupStart);
+assert.ok(shellSetupStart >= 0 && shellSetupEnd > shellSetupStart, 'E2E shell setup must exist');
+const inheritedLifecycle = spawnSync('bash', [
+  '-c',
+  e2eRunner.slice(shellSetupStart, shellSetupEnd) + '\n[[ -z "${AFFINE_E2E_PROTOCOL_2+x}" ]]',
+], {
+  encoding: 'utf8',
+  env: { ...process.env, AFFINE_E2E_PROTOCOL_2: '1' },
+  timeout: 3_000,
+});
+assert.equal(inheritedLifecycle.status, 0, 'E2E must discard an inherited lifecycle activation flag');
+
+// Match the canary browser namespace without letting an inherited override
+// change the ordinary stable or beta stack.
+const namespaceStart = e2eRunner.indexOf('export AFFINE_E2E_NAMESPACE=');
+const namespaceEnd = e2eRunner.indexOf('\ncompose() {', namespaceStart);
+assert.ok(namespaceStart >= 0 && namespaceEnd > namespaceStart);
+for (const [revision, expected] of [
+  ['0.27.4', 'production'], ['0.27.5-beta.6', 'production'], ['2026.12.12-canary.905', 'dev'],
+]) {
+  const namespace = spawnSync('bash', ['-ec',
+    e2eRunner.slice(namespaceStart, namespaceEnd) + '\nprintf "%s" "$AFFINE_E2E_NAMESPACE"',
+  ], {
+    env: { ...process.env, AFFINE_REVISION: revision, AFFINE_E2E_NAMESPACE: 'inherited' },
+    encoding: 'utf8', timeout: 3_000,
+  });
+  assert.equal(namespace.status, 0, namespace.stderr);
+  assert.equal(namespace.stdout, expected);
+}
+
+// The post-restart probe resolves without a value when the service answers.
+const fetchBeforeProbe = globalThis.fetch;
+const syntheticLoopback = 'http://127.0.0.1:3010';
+const probeResponses = [503, 200, 503];
+try {
+  globalThis.fetch = async () => new Response(null, { status: probeResponses.shift() });
+  assert.equal(await waitForHealthy(syntheticLoopback, 2, 0), undefined);
+  await assert.rejects(waitForHealthy(syntheticLoopback, 1, 0), /AFFiNE not healthy after 1 attempts/);
+  assert.equal(probeResponses.length, 0);
+} finally {
+  globalThis.fetch = fetchBeforeProbe;
+}
+
 const retryStart = e2eRunner.indexOf('acquire_credentials_with_retry() {');
 assert.ok(retryStart >= 0, 'credential retry function must exist');
 const retryEnd = e2eRunner.indexOf('\n}', retryStart);

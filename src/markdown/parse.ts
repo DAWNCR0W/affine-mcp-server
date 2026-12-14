@@ -6,6 +6,7 @@ import {
   isInlineEmbedDelta,
 } from "./richText.js";
 import { markdownItMath } from "./math.js";
+import { isSafeUrlInput, normalizeBlockUrl } from "../urlSafety.js";
 
 type TokenLike = {
   type: string;
@@ -27,13 +28,29 @@ const markdownOptions = {
   maxNesting: MAX_MARKDOWN_NESTING,
 };
 const md = new MarkdownIt(markdownOptions).use(markdownItMath);
+// linkify-it also links bare domains, and .md, .py, .sh, and .rs are country TLDs, so
+// README.md became http://README.md. Like AFFiNE's own GFM import, require a scheme,
+// "www.", or an email address (which linkify-it reports as "mailto:").
+const matchLinks = md.linkify.match.bind(md.linkify);
+md.linkify.match = text => (matchLinks(text) ?? []).filter(
+  link => link.schema.endsWith(":") || /^www\./i.test(link.raw),
+);
 
-type ParseState = {
+type MarkdownParseOptions = {
+  resolveSourceImage?: (url: string) => string | undefined;
+  preserveStandaloneLinks?: boolean;
+};
+
+type ParseState = MarkdownParseOptions & {
   operations: MarkdownOperation[];
   warnings: string[];
   warningSet: Set<string>;
   unsupportedCount: number;
 };
+
+function isRelativeLink(href: string): boolean {
+  return !/^(?:[a-z][a-z0-9+.-]*:|[/\\]{2})/i.test(href);
+}
 
 function addWarning(state: ParseState, warning: string): void {
   if (!state.warningSet.has(warning)) {
@@ -252,7 +269,7 @@ function appendContainedDisplayMath(deltas: TextDelta[], token: TokenLike, state
   return true;
 }
 
-function renderInline(children: TokenLike[]): TextDelta[] {
+function renderInline(children: TokenLike[], state?: ParseState): TextDelta[] {
   function applyAttrs(deltas: TextDelta[], attrs: NonNullable<TextDelta["attributes"]>): TextDelta[] {
     return deltas.map(delta => ({
       insert: delta.insert,
@@ -266,6 +283,7 @@ function renderInline(children: TokenLike[]): TextDelta[] {
       const token = children[i];
       switch (token.type) {
         case "text":
+        case "text_special":
         case "html_inline":
           output.push({ insert: token.content });
           break;
@@ -282,6 +300,10 @@ function renderInline(children: TokenLike[]): TextDelta[] {
           output.push({ insert: "  \n" });
           break;
         case "image": {
+          if (state) {
+            state.unsupportedCount += 1;
+            addWarning(state, "Markdown images inside text or containers were imported as plain text.");
+          }
           const src = getAttr(token, "src");
           const alt = token.content ?? "";
           output.push({ insert: `![${alt}](${src})` });
@@ -373,7 +395,7 @@ function extractSingleLink(children: TokenLike[]): { href: string; text: string 
   return { href, text };
 }
 
-function parseTable(tokens: TokenLike[], start: number, end: number): {
+function parseTable(tokens: TokenLike[], start: number, end: number, state: ParseState): {
   rows: number;
   columns: number;
   tableData: string[][];
@@ -409,7 +431,7 @@ function parseTable(tokens: TokenLike[], start: number, end: number): {
           let deltas: TextDelta[] = [];
           for (let k = j + 1; k < cellClose; k += 1) {
             if (tokens[k].type === "inline") {
-              deltas = renderInline(tokens[k].children ?? []);
+              deltas = renderInline(tokens[k].children ?? [], state);
               cellText = deltaToText(deltas);
               break;
             }
@@ -475,7 +497,7 @@ function collectQuoteText(
   for (let i = start; i < end; i += 1) {
     const token = tokens[i];
     if (token.type === "inline") {
-      const lineDeltas = renderInline(token.children ?? []);
+      const lineDeltas = renderInline(token.children ?? [], state);
       const line = deltaToText(lineDeltas);
       if (line) {
         if (!firstLine) {
@@ -553,7 +575,7 @@ function parseList(
           if (itemDeltas.length > 0) {
             itemDeltas.push({ insert: "\n" });
           }
-          itemDeltas.push(...renderInline(current.children ?? []));
+          itemDeltas.push(...renderInline(current.children ?? [], state));
         }
 
         if (current.type === "math_block" && appendContainedDisplayMath(itemDeltas, current, state)) {
@@ -678,7 +700,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         const levelNum = Number((token.tag ?? "h1").replace("h", ""));
         const level = Math.max(1, Math.min(6, levelNum)) as 1 | 2 | 3 | 4 | 5 | 6;
         const inline = tokens.slice(i + 1, close).find(inner => inner.type === "inline");
-        const headingDeltas = inline ? renderInline(inline.children ?? []) : [];
+        const headingDeltas = inline ? renderInline(inline.children ?? [], state) : [];
         const text = deltaToText(headingDeltas);
         state.operations.push({ type: "heading", level, text, deltas: headingDeltas });
         i = close + 1;
@@ -701,31 +723,48 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         }
 
         const children = inline.children ?? [];
-        const singleLink = extractSingleLink(children);
-        if (singleLink && linkedPageIdFromHref(singleLink.href) === null) {
-          state.operations.push({
-            type: "bookmark",
-            url: singleLink.href,
-            caption: singleLink.text,
-          });
-          i = close + 1;
-          break;
-        }
-
-        if (children.length === 1 && children[0].type === "image") {
-          const imageToken = children[0];
-          const src = getAttr(imageToken, "src");
-          const alt = imageToken.content || undefined;
-          if (src) {
+        const singleLink = state.preserveStandaloneLinks ? null : extractSingleLink(children);
+        if (singleLink && linkedPageIdFromHref(singleLink.href) === null && !isRelativeLink(singleLink.href)) {
+          if (children.some(token => token.type === "image")) {
             state.unsupportedCount += 1;
-            addWarning(state, "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
-            state.operations.push({ type: "bookmark", url: src, caption: alt });
+            addWarning(state, "A Markdown image used as a link label was imported as plain text.");
+          }
+          if (isSafeUrlInput(singleLink.href)) {
+            state.operations.push({ type: "bookmark", url: singleLink.href, caption: singleLink.text });
+          } else {
+            state.unsupportedCount += 1;
+            addWarning(state, "Standalone Markdown links with unsupported destinations were imported as plain text.");
+            state.operations.push({ type: "paragraph", text: singleLink.text });
           }
           i = close + 1;
           break;
         }
 
-        const paragraphDeltas = renderInline(children);
+        const standaloneImage = children.length === 1 && children[0].type === "image";
+        if (standaloneImage) {
+          const imageToken = children[0];
+          const src = getAttr(imageToken, "src");
+          const alt = deltaToString(renderInline(imageToken.children ?? [])) || imageToken.content || undefined;
+          if (isSafeUrlInput(src)) {
+            const url = normalizeBlockUrl(src, "bookmark");
+            const sourceId = url.startsWith("affine://blob/") ? state.resolveSourceImage?.(url) : undefined;
+            if (sourceId) {
+              state.operations.push({ type: "image", sourceId, caption: alt });
+            } else {
+              state.unsupportedCount += 1;
+              addWarning(state, url.startsWith("affine://blob/")
+                ? "Markdown images with AFFiNE blob references unavailable from the source document were imported as bookmarks."
+                : "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
+              state.operations.push({ type: "bookmark", url: src, caption: alt });
+            }
+            i = close + 1;
+            break;
+          }
+          state.unsupportedCount += 1;
+          addWarning(state, "Markdown images with relative, empty, or unsupported destinations were imported as plain text.");
+        }
+
+        const paragraphDeltas = renderInline(children, standaloneImage ? undefined : state);
         const text = deltaToText(paragraphDeltas);
         if (text.length > 0) {
           state.operations.push({ type: "paragraph", text, deltas: paragraphDeltas });
@@ -810,7 +849,7 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
           i += 1;
           break;
         }
-        const parsedTable = parseTable(tokens, i + 1, close);
+        const parsedTable = parseTable(tokens, i + 1, close, state);
         if (!parsedTable) {
           state.unsupportedCount += 1;
           addWarning(state, "Unsupported markdown table structure was ignored.");
@@ -846,12 +885,16 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
   }
 }
 
-export function parseMarkdownToOperations(markdown: string): MarkdownParseResult {
+export function parseMarkdownToOperations(
+  markdown: string,
+  options: MarkdownParseOptions = {},
+): MarkdownParseResult {
   const state: ParseState = {
     operations: [],
     warnings: [],
     warningSet: new Set<string>(),
     unsupportedCount: 0,
+    ...options,
   };
 
   const source = markdown ?? "";

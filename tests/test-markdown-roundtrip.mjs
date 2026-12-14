@@ -495,6 +495,65 @@ function testLinkedPageReferenceBoundaryExport() {
   );
 }
 
+function testFileNamesAndBareDomainsStayPlainText() {
+  for (const text of ['README.md', 'Edit setup.py, then run build.sh.', '//main.rs', 'example.com/a']) {
+    const { operations } = parseMarkdownToOperations(text);
+    assert.deepEqual(operations, [{ type: 'paragraph', text, deltas: [{ insert: text }] }], text);
+
+    const rendered = renderSingleBlock(markdownBlock({ text, textDeltas: operations[0].deltas }));
+    assert.equal(rendered.markdown, text);
+  }
+
+  const { operations } = parseMarkdownToOperations([
+    '# README.md', '- main.rs', '> **setup.py**', '| build.sh |\n| --- |\n| lib.rs |',
+  ].join('\n\n'));
+  assert.deepEqual(operations.map(operation => operation.type), ['heading', 'list', 'quote', 'table']);
+  assert.ok(!JSON.stringify(operations).includes('"link"'));
+}
+
+function testExplicitUrlsAndEmailsStayLinked() {
+  for (const [source, link] of [
+    ['https://example.com/a_b_(c)', 'https://example.com/a_b_(c)'],
+    ['www.example.com/a_b_(c)', 'http://www.example.com/a_b_(c)'],
+    ['WWW.example.com', 'http://www.example.com'],
+    ['me@example.com', 'mailto:me@example.com'],
+    ['john.md@example.com', 'mailto:john.md@example.com'],
+  ]) {
+    const inline = parseMarkdownToOperations(`See README.md, ${source}, and setup.py`).operations[0];
+    assert.deepEqual(inline.deltas.map(delta => [delta.insert, delta.attributes?.link?.toLowerCase()]), [
+      ['See README.md, ', undefined],
+      [source, link],
+      [', and setup.py', undefined],
+    ]);
+
+    const [standalone] = parseMarkdownToOperations(source).operations;
+    assert.equal(standalone.type, 'bookmark', source);
+    assert.equal(standalone.url.toLowerCase(), link);
+  }
+
+  assert.deepEqual(parseMarkdownToOperations('See [README.md](README.md)').operations[0].deltas, [
+    { insert: 'See ' },
+    { insert: 'README.md', attributes: { link: 'README.md' } },
+  ]);
+}
+
+function testStandaloneRelativeLinksAndImages() {
+  const parsed = parseMarkdownToOperations([
+    '[README](./README.md)', '[Runbook](#runbook)', '![Architecture](./images/architecture.png)',
+  ].join('\n\n'));
+  assert.deepEqual(parsed.operations[0].deltas, [{ insert: 'README', attributes: { link: './README.md' } }]);
+  assert.deepEqual(parsed.operations[1].deltas, [{ insert: 'Runbook', attributes: { link: '#runbook' } }]);
+  assert.equal(parsed.operations[2].text, '![Architecture](./images/architecture.png)');
+  assert.equal(parsed.stats.unsupportedCount, 1);
+  assert.match(parsed.warnings[0], /relative.*plain text/);
+
+  const external = parseMarkdownToOperations('![Architecture](https://example.com/image.png)');
+  assert.deepEqual(external.operations, [
+    { type: 'bookmark', url: 'https://example.com/image.png', caption: 'Architecture' },
+  ]);
+  assert.match(external.warnings[0], /external image blobs are not auto-uploaded/);
+}
+
 testRenderCalloutAsAdmonition();
 testParseAdmonitionAsCallout();
 testOnlyUnformattedAdmonitionMarkersCreateCallouts();
@@ -514,4 +573,7 @@ testRichTextAcrossBlockTypes();
 testTableCellRichTextRoundTrip();
 testYTextDeltaCollection();
 testLinkedPageReferenceBoundaryExport();
+testFileNamesAndBareDomainsStayPlainText();
+testExplicitUrlsAndEmailsStayLinked();
+testStandaloneRelativeLinksAndImages();
 console.log('Markdown round-trip tests passed');

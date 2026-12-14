@@ -531,6 +531,24 @@ try {
     JSON.stringify(roundTripEntry?.bounds ?? null),
   );
 
+  const source = readImages.find(block => block.id === imageIds[0]);
+  const restored = await call("append_markdown", {
+    workspaceId: WORKSPACE,
+    docId,
+    markdown: `![Restored](${source.blobUri})`,
+    placement: { parentId: canvas.surfaceBlockId },
+    strict: true,
+  });
+  const restoredCanvas = await call("get_edgeless_canvas", { workspaceId: WORKSPACE, docId });
+  const restoredImage = restoredCanvas.edgelessBlocks.find(block => block.id === restored.blockIds[0]);
+  check(
+    "Markdown restores a visible native surface image with matching dimensions",
+    restoredImage?.flavour === "affine:image" && restoredImage.sourceId === source.sourceId &&
+      restoredImage.bounds?.width === 100 && restoredImage.bounds?.height === 100 &&
+      restoredImage.width === 100 && restoredImage.height === 100,
+    JSON.stringify(restoredImage?.bounds ?? null),
+  );
+
   for (const [index, item] of uploaded.entries()) {
     const blob = await call("get_blob", { workspaceId: WORKSPACE, docId, key: item.key });
     check(`get_blob ${index + 1} matches uploaded bytes`, blob.sha256 === PNG_SHA, `${blob.contentType} ${blob.size}B`);

@@ -129,7 +129,9 @@ try {
   responseBody = '{"data":{"__typename":"Query"},"errors":[]}';
   assert.deepEqual(await gql.request('query { __typename }'), { __typename: 'Query' });
   responseBody = '{"data":null}';
-  assert.equal(await gql.request('query { __typename }'), null);
+  await assert.rejects(gql.request('query { __typename }'), /missing or invalid data/);
+  responseBody = '{"data":{"currentUser":null}}';
+  assert.deepEqual(await gql.request('query { currentUser { id } }'), { currentUser: null });
   responseBody = '{"data":null,"errors":[{"message":"Session expired","extensions":{"code":{},"name":"SESSION_EXPIRED"}}]}';
   await assert.rejects(gql.request('query { __typename }'), { code: 'auth_required' });
   status = 403;

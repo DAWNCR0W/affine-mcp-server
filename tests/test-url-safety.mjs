@@ -176,11 +176,13 @@ function testRuntimeNormalizationAndMarkdownImportPath() {
     url: internalDoc.operations[0].url,
   }).url, 'affine://doc/document-id');
 
-  const dataImage = parseMarkdownToOperations('![image](data:image/png;base64,abc)');
-  assert.equal(dataImage.operations[0]?.type, 'bookmark');
+  const dataImageUrl = 'data:image/png;base64,abc';
+  const dataImage = parseMarkdownToOperations(`![image](${dataImageUrl})`);
+  assert.equal(dataImage.operations[0]?.type, 'paragraph');
+  assert.match(dataImage.warnings[0], /unsupported destinations.*plain text/);
   assert.throws(() => normalizeUrlBearingBlockFields({
-    type: dataImage.operations[0].type,
-    url: dataImage.operations[0].url,
+    type: 'bookmark',
+    url: dataImageUrl,
   }), undefined, 'Markdown image imports must not bypass runtime URL validation');
 }
 

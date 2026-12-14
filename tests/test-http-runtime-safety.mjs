@@ -535,6 +535,69 @@ async function testShutdownWithActiveSession() {
   assert(!server.logs().stderr.includes("forcing remaining"), "transport close should unblock HTTP close");
 }
 
+async function testShutdownDuringSessionCreation() {
+  const previousLimit = process.env.AFFINE_MCP_HTTP_MAX_SESSIONS;
+  process.env.AFFINE_MCP_HTTP_MAX_SESSIONS = "1";
+  const config = {
+    baseUrl: "http://127.0.0.1:3010",
+    graphqlEndpoint: "http://127.0.0.1:3010/graphql",
+    graphqlPath: "/graphql",
+    authMode: "bearer",
+    oauthScopes: ["mcp"],
+    oauthClockSkewSeconds: 60,
+    transportMode: "http",
+    loginAtStart: "async",
+    http: { host: "127.0.0.1", port: 0, allowedOrigins: [], allowAllOrigins: false },
+    oauthAllowServiceWrites: false,
+  };
+  try {
+    for (const route of ["/mcp", "/sse"]) {
+      let started;
+      let release;
+      let failedConnection = false;
+      const creationStarted = new Promise(resolve => { started = resolve; });
+      const creationGate = new Promise(resolve => { release = resolve; });
+      const handle = await startHttpMcpServer(async () => {
+        started();
+        await creationGate;
+        const server = new McpServer({ name: "runtime-shutdown-test", version: "1.0.0" });
+        const connect = server.connect.bind(server);
+        server.connect = async transport => {
+          failedConnection = true;
+          await connect(transport);
+        };
+        return server;
+      }, config);
+      const baseUrl = `http://127.0.0.1:${handle.port}`;
+      const response = route === "/mcp"
+        ? postMcp(baseUrl, initializeBody(35))
+        : fetch(baseUrl + route);
+      try {
+        await Promise.race([
+          creationStarted,
+          response.then(() => { throw new Error(`${route} responded before session creation began`); }),
+        ]);
+        await assertSessionCapacity(await postMcp(baseUrl, initializeBody(36)), 0, 1, 1);
+        const closing = handle.close("Pending session test shutdown");
+        release();
+        const result = await response;
+        assertEqual(result.status, 503, `${route} does not open a session after shutdown begins`);
+        await result.body?.cancel();
+        await closing;
+        assert(!failedConnection, `${route} must not connect its transport after shutdown begins`);
+        assertEqual(handle.sessionCount(), 0, `${route} left no session after shutdown`);
+      } finally {
+        release();
+        await response.then(result => result.body?.cancel()).catch(() => {});
+        await handle.close();
+      }
+    }
+  } finally {
+    if (previousLimit === undefined) delete process.env.AFFINE_MCP_HTTP_MAX_SESSIONS;
+    else process.env.AFFINE_MCP_HTTP_MAX_SESSIONS = previousLimit;
+  }
+}
+
 async function testForcedConnectionDeadline() {
   const server = await startHealthyServer({
     AFFINE_MCP_HTTP_SHUTDOWN_TIMEOUT_MS: "100",
@@ -713,6 +776,7 @@ async function main() {
   await testSessionCapacityActivityAndIdleCleanup();
   await testPendingAndSharedSessionCapacity();
   await testShutdownWithActiveSession();
+  await testShutdownDuringSessionCreation();
   await testForcedConnectionDeadline();
   await testInitializeRequestSurvivesIdleSweep();
   await testLegacySseToolSurvivesIdleSweep();

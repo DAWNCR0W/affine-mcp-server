@@ -15,6 +15,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  * which never exists until the first write — so this also exercises creating a
  * brand-new sub-doc through the sync server.
  */
+import { deepStrictEqual as expectDeepEqual } from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -48,12 +49,6 @@ function expectTruthy(value, message) {
 
 function expectEqual(actual, expected, message) {
   if (actual !== expected) {
-    throw new Error(`${message}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
-  }
-}
-
-function expectDeepEqual(actual, expected, message) {
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     throw new Error(`${message}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { testResourceName, testRunId, testTempPath } from './require-destructive-test-safety.mjs';
+import { destructiveTestTarget, testResourceName, testRunId, testTempPath } from './require-destructive-test-safety.mjs';
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,6 +9,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import * as Y from 'yjs';
 
+import { setTimeout as delay } from 'node:timers/promises';
+import { resolveIsolatedComposeGateway } from './compose-gateway.mjs';
 import { acquireCredentials } from './acquire-credentials.mjs';
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, pushDocUpdate, wsUrlFromGraphQLEndpoint } from '../dist/ws.js';
 
@@ -70,9 +72,8 @@ async function connectClient(cookie, label) {
   transport.stderr?.on('data', chunk => process.stderr.write(`[mcp-${label}] ${chunk}`));
   const client = new Client({ name: `database-row-creators-${label}`, version: '1.0.0' });
   await client.connect(transport);
-  return { transport, call: async (name, args = {}) => parseResult(await client.callTool(
-    { name, arguments: args }, undefined, { timeout: 60_000 },
-  )) };
+  const raw = (name, args = {}) => client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 });
+  return { transport, raw, call: async (name, args) => parseResult(await raw(name, args)) };
 }
 
 async function withPage(cookie, workspaceId, docId, callback) {
@@ -125,6 +126,65 @@ async function persistedRows(cookie, workspaceId, docId, rowIds) {
     assert.ok(block instanceof Y.Map, `row ${rowBlockId} is persisted`);
     return { rowBlockId, createdBy: block.get('prop:meta:createdBy'), createdAt: block.get('prop:meta:createdAt'), title: block.get('prop:text')?.toString() };
   }));
+}
+
+// Share the disposable workspace member with the row tests. A second invitation
+// in the same run hits AFFiNE's quota on recent self-hosted builds.
+async function verifySearchPermissionBoundary(author, cookie, reader, readerId, workspaceId) {
+  const { docId: readableDocId } = await author.call('create_doc', {
+    workspaceId, title: 'Readable search fixture', content: 'Orchids thrive near the window.',
+  });
+  const { docId } = await author.call('create_doc', {
+    workspaceId,
+    title: 'Scoped reader fixture',
+    content: 'Orchids thrive beside the private fixture marker.',
+  });
+  assert.ok(docId && docId !== readableDocId);
+  const page = { workspaceId, docId };
+  const { updateDocDefaultRole } = await graphql(cookie, `
+    mutation RestrictSearchPage($input: UpdateDocDefaultRoleInput!) {
+      updateDocDefaultRole(input: $input)
+    }`, { input: { ...page, role: 'None' } });
+  assert.equal(updateDocDefaultRole, true);
+
+  for (const allowedDocId of [docId, readableDocId]) {
+    const { grantDocUserRoles } = await graphql(cookie, `
+      mutation GrantSearchReader($input: GrantDocUserRolesInput!) { grantDocUserRoles(input: $input) }
+    `, { input: { workspaceId, docId: allowedDocId, role: 'Reader', userIds: [readerId] } });
+    assert.equal(grantDocUserRoles, true);
+  }
+
+  const args = { workspaceId, mode: 'local', query: 'orchids thrive' };
+  const search = (paging = {}) => reader.call('search_workspace', { ...args, ...paging });
+  let warm;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    warm = await search();
+    if ([readableDocId, docId].every(id => warm.results.some(hit => hit.docId === id))) break;
+    if (attempt < 7) await delay(1_000);
+  }
+  assert.deepEqual(new Set(warm.results.map(hit => hit.docId)), new Set([readableDocId, docId]));
+  assert.ok(warm.results.some(hit => hit.snippet.includes('private fixture marker')));
+  const first = await search({ limit: 1 });
+  assert.equal(first.status, 'partial');
+  assert.equal(first.results.length, 1);
+  assert.ok(first.coverage.nextCursor, 'A limited first page must offer a continuation');
+  const second = await search({ limit: 1, cursor: first.coverage.nextCursor });
+  assert.equal(second.results.length, 1);
+  assert.deepEqual(new Set([first.results[0].docId, second.results[0].docId]), new Set([readableDocId, docId]));
+  assert.equal(second.coverage.nextCursor, undefined);
+
+  const { revokeDocUserRoles } = await graphql(cookie, `
+    mutation RevokeSearchReader($input: RevokeDocUserRoleInput!) { revokeDocUserRoles(input: $input) }
+  `, { input: { ...page, userId: readerId } });
+  assert.equal(revokeDocUserRoles, true);
+  const afterRevoke = await search();
+  assert.deepEqual(afterRevoke.results.map(hit => hit.docId), [readableDocId]);
+  assert.ok(!JSON.stringify(afterRevoke).includes('private fixture marker'), 'A revoked excerpt must disappear from a warm search');
+  const stalePage = await reader.raw('search_workspace', { ...args, limit: 1, cursor: first.coverage.nextCursor });
+  assert.equal(stalePage.isError, true);
+  const failure = stalePage.structuredContent ?? JSON.parse(stalePage.content[0].text);
+  assert.equal(failure.code, 'workspace_search_cursor_invalid');
+  console.log('Workspace search with a second user verified result paging and immediate permission revocation.');
 }
 
 async function main() {
@@ -192,6 +252,10 @@ async function main() {
     const bRow = (await persistedRows(editorAuth.cookie, workspaceId, directDoc.docId, [rowByB.rowBlockId]))[0];
     assert.equal(bRow.createdBy, editorUser.id, 'a new MCP session creates rows as B');
     assert.ok(bRow.createdAt >= bCreationStarted && bRow.createdAt <= Date.now());
+
+    if (process.env.AFFINE_E2E_OFFICIAL_MCP === '1' && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId)) {
+      await verifySearchPermissionBoundary(author, authorAuth.cookie, editor, editorUser.id, workspaceId);
+    }
 
     fs.writeFileSync(statePath, JSON.stringify({
       runId: testRunId, baseUrl, workspaceId,

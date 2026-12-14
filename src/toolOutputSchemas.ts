@@ -1,5 +1,6 @@
 import { z, type ZodType } from "zod/v4";
 
+import { OPERATION_STATES, OPERATION_TOOLS } from "./operations.js";
 import { type ToolName } from "./toolSurface.js";
 import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
@@ -57,6 +58,28 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
  * fields remain backward compatible until they are promoted into this map.
  */
 const OUTPUT_SPECS = {
+  prepare_external_import: fallible(spec({ kind: "string", provider: "string", nextTool: "string", count: "number", warnings: "stringArray" }), { documents: "unknownArray", rows: "unknownArray", keyColumn: "string" }),
+  restore_workspace_backup: fallible(spec({ ok: "boolean", status: "string", workspaceId: "string", sourceWorkspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", documents: "unknownArray", warnings: "stringArray" })),
+  validate_workspace_backup: fallible(spec({ ok: "boolean", sourceWorkspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", sizeBytes: "number" })),
+  backup_workspace: fallible(spec({ ok: "boolean", workspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", sizeBytes: "number", bundle: "object" })),
+  audit_workspace: fallible(spec({ workspaceId: "string", coverage: "object", documents: "unknownArray", duplicateTitles: "unknownArray", duplicateContent: "unknownArray", incomingBacklinks: "unknownArray", referenceIssues: "unknownArray", orphanCandidates: "unknownArray", cleanupPlan: "stringArray", warnings: "stringArray" })),
+  semantic_search: fallible(spec({ workspaceId: "string", model: "object", coverage: "object", results: "unknownArray", warnings: "stringArray" })),
+  get_operation_status: fallible(spec({ operationId: "string", state: "string" }), { tool: "string", startedAt: "string", finishedAt: "string", receipt: "object", recoveryGuidance: "string" }),
+  revert_doc_snapshot: fallible(spec({ ok: "boolean", status: "string", workspaceId: "string", docId: "string", snapshotId: "string", revision: "string", snapshotRevision: "string", changed: "boolean" })),
+  create_doc_snapshot: fallible(spec({ ok: "boolean", snapshotId: "string", workspaceId: "string", docId: "string", revision: "string", sha256: "string", sizeBytes: "number", expiresAt: "string" })),
+  auto_layout_canvas: fallible(spec({ mode: "string", workspaceId: "string", docId: "string", revision: "string", direction: "string", nodes: "unknownArray", edges: "unknownArray", warnings: "stringArray" })),
+  mermaid_to_canvas: fallible(spec({ mode: "string", workspaceId: "string", docId: "string", revision: "string", direction: "string", nodes: "unknownArray", edges: "unknownArray", warnings: "stringArray" })),
+  export_database_csv: fallible(spec({ docId: "string", databaseBlockId: "string", columns: "stringArray", rowCount: "number", csv: "string" })),
+  import_database_csv: fallible(spec({ docId: "string", databaseBlockId: "string", keyColumnId: "string", dryRun: "boolean", created: "number", updated: "number", unchanged: "number", rows: "unknownArray", revision: "string" })),
+  upsert_database_rows: fallible(spec({ docId: "string", databaseBlockId: "string", keyColumnId: "string", dryRun: "boolean", created: "number", updated: "number", unchanged: "number", rows: "unknownArray", revision: "string" })),
+  verify_doc_changes: fallible(spec({ workspaceId: "string", docId: "string", revision: "string", revisionMatches: "nullableBoolean", verified: "boolean", checks: "unknownArray", warnings: "stringArray" })),
+  replace_section: fallible(spec({ workspaceId: "string", docId: "string", revision: "nullableString", changes: "unknownArray", changedCount: "number", warnings: "stringArray", verified: "boolean" })),
+  patch_doc_markdown: fallible(spec({ workspaceId: "string", docId: "string", revision: "nullableString", changes: "unknownArray", changedCount: "number", warnings: "stringArray", verified: "boolean" })),
+  preview_doc_changes: fallible(spec({ workspaceId: "string", docId: "string", revision: "string", changes: "unknownArray", changedCount: "number", warnings: "stringArray" })),
+  search_workspace: fallible(spec({ workspaceId: "string", mode: "string", coverage: "object", results: "unknownArray", warnings: "unknownArray" }), { status: "string", indexStatus: "string" }),
+  native_search: fallible(spec({ workspaceId: "string", retrievalMode: "string", hits: "unknownArray" }), { degradedReason: "nullableString", coverage: "object", warnings: "stringArray" }),
+  native_read_document: fallible(spec({ workspaceId: "string", docId: "string", markdown: "string" })),
+  native_capabilities: fallible(spec({ workspaceId: "string", tools: "unknownArray" })),
   add_mindmap_node: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   create_mindmap: fallible(spec({ nodeId: "string", ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray", revision: "string" })),
   get_mindmap: fallible(spec({ ok: "boolean", workspaceId: "string", docId: "string", surfaceBlockId: "string", mindmapId: "string", rootId: "string", layout: "string", layoutType: "number", style: "number", locked: "boolean", lockedBySelf: "boolean", lockedByAncestor: "boolean", nodeCount: "number", nodes: "unknownArray", supportedLayouts: "stringArray" }), { offset: "number", limit: "number", hasMore: "boolean", nextOffset: "nullableNumber" }),
@@ -137,7 +160,7 @@ const OUTPUT_SPECS = {
   move_block: spec({ moved: "boolean", blockId: "string", fromParentId: "nullableString", toParentId: "string", fromIndex: "number", toIndex: "number", block: "object", revision: "string" }),
   move_doc: fallible(receipt({ workspaceId: "string", moved: "boolean", docId: "string", toParentDocId: "string", removedFromParent: "boolean" })),
   move_organize_node: spec({ id: "string", parentId: "nullableString", index: "string" }),
-  publish_doc: receipt({ workspaceId: "string", docId: "string" }),
+  publish_doc: fallible(receipt({ workspaceId: "string", docId: "string", id: "string", public: "boolean", mode: "string" })),
   read_all_notifications: fallible(spec({ kind: "string", success: "boolean", applied: "boolean", status: "string", serverResult: "nullableBoolean", message: "string" })),
   read_database_cells: spec({ rows: "unknownArray" }),
   read_database_columns: spec({ databaseBlockId: "string", title: "nullableString", rowCount: "number", columnCount: "number", titleColumnId: "nullableString", columns: "unknownArray", views: "unknownArray" }),
@@ -149,7 +172,7 @@ const OUTPUT_SPECS = {
   replace_doc_with_markdown: receipt({ workspaceId: "string", docId: "string", replaced: "boolean", warnings: "stringArray", lossy: "boolean", stats: "object", revision: "string" }),
   resolve_comment: fallible(receipt({ commentId: "string", id: "string", resolved: "boolean", success: "boolean" })),
   restore_doc: fallible(receipt({ status: "string", workspaceId: "string", docId: "string", title: "nullableString", changed: "boolean", previouslyInTrash: "boolean", inTrash: "boolean", trashDate: "nullableNumber", readBackVerified: "boolean" })),
-  revoke_doc: receipt({ workspaceId: "string", docId: "string" }),
+  revoke_doc: fallible(receipt({ workspaceId: "string", docId: "string", id: "string", public: "boolean" })),
   search_docs: spec({ query: "string", tag: "nullableString", matchMode: "string", sortBy: "string", sortDirection: "string", limit: "number", totalCount: "number", results: "unknownArray", offset: "number", hasMore: "boolean", truncated: "boolean", nextOffset: "nullableNumber" }, true),
   set_doc_journal: spec({ workspaceId: "string", docId: "string", date: "nullableString", updated: "boolean" }),
   set_doc_property: spec({ workspaceId: "string", docId: "string", propertyId: "string", name: "string", type: "string", value: "unknown", stored: "unknown", updated: "boolean" }),
@@ -240,6 +263,16 @@ function fieldSchema(kind: FieldKind): ZodType {
 // Zod v4 bundled with Zod 3 retains metadata schemas in a process-wide Map.
 // Share the immutable tool schemas so HTTP session churn cannot grow it.
 const outputSchemas = new Map<string, ReturnType<typeof createToolOutputSchema>>();
+const operationState = z.enum(OPERATION_STATES);
+const operationReceipt = z.object({
+  operationId: z.string(),
+  state: operationState,
+  tool: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  receipt: z.record(z.string(), z.unknown()).optional(),
+  recoveryGuidance: z.string().optional(),
+}).optional();
 
 /** Returns the declared structured-result schema for a canonical MCP tool. */
 export function toolOutputSchemaFor(name: string) {
@@ -266,6 +299,8 @@ function createToolOutputSchema(name: string) {
   }
   if (name === "read_doc") successShape.totalBlockCount = z.number().int().nonnegative();
   if (name === "export_doc_markdown") successShape.truncated = z.boolean().optional();
+  if (name === "get_operation_status") successShape.state = operationState;
+  if (OPERATION_TOOLS.has(name)) successShape.operation = operationReceipt;
   const shape: Record<string, ZodType> = Object.fromEntries(
     Object.entries(successShape).map(([field, schema]) => [field, schema.optional()]),
   );
@@ -316,6 +351,7 @@ function createToolOutputSchema(name: string) {
       ok: z.literal(true),
       [idField]: idField === "blockId" ? z.string() : z.array(z.string()),
       revision: z.string(),
+      ...(OPERATION_TOOLS.has(name) ? { operation: operationReceipt } : {}),
     }).strict();
     const afterShape: Record<string, ZodType> = { ...successShape, ok: success.shape.ok };
     if (name === "update_block") delete afterShape.previous;

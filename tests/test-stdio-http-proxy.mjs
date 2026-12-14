@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
@@ -201,5 +201,12 @@ await delay(30);
 assert.equal(polls, completedPolls, "timed-out waits must stop polling");
 
 await main();
+for (const endpoint of ["http://127.0.0.9:3000/mcp", "http://[::1]:3000/mcp"]) {
+  const proxy = spawnSync(process.execPath, [PROXY_PATH], {
+    cwd: PROJECT_DIR, input: "", encoding: "utf8", timeout: 4_000,
+    env: { ...process.env, AFFINE_MCP_HTTP_PROXY_URL: endpoint, AFFINE_MCP_HTTP_TOKEN: TOKEN },
+  });
+  assert.equal(proxy.status, 0, "proxy accepts the same loopback addresses as the HTTP server");
+}
 await testNativeStdioEof();
 console.log("stdio HTTP proxy tests passed");

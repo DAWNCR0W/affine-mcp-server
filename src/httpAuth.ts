@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type express from "express";
 import type { NextFunction, Request, Response } from "express";
 
+import { recordVerifiedCaller } from "./callerPolicy.js";
 import type { ServerConfig } from "./config.js";
 import type { OAuthConfig } from "./oauth.js";
 import {
@@ -15,6 +16,7 @@ import {
 
 export type HttpAuthState = {
   authMiddleware: (req: Request, res: Response, next: NextFunction) => void;
+  sessionIdentity: (req: Request) => string | undefined;
   httpAuthToken?: string;
   oauthConfig: OAuthConfig | null;
   protectedResourceMetadataUrl: string | null;
@@ -66,6 +68,7 @@ export function createHttpAuthState(
     httpAuthToken?: string;
   },
 ): HttpAuthState {
+  const sessionIdentities = new WeakMap<Request, string>();
   let oauthConfig: OAuthConfig | null = null;
   let protectedResourceMetadataUrl: string | null = null;
   let protectedResourceMetadataPaths: string[] = [];
@@ -126,6 +129,7 @@ export function createHttpAuthState(
 
       void verifyOAuthAccessToken(bearerMatch[1], oauthConfig)
         .then((authInfo) => {
+          if (res.destroyed) return;
           const requiredScopes = oauthConfig?.scopes || [];
           const hasAllScopes = requiredScopes.every((scope) => authInfo.scopes.includes(scope));
           if (!hasAllScopes) {
@@ -139,10 +143,17 @@ export function createHttpAuthState(
             );
             return;
           }
+          recordVerifiedCaller(req, authInfo.subject);
+          // Tokens without a verified subject can still connect, but a shared
+          // OAuth client ID does not identify the owner of an existing session.
+          sessionIdentities.set(req, authInfo.subject
+            ? `subject:${authInfo.subject}`
+            : `token:${createHash("sha256").update(bearerMatch[1]).digest("hex")}`);
           next();
         })
-        .catch((error) => {
-          const message = error instanceof Error ? error.message : "Access token validation failed.";
+        .catch(() => {
+          const message = "Access token validation failed.";
+          if (res.destroyed || res.headersSent) return;
           res.set("WWW-Authenticate", buildWwwAuthenticateHeader(protectedResourceMetadataUrl, {
             error: "invalid_token",
             errorDescription: message,
@@ -203,6 +214,7 @@ export function createHttpAuthState(
 
   return {
     authMiddleware,
+    sessionIdentity: (req) => sessionIdentities.get(req),
     httpAuthToken: opts.httpAuthToken,
     oauthConfig,
     protectedResourceMetadataUrl,

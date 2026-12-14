@@ -5,8 +5,6 @@ export type AuthSnapshot =
   | { kind: "bearer"; token: string }
   | { kind: "cookie"; cookie: string };
 
-export type LoginMode = "async" | "sync";
-
 type LoginFunction = typeof loginWithPassword;
 
 type AuthSessionOptions = {
@@ -21,13 +19,6 @@ type AuthSessionOptions = {
   retryDelayMs?: number;
   now?: () => number;
 };
-
-export function parseLoginMode(raw: string | undefined): LoginMode {
-  if (raw === undefined || raw.trim() === "") return "async";
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "async" || normalized === "sync") return normalized;
-  throw new Error(`AFFINE_LOGIN_AT_START must be "async" or "sync". Received: ${raw}`);
-}
 
 /** Process-scoped authentication state shared by every MCP transport session. */
 export class AuthSession {
@@ -108,8 +99,9 @@ export class AuthSession {
     this.pending = Promise.resolve()
       .then(() => this.login(this.baseUrl, email, password, this.headers))
       .then(({ cookieHeader, expiresAt }) => {
-        this.immediate = { kind: "cookie", cookie: cookieHeader };
         const now = this.now();
+        if (expiresAt !== undefined && expiresAt <= now) throw new Error("Sign-in returned an expired session cookie.");
+        this.immediate = { kind: "cookie", cookie: cookieHeader };
         const lifetime = expiresAt === undefined ? 12 * 60 * 60 * 1000 : Math.max(0, expiresAt - now);
         this.refreshAt = now + Math.min(12 * 60 * 60 * 1000, lifetime - Math.min(60_000, lifetime / 2));
         this.lastError = undefined;

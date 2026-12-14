@@ -297,10 +297,15 @@ export function readNativeMindmap(values: Values, mindmapId: string, page?: { of
  * Post: the stored map holds exactly 1 + outline node count nodes.
  */
 function createWithOutline(values: Values, p: Record<string, any>, helpers: MindmapHelpers): ReturnType<typeof readNativeMindmap> & { nodeId?: string } {
-  const outline = z.array(OutlineNode).parse(p.children);
-  const { count, depth } = outlineStats(outline);
-  if (1 + count > MAX_NODES) fail("Native mindmap exceeds maximum node count 500");
-  if (1 + depth > MAX_DEPTH) fail("Native mindmap exceeds maximum depth 64");
+  const outline = MindmapOutline.parse(p.children);
+  // The schema checks the full outline before native elements are touched.
+  let count = 0;
+  const pending = [...outline];
+  while (pending.length) {
+    const node = pending.pop()!;
+    count++;
+    if (node.children) pending.push(...node.children);
+  }
   const root = mutateNativeMindmap(values, "create", { ...p, children: undefined }, helpers);
   const tree = readTree(values, root.mindmapId);
   // Every node belongs to this newly created, unlocked map. Attach the validated
@@ -397,15 +402,28 @@ export function mutateNativeMindmap(values: Values, operation: Operation, p: Rec
 export type Outline = { text: string; children?: Outline[] };
 const OutlineNode: z.ZodType<Outline> = z.lazy(() => z.object({ text: Label, children: z.array(OutlineNode).optional() }));
 
-/** Counts outline nodes and the longest chain so limits can be checked before any write. */
-function outlineStats(nodes: Outline[]): { count: number; depth: number } {
-  let count = 0, depth = 0;
-  for (const n of nodes) {
-    const s = outlineStats(n.children ?? []);
-    count += 1 + s.count; depth = Math.max(depth, 1 + s.depth);
+/** Apply total size limits before Zod descends through the recursive schema. */
+const MindmapOutline = z.preprocess((input, context) => {
+  if (!Array.isArray(input)) return input;
+  const pending: Array<{ nodes: unknown[]; depth: number }> = [{ nodes: input, depth: 1 }];
+  let remaining = MAX_NODES - 1;
+  while (pending.length) {
+    const { nodes, depth } = pending.pop()!;
+    const message = nodes.length > remaining ? "Native mindmap exceeds maximum node count 500"
+      : nodes.length > 0 && depth >= MAX_DEPTH ? "Native mindmap exceeds maximum depth 64" : null;
+    if (message) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message, fatal: true });
+      return z.NEVER;
+    }
+    remaining -= nodes.length;
+    for (const node of nodes) {
+      const children = node && typeof node === "object" && Object.hasOwn(node, "children")
+        ? (node as { children: unknown }).children : null;
+      if (Array.isArray(children)) pending.push({ nodes: children, depth: depth + 1 });
+    }
   }
-  return { count, depth };
-}
+  return input;
+}, z.array(OutlineNode).max(MAX_NODES - 1));
 
 /** Drops the node list from a response so large maps stay cheap to return. */
 export function compactMindmap<T extends { nodes: unknown[] }>(result: T): T & { compact: true } {
@@ -452,7 +470,7 @@ export function registerMindmapTools(server: McpServer, gql: GraphQLClient, defa
   server.registerTool("create_mindmap", {
     title: "Create Native Mindmap",
     description: "Create a native AFFiNE mindmap with one root shape in an existing document. Returns mindmapId/rootId for add_mindmap_node. Only right/left/balance are supported; down/up are unsupported by BlockSuite. Does not create a document or sidebar link. Rendering of native mindmaps depends on the AFFiNE client version; if nodes do not appear, rebuild the diagram with add_surface_element (shapes + connectors).",
-    inputSchema: { ...base, ...compact, text: Label, layout: Direction.optional(), style: Style.optional(), x: Coordinate.optional(), y: Coordinate.optional(), children: z.array(OutlineNode).max(MAX_NODES - 1).optional().describe("Optional nested outline [{text, children?}] built under the root in the same call; max 500 nodes in total.") },
+    inputSchema: { ...base, ...compact, text: Label, layout: Direction.optional(), style: Style.optional(), x: Coordinate.optional(), y: Coordinate.optional(), children: MindmapOutline.optional().describe("Optional nested outline [{text, children?}] built under the root in the same call; max 500 nodes in total.") },
   }, run("create"));
   server.registerTool("get_mindmap", {
     title: "Get Native Mindmap",

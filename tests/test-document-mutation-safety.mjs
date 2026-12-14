@@ -867,6 +867,13 @@ for (const permanentError of [
           contentRejectRemaining -= 1;
           throw new Error("content write rejected before persistence");
         }
+        if (contentMode === "unexpected-content") {
+          const unexpected = new Y.Doc();
+          unexpected.getMap("meta").set("title", "An unrelated document");
+          contentUpdates.set(docId, Buffer.from(Y.encodeStateAsUpdate(unexpected)).toString("base64"));
+          unexpected.destroy();
+          throw new Error("content write acknowledgement unavailable");
+        }
         contentUpdates.set(docId, updateBase64);
         if (seedCreatorForNextDoc) {
           const record = propertiesDoc.getMap(docId);
@@ -984,6 +991,19 @@ for (const permanentError of [
   assert.equal(contentPushCount, contentReadbackPushesBeforeFailure + 1, "unreadable content must not trigger blind recreation");
   assert.equal(contentUpdates.has(uncertainContent.structuredContent.docId), false);
   assert.equal(metadataPushCount, 5, "unreadable content must stop before metadata mutation");
+
+  contentMode = "unexpected-content";
+  const writesBeforeCollision = [contentPushCount, metadataPushCount, creatorPushCount];
+  const collision = await client.callTool({
+    name: "create_doc",
+    arguments: { workspaceId: "workspace-1", title: "Conflicting content", content: "body" },
+  });
+  assert.equal(collision.isError, true);
+  assert.equal(collision.structuredContent.code, "DOCUMENT_CREATE_UNCERTAIN");
+  assert.equal(collision.structuredContent.contentPersisted, null);
+  assert.deepEqual([contentPushCount, metadataPushCount, creatorPushCount],
+    [writesBeforeCollision[0] + 1, writesBeforeCollision[1], writesBeforeCollision[2]],
+    "an unrelated snapshot must not trigger a replay or link the existing document");
 
   contentMode = "persist";
   creatorMode = "ack-lost";

@@ -148,6 +148,18 @@ try {
   ]);
   await call(argsFor("board", { name: "By Tags", mode: "kanban", groupBy: "Tags" }));
   assert.deepEqual(board.get("prop:views").get(2).get("groupBy"), { columnId: "tags", name: "multi-select", type: "groupBy" });
+  const duplicateBoard = seedDatabase("duplicate-board", [
+    { id: "main-status", name: "Status", type: "select" },
+    { id: "other-status", name: "status", type: "multi-select" },
+  ]);
+  await rejectsWithoutWrite(argsFor("duplicate-board", { name: "Ambiguous", mode: "kanban", groupBy: "Status" }), /ambiguous.*main-status.*other-status/);
+  const byId = await call(argsFor("duplicate-board", { name: "By ID", mode: "kanban", groupBy: "other-status" }));
+  assert.equal(byId.groupBy, "other-status");
+  const groupedView = duplicateBoard.get("prop:views").toArray().find(view =>
+    (view instanceof Y.Map ? view.get("id") : view.id) === byId.viewId);
+  assert.deepEqual(groupedView.get("groupBy"), {
+    columnId: "other-status", name: "multi-select", type: "groupBy",
+  });
 
   const tableResult = await call(argsFor("board", { name: "Ungrouped table", mode: "table", groupBy: "Status" }));
   assert.equal(tableResult.groupBy, null, "table responses must not echo kanban-only grouping input");

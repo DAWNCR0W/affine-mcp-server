@@ -17,6 +17,7 @@ const docs = new Map([[workspaceId, root]]);
 let pushes = 0;
 let timestamp = 1;
 let identityQueries = 0;
+let connectionRequests = 0;
 
 function seedDocument(docId, nestedDepth = 0) {
   const doc = new Y.Doc();
@@ -81,7 +82,7 @@ wss.on("connection", socket => {
 await new Promise((resolve, reject) => { wss.once("listening", resolve); wss.once("error", reject); });
 const tools = new Map();
 registerDocTools({ registerTool(name, definition, handler) { tools.set(name, { definition, handler }); } }, {
-  async getConnectionAuth() { return { endpoint: `http://127.0.0.1:${wss.address().port}/graphql` }; },
+  async getConnectionAuth() { connectionRequests++; return { endpoint: `http://127.0.0.1:${wss.address().port}/graphql` }; },
   async request(query) {
     assert.match(query, /currentUser\s*\{\s*id\s*\}/);
     identityQueries++;
@@ -224,6 +225,77 @@ try {
   for (const id of previousContentIds) assert.equal(replacementBlocks.has(id), false, "replacement removes old nested descendants");
   assert.deepEqual(replacementTree.note.childIds, [replacementTree.first.id, replacementTree.second.id, replacementTree.after.id]);
 
+  const relativeMarkdown = "[README](./README.md)\n\n[Runbook](#runbook)\n\n![Architecture](./images/architecture.png)";
+  const relative = await call("create_doc_from_markdown", { markdown: relativeMarkdown });
+  assert.equal(relative.stats.appliedBlocks, 3);
+  assert.match(relative.warnings.join(" "), /relative.*plain text/);
+  const relativeDoc = await call("read_doc", { docId: relative.docId });
+  const readme = relativeDoc.blocks.find(block => block.text === "README");
+  assert.deepEqual(readme.deltas, [{ insert: "README", attributes: { link: "./README.md" } }]);
+
+  const nativeTemplateId = "native-template-with-database";
+  seedDocument(nativeTemplateId);
+  const database = await call("compose_database_from_intent", {
+    docId: nativeTemplateId, intent: "table", columns: [{ name: "Score", type: "number" }],
+    seedRows: [{ title: "Original row", Score: 23 }],
+  });
+  await call("append_block", { docId: nativeTemplateId, type: "image", sourceId: nativeTemplateId });
+  seedDocument("anchor"); // An unrelated document can share its ID with a template block.
+  await call("append_block", { docId: nativeTemplateId, type: "embed_linked_doc", pageId: "anchor" });
+  await call("append_block", { docId: nativeTemplateId, type: "embed_linked_doc", pageId: nativeTemplateId });
+  const nativeClone = await call("instantiate_template_native", { templateDocId: nativeTemplateId, allowFallback: false });
+  assert.equal(nativeClone.mode, "native");
+  const nativeBlocks = (await call("read_doc", { docId: nativeClone.docId })).blocks;
+  const clonedDatabase = nativeBlocks.find(block => block.flavour === "affine:database");
+  assert.ok(clonedDatabase);
+  assert.notEqual(clonedDatabase.id, database.databaseBlockId);
+  const copiedCells = await call("read_database_cells", {
+    docId: nativeClone.docId, databaseBlockId: clonedDatabase.id, compact: true,
+  });
+  assert.notEqual(copiedCells.rows[0].rowBlockId, database.rowBlockIds[0]);
+  assert.equal(copiedCells.rows[0].title, "Original row");
+  assert.equal(copiedCells.rows[0].cells.Score, 23);
+  assert.equal(nativeBlocks.find(block => block.flavour === "affine:image").sourceId, nativeTemplateId);
+  const clonedEmbedIds = [...docs.get(nativeClone.docId).getMap("blocks").values()]
+    .filter(block => block.get("sys:flavour") === "affine:embed-linked-doc")
+    .map(block => block.get("prop:pageId"));
+  assert.deepEqual(new Set(clonedEmbedIds), new Set(["anchor", nativeClone.docId]));
+
+  const templateId = "markdown-template-with-image";
+  const templateDoc = seedDocument(templateId);
+  const sourceId = "folder/architecture (v2).png";
+  const caption = "Architecture [v2]";
+  await call("append_block", { docId: templateId, type: "image", sourceId, caption });
+  const templateBlocks = templateDoc.getMap("blocks");
+  templateBlocks.get("anchor").set("sys:flavour", "fixture:unsupported-template-block");
+  templateBlocks.get("anchor").set("prop:xml", new Y.XmlFragment());
+  const copy = await call("instantiate_template_native", { templateDocId: templateId });
+  assert.equal(copy.mode, "markdown_fallback");
+  const copyDoc = await call("read_doc", { docId: copy.docId });
+  const copiedImage = copyDoc.blocks.find(block => block.flavour === "affine:image");
+  assert.equal(copiedImage?.sourceId, sourceId);
+  assert.equal(copiedImage.caption, caption);
+  assert.match(copy.warnings.join(" "), /unsupported-template-block/);
+
+  const exportWithImage = await call("export_doc_markdown", { docId: templateId });
+  assert.equal(exportWithImage.lossy, true, "a portable Markdown export cannot embed the original image");
+  assert.match(exportWithImage.warnings.join(" "), /image references without embedding/);
+  const unverifiedCopy = await call("create_doc_from_markdown", { markdown: exportWithImage.markdown });
+  assert.match(unverifiedCopy.warnings.join(" "), /blob references unavailable.*bookmarks/);
+  const unverifiedDoc = await call("read_doc", { docId: unverifiedCopy.docId });
+  assert.ok(unverifiedDoc.blocks.some(block => block.flavour === "affine:bookmark"));
+  assert.ok(!unverifiedDoc.blocks.some(block => block.flavour === "affine:image"));
+
+  const appendedImage = await call("append_markdown", { docId: templateId, markdown: exportWithImage.markdown });
+  const appendedImageBlock = appendedImage.blockIds.map(id => templateBlocks.get(id))
+    .find(block => block.get("sys:flavour") === "affine:image");
+  assert.equal(appendedImageBlock?.get("prop:sourceId"), sourceId);
+  assert.equal(appendedImageBlock?.get("prop:caption"), caption);
+  await call("replace_doc_with_markdown", { docId: templateId, markdown: exportWithImage.markdown });
+  const imageBlocks = [...templateBlocks.values()].filter(block => block.get("sys:flavour") === "affine:image");
+  assert.equal(imageBlocks.length, 1);
+  assert.equal(imageBlocks[0].get("prop:sourceId"), sourceId);
+
   // A late invalid operation follows valid nested content: preflight and local
   // materialization must fail before any part of the hierarchy reaches AFFiNE.
   const invalidMarkdown = `${markdown}\n\n\`\`\`${"x".repeat(65)}\ninvalid language\n\`\`\``;
@@ -234,12 +306,39 @@ try {
 
   const clearId = "empty-markdown";
   const clearedDocument = seedDocument(clearId);
-  await rejectedWithoutWrite("replace_doc_with_markdown", { docId: clearId, markdown: "" }, /allowEmpty/);
+  const beforeEmpty = connectionRequests;
+  for (const empty of ["", "  \n", "[unused]: ./guide.md"]) {
+    await rejectedWithoutWrite("replace_doc_with_markdown", { docId: clearId, markdown: empty }, /allowEmpty/);
+  }
+  assert.equal(connectionRequests, beforeEmpty, "reject empty replacements before authentication");
   const cleared = await call("replace_doc_with_markdown", { docId: clearId, markdown: "", allowEmpty: true });
   assert.equal(cleared.stats.removedBlocks, 2);
   assert.equal(cleared.stats.appliedBlocks, 0);
   assert.deepEqual([...clearedDocument.getMap("blocks").keys()].sort(), ["note", "page"]);
   assert.deepEqual(clearedDocument.getMap("blocks").get("note").get("sys:children").toArray(), []);
+
+  const multiNoteId = "markdown-replace-preserves-canvas";
+  const multiNoteBlocks = seedDocument(multiNoteId).getMap("blocks");
+  multiNoteBlocks.get("note").set("prop:displayMode", "edgeless");
+  const docNote = await call("append_block", { docId: multiNoteId, type: "note", markdown: "Main text" });
+  const docNoteChildren = multiNoteBlocks.get(docNote.blockId).get("sys:children");
+  const canvasChildren = multiNoteBlocks.get("note").get("sys:children").toArray();
+  const originalMainBlock = docNoteChildren.toArray()[0];
+  // A malformed shared block must not be deleted from either note.
+  docNoteChildren.push([canvasChildren[0]]);
+  await rejectedWithoutWrite("replace_doc_with_markdown", { docId: multiNoteId, markdown: "new" }, /shares blocks/);
+  docNoteChildren.delete(docNoteChildren.length - 1, 1);
+  const result = await call("replace_doc_with_markdown", { docId: multiNoteId, markdown: "New page content" });
+  assert.equal(result.stats.removedBlocks, 1);
+  assert.equal(multiNoteBlocks.has(originalMainBlock), false);
+  assert.deepEqual(multiNoteBlocks.get("note").get("sys:children").toArray(), canvasChildren);
+  assert.equal(multiNoteBlocks.get("anchor").get("prop:text").toString(), "Before lists");
+  assert.equal(multiNoteBlocks.get(docNoteChildren.toArray()[0]).get("prop:text").toString(), "New page content");
+
+  await call("append_markdown", { docId: multiNoteId, markdown: "## Agenda\n\n## agenda" });
+  await rejectedWithoutWrite("append_semantic_section", {
+    docId: multiNoteId, sectionTitle: "New topic", afterSectionTitle: "Agenda",
+  }, /ambiguous/);
 
   const noteId = "case-normalized-note";
   const noteDocument = seedDocument(noteId);
@@ -291,6 +390,9 @@ try {
 
   const deepCanvasId = "canvas-with-deep-note";
   seedDocument(deepCanvasId, 8000);
+  const deepTemplate = await call("inspect_template_structure", { templateDocId: deepCanvasId });
+  assert.equal(deepTemplate.blockCount, 8004);
+  assert.equal(deepTemplate.blocks.find(block => block.id === "nested-8000").parentId, "nested-7999");
   const deepCanvas = await call("get_edgeless_canvas", { docId: deepCanvasId });
   const deepNote = deepCanvas.edgelessBlocks.find(block => block.id === "note");
   assert.equal(deepNote.text, "Before lists\nFirst nested item\nLast nested item\nKeep this tail");

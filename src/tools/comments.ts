@@ -15,11 +15,17 @@ const COMMENT_SKIP_PAGE_SIZE = 200;
 const COMMENT_SKIP_TIMEOUT_MS = 30_000;
 const COMMENT_CURSOR_GUIDANCE = "List without an offset, then pass pageInfo.endCursor as after to request the next page.";
 
-type CommentSkipPage = {
+type CommentPage = {
   totalCount: number;
   pageInfo: { hasNextPage: boolean; endCursor: string | null };
   edges: unknown[];
 };
+
+function isCommentPage(page: CommentPage | undefined): page is CommentPage {
+  return !!page && Number.isSafeInteger(page.totalCount) && page.totalCount >= 0
+    && Array.isArray(page.edges) && page.edges.length <= page.totalCount
+    && typeof page.pageInfo?.hasNextPage === "boolean";
+}
 
 export function registerCommentTools(server: McpServer, gql: GraphQLClient, defaults: { workspaceId?: string }) {
   const listCommentsHandler = async (parsed: { workspaceId?: string; docId: string; first?: number; offset?: number; after?: string; includeContent?: boolean }) => {
@@ -28,7 +34,11 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
     const offset = parsed.offset ?? 0;
     let after = parsed.after;
     const docVariables = { workspaceId, docId: parsed.docId };
-    if (offset > 0 && after === undefined) {
+    const seen = new Set<string>();
+    const signal = offset > 0 && after === undefined ? AbortSignal.timeout(COMMENT_SKIP_TIMEOUT_MS) : undefined;
+    const paginationTimeout = () =>
+      new ToolFailure("Comment offset pagination timed out.", "comment_pagination_timeout", COMMENT_CURSOR_GUIDANCE);
+    if (signal) {
       // AFFiNE's comments resolver only uses first and after, even though the shared
       // PaginationInput accepts offset. Walk the cursor without projecting bodies.
       const skipQuery = `
@@ -43,25 +53,27 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
         }
       `;
       const deadline = performance.now() + COMMENT_SKIP_TIMEOUT_MS;
-      const seen = new Set<string>();
       let remaining = offset;
       while (remaining > 0) {
         const first = Math.min(remaining, COMMENT_SKIP_PAGE_SIZE);
-        const data = await gql.request<{ workspace: { comments: CommentSkipPage } | null } | null>(
-          skipQuery, { ...docVariables, first, after },
-        );
+        const data = await gql.request<{ workspace: { comments: CommentPage } | null }>(
+          skipQuery, { ...docVariables, first, after }, signal,
+        ).catch(error => {
+          if (signal.aborted) throw paginationTimeout();
+          throw error;
+        });
         if (performance.now() >= deadline) {
-          throw new ToolFailure("Comment offset pagination timed out.", "comment_pagination_timeout", COMMENT_CURSOR_GUIDANCE);
+          throw paginationTimeout();
         }
         const page = data?.workspace?.comments;
-        if (
-          !page || !Number.isSafeInteger(page.totalCount) || page.totalCount < 0
-          || !Array.isArray(page.edges) || page.edges.length > first || typeof page.pageInfo?.hasNextPage !== "boolean"
-        ) {
+        if (!isCommentPage(page) || page.edges.length > first) {
           throw new ToolFailure("AFFiNE returned an invalid comment page while applying the offset.", "comment_pagination_failed", COMMENT_CURSOR_GUIDANCE);
         }
-        if (page.totalCount <= offset || !page.edges.length || !page.pageInfo.hasNextPage) {
+        if (page.totalCount <= offset || !page.pageInfo.hasNextPage) {
           return text({ totalCount: page.totalCount, pageInfo: { hasNextPage: false, endCursor: null }, edges: [] });
+        }
+        if (!page.edges.length) {
+          throw new ToolFailure("AFFiNE returned an empty comment page before the end of the offset.", "comment_pagination_failed", COMMENT_CURSOR_GUIDANCE);
         }
         const next: unknown = page.pageInfo.endCursor;
         if (typeof next !== "string" || !next.trim() || seen.has(next)) {
@@ -100,13 +112,25 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
         }
       }
     `;
-    const data = await gql.request<{ workspace: any }>(query, {
+    const data = await gql.request<{ workspace?: { comments?: CommentPage } | null }>(query, {
       ...docVariables,
       first: parsed.first,
       after,
       includeContent: parsed.includeContent ?? true,
+    }, signal).catch(error => {
+      if (signal?.aborted) throw paginationTimeout();
+      throw error;
     });
-    return text(data.workspace.comments);
+    if (signal?.aborted) throw paginationTimeout();
+    const page = data?.workspace?.comments;
+    if (!isCommentPage(page)
+      || (parsed.first !== undefined && page.edges.length > parsed.first)
+      || (page.pageInfo.hasNextPage && (typeof page.pageInfo.endCursor !== "string"
+        || page.edges.length === 0 || !page.pageInfo.endCursor.trim()
+        || page.pageInfo.endCursor === after || seen.has(page.pageInfo.endCursor)))) {
+      throw new ToolFailure("AFFiNE returned an invalid comment page.", "comment_pagination_failed", COMMENT_CURSOR_GUIDANCE);
+    }
+    return text(page);
   };
   server.registerTool(
     "list_comments",
@@ -126,20 +150,27 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
   );
 
   const createCommentHandler = async (parsed: { workspaceId?: string; docId: string; docTitle?: string; docMode?: "Page"|"Edgeless"|"page"|"edgeless"; content: any; mentions?: string[] }) => {
-    const workspaceId = parsed.workspaceId || defaults.workspaceId || parsed.workspaceId;
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId required (or set AFFINE_WORKSPACE_ID)");
     const mutation = `mutation CreateComment($input: CommentCreateInput!){ createComment(input:$input){ id content createdAt updatedAt resolved } }`;
     const normalizedDocMode = (parsed.docMode || 'page').toLowerCase() === 'edgeless' ? 'edgeless' : 'page';
     const normalizedContent = normalizeCommentContent(parsed.content);
     const input = { content: normalizedContent, docId: parsed.docId, workspaceId, docTitle: parsed.docTitle || "", docMode: normalizedDocMode, mentions: parsed.mentions };
-    const data = await gql.request<{ createComment: any }>(mutation, { input });
+    const data = await gql.request<{ createComment?: { id?: unknown } | null }>(mutation, { input });
+    const comment = data?.createComment;
+    if (typeof comment?.id !== "string" || !comment.id.trim()) {
+      throw new ToolFailure(
+        "AFFiNE did not confirm comment creation with a comment ID.",
+        "comment_create_failed",
+        "List comments on the document before retrying because the write may have persisted.",
+      );
+    }
     return receipt("comment.create", {
+      ...comment,
       workspaceId,
       docId: parsed.docId,
-      commentId: data.createComment.id,
-      id: data.createComment.id,
-      ...data.createComment,
-      comment: data.createComment,
+      commentId: comment.id,
+      comment,
     });
   };
   server.registerTool(

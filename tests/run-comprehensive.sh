@@ -173,11 +173,12 @@ node "$SCRIPT_DIR/configure-test-instance.mjs"
 
 echo ""
 echo "=== Running focused comprehensive suite ==="
-node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive
+evidence_file="$AFFINE_TEST_TMP_DIR/focused-tool-invocations.json"
+node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive --focused-evidence "$evidence_file"
 
 echo ""
 echo "=== Running comprehensive MCP regression ==="
-AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE=true node "$PROJECT_DIR/test-comprehensive.mjs"
+node "$PROJECT_DIR/test-comprehensive.mjs" --focused-evidence "$evidence_file"
 
 echo ""
 echo "=== Comprehensive regression completed successfully ==="

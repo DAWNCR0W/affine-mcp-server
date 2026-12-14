@@ -1,3 +1,4 @@
+import { nativeMode, type NativeMcpMode } from "./nativeMcp.js";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -18,6 +19,7 @@ import {
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
 export const VERSION: string = pkg.version;
+export const DEFAULT_AFFINE_BASE_URL = "http://localhost:3010";
 
 /**
  * AFFiNE gates GraphQL/REST requests behind a minimum web-client version,
@@ -42,6 +44,10 @@ export type HttpServerConfig = {
 };
 
 export type ServerConfig = {
+  mcpMode?: NativeMcpMode;
+  nativeMcpToken?: string;
+  allowInsecureHttp?: boolean;
+  toolProfile?: string;
   baseUrl: string;
   graphqlEndpoint: string;
   apiToken?: string;
@@ -77,36 +83,37 @@ export function loadConfigFile(): Record<string, string> {
   const content = fs.readFileSync(CONFIG_FILE, "utf-8");
   const result: Record<string, string> = {};
   for (const line of content.split("\n")) {
-    const trimmed = line.trim();
+    const trimmed = line.replace(/\r$/, "").trimStart();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
     if (eq === -1) continue;
-    result[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+    result[trimmed.slice(0, eq).trimEnd()] = trimmed.slice(eq + 1);
   }
   return result;
 }
 
 /** Write config file atomically with 600 permissions (temp + rename). */
 export function writeConfigFile(vars: Record<string, string>) {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   const lines = [
     "# AFFiNE MCP Server configuration",
     "# Managed by the affine-mcp CLI",
     `# ${new Date().toISOString()}`,
   ];
   for (const [key, value] of Object.entries(vars)) {
+    if (/[\r\n=]/.test(key) || /[\r\n]/.test(value)) {
+      throw new Error("Saved config keys and values must fit on a single line.");
+    }
     if (value) lines.push(`${key}=${value}`);
   }
   lines.push("");
-  // Atomic write: write to temp file then rename to prevent partial reads
-  const tmpFile = path.join(CONFIG_DIR, `.config.tmp.${process.pid}`);
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const staging = fs.mkdtempSync(path.join(CONFIG_DIR, ".config-"));
+  const tmpFile = path.join(staging, "config");
   try {
-    fs.writeFileSync(tmpFile, lines.join("\n"), { mode: 0o600 });
+    fs.writeFileSync(tmpFile, lines.join("\n"), { mode: 0o600, flag: "wx" });
     fs.renameSync(tmpFile, CONFIG_FILE);
-  } catch (err) {
-    // Clean up temp file on failure
-    try { fs.unlinkSync(tmpFile); } catch {}
-    throw err;
+  } finally {
+    fs.rmSync(staging, { force: true, recursive: true });
   }
 }
 
@@ -114,6 +121,7 @@ export type BaseUrlValidationOptions = {
   allowInsecureHttp?: boolean;
   insecureHttpOptInName?: string;
   label?: string;
+  warnOnInsecureHttp?: boolean;
 };
 
 /** Validate and sanitize a base URL. Throws on invalid or dangerous URLs. */
@@ -143,13 +151,40 @@ export function validateBaseUrl(
         : "";
       throw new Error(`${label} must use HTTPS for non-loopback destinations.${optIn}`);
     }
-    console.warn(
-      `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
-        "Credentials and content are not protected in transit.",
-    );
+    if (options.warnOnInsecureHttp !== false) {
+      console.warn(
+        `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
+          "Credentials and content are not protected in transit.",
+      );
+    }
   }
   // Return normalized URL without trailing slash
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+
+function validateOAuthIssuerUrl(input: string): string {
+  const issuer = input.trim();
+  const label = "AFFINE_OAUTH_ISSUER_URL";
+  validateBaseUrl(issuer, { label });
+  if (!/^https?:\/\//i.test(issuer) || /[?#]/.test(issuer)) {
+    throw new Error(`${label} must be an absolute HTTP(S) URL without a query string or fragment.`);
+  }
+  // Path delimiters are part of the issuer identifier used in metadata and tokens.
+  return issuer;
+}
+
+/** Compare a saved endpoint with the effective URL without logging stale settings. */
+export function sameAffineBaseUrl(
+  savedUrl: string | undefined,
+  baseUrl: string,
+  options: BaseUrlValidationOptions = {},
+): boolean {
+  if (!savedUrl) return false;
+  try {
+    return validateBaseUrl(savedUrl, { ...options, warnOnInsecureHttp: false }) === baseUrl;
+  } catch {
+    return false;
+  }
 }
 
 /** Validate a same-origin GraphQL path and normalize its leading slash. */
@@ -321,8 +356,8 @@ function parseTransportMode(raw: string | undefined): TransportMode {
   );
 }
 
-function parseLoginAtStart(raw: string | undefined): LoginAtStartMode {
-  const normalized = (raw || "async").trim().toLowerCase();
+export function parseLoginAtStart(raw: string | undefined): LoginAtStartMode {
+  const normalized = raw?.trim().toLowerCase() || "async";
   if (normalized === "async" || normalized === "sync") return normalized;
   throw new Error(`Invalid AFFINE_LOGIN_AT_START: ${raw}. Expected 'async' or 'sync'.`);
 }
@@ -378,21 +413,36 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
     });
 }
 
-export function loadConfig(): ServerConfig {
+export function loadConfig(overrides: { mcpMode?: NativeMcpMode } = {}): ServerConfig {
   const file = loadConfigFile();
   const allowInsecureHttp = parseBooleanFlag(
     "AFFINE_ALLOW_INSECURE_HTTP",
     env("AFFINE_ALLOW_INSECURE_HTTP", file),
   );
   const baseUrl = validateBaseUrl(
-    env("AFFINE_BASE_URL", file, "http://localhost:3010")!,
+    env("AFFINE_BASE_URL", file, DEFAULT_AFFINE_BASE_URL)!,
     {
       allowInsecureHttp,
       insecureHttpOptInName: "AFFINE_ALLOW_INSECURE_HTTP",
       label: "AFFINE_BASE_URL",
     },
   );
+  const mcpMode = nativeMode({ AFFINE_MCP_MODE: overrides.mcpMode ?? env("AFFINE_MCP_MODE", file) });
+  const defaultWorkspaceId = env("AFFINE_WORKSPACE_ID", file);
+  // A workspace key saved by setup must never follow an endpoint or workspace override.
+  const savedNativeToken = defaultWorkspaceId && file.AFFINE_WORKSPACE_ID === defaultWorkspaceId
+    && sameAffineBaseUrl(file.AFFINE_BASE_URL, baseUrl, { allowInsecureHttp })
+    ? file.AFFINE_NATIVE_MCP_TOKEN : undefined;
+  const nativeMcpToken = mcpMode === "extended" ? undefined :
+    process.env.AFFINE_NATIVE_MCP_TOKEN ?? savedNativeToken;
+  const toolProfile = process.env.AFFINE_TOOL_PROFILE?.trim() || file.SETUP_TOOL_PROFILE;
   const authMode = parseAuthMode(env("AFFINE_MCP_AUTH_MODE", file, "bearer"));
+  const savedEndpointMatches = sameAffineBaseUrl(file.AFFINE_BASE_URL || DEFAULT_AFFINE_BASE_URL, baseUrl, { allowInsecureHttp });
+  const endpointFile = savedEndpointMatches ? file : {};
+  if (mcpMode !== "native" && !savedEndpointMatches
+    && (AUTH_CREDENTIAL_VARIABLES.some(name => file[name]) || file.AFFINE_HEADERS_JSON)) {
+    console.warn("[affine-mcp] Saved authentication and headers belong to a different AFFiNE base URL. Set credentials for the active URL or log in again.");
+  }
   const {
     apiToken,
     cookie,
@@ -401,18 +451,15 @@ export function loadConfig(): ServerConfig {
     headers,
     kind: authKind,
     source: authSource,
-  } = resolveAuthenticationConfig(file);
-  const graphqlPath = validateGraphqlPath(env("AFFINE_GRAPHQL_PATH", file, "/graphql")!);
+  } = mcpMode === "native" ? resolveConfiguredAuth({}) : resolveAuthenticationConfig(endpointFile);
+  const graphqlPath = validateGraphqlPath(env("AFFINE_GRAPHQL_PATH", endpointFile, "/graphql")!);
   const graphqlEndpoint = `${baseUrl}${graphqlPath}`;
-  const defaultWorkspaceId = env("AFFINE_WORKSPACE_ID", file);
   const publicBaseUrlRaw = env("AFFINE_MCP_PUBLIC_BASE_URL", file);
   const oauthIssuerUrlRaw = env("AFFINE_OAUTH_ISSUER_URL", file);
   const publicBaseUrl = publicBaseUrlRaw
     ? validateBaseUrl(publicBaseUrlRaw, { label: "AFFINE_MCP_PUBLIC_BASE_URL" })
     : undefined;
-  const oauthIssuerUrl = oauthIssuerUrlRaw
-    ? validateBaseUrl(oauthIssuerUrlRaw, { label: "AFFINE_OAUTH_ISSUER_URL" })
-    : undefined;
+  const oauthIssuerUrl = oauthIssuerUrlRaw ? validateOAuthIssuerUrl(oauthIssuerUrlRaw) : undefined;
   const oauthScopes = parseOAuthScopes(env("AFFINE_OAUTH_SCOPES", file, "mcp"));
   const oauthClockSkewSeconds = parsePositiveIntegerEnv(
     "AFFINE_OAUTH_CLOCK_SKEW_SECONDS",
@@ -439,6 +486,10 @@ export function loadConfig(): ServerConfig {
   );
 
   return {
+    mcpMode,
+    nativeMcpToken,
+    allowInsecureHttp,
+    toolProfile,
     baseUrl,
     graphqlEndpoint,
     apiToken,

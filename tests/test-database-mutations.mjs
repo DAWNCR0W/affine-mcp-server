@@ -1,5 +1,6 @@
 import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
+import { observeToolInvocation } from "./support/observe-tool-invocations.mjs";
 import * as Y from "yjs";
 import { WebSocketServer } from "ws";
 import { generateKeyBetween } from "fractional-indexing";
@@ -75,6 +76,7 @@ async function call(name, args) {
   const result = await invoke(name, args);
   assert.ok(!result.isError, JSON.stringify(result.structuredContent));
   assert.ok(toolOutputSchemaFor(name).safeParse(result.structuredContent).success, name);
+  observeToolInvocation(name, result);
   return result.structuredContent;
 }
 async function unchanged(action) {
@@ -159,6 +161,65 @@ try {
   await rejects("update_database_row", {
     databaseBlockId, rowBlockId: "row-a", cells: { Estimate: "Infinity" },
   }, /expected a number/);
+  for (const invalid of [null, false, "", " ", [], [12]]) {
+    await rejects("update_database_row", {
+      databaseBlockId, rowBlockId: "row-a", cells: { Estimate: invalid },
+    }, /expected a number/);
+  }
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Estimate: 1, estimate: 2 },
+  }, /supplied more than once/);
+  await rejects("add_database_row", {
+    databaseBlockId, cells: { Estimate: 1, estimate: 2 },
+  }, /supplied more than once/);
+  await rejects("add_database_column", { databaseBlockId, name: "Malformed choices", type: "select", options: ["Todo", "Todo"] }, /nonblank and unique/);
+  const initialOptions = columns.get(1).get("data").get("options");
+  initialOptions.push([option("second-active", "Active")]);
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { status: "Active" },
+  }, /ambiguous/);
+  initialOptions.delete(initialOptions.length - 1, 1);
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Tags: ["Keep", "Keep"] },
+  }, /unique, nonblank option labels/);
+
+  const movedRow = seedBlock("moved-row", "affine:paragraph");
+  movedRow.set("sys:parent", databaseBlockId);
+  blocks.get("page").get("sys:children").push(["moved-row"]);
+  const movedTarget = { databaseBlockId, rowBlockId: "moved-row" };
+  await rejects("update_database_row", { ...movedTarget, cells: { title: "Must not modify" } }, /does not belong/);
+  await rejects("read_database_cells", { databaseBlockId, rowBlockIds: ["moved-row"] }, /does not belong/);
+  const rowChildren = blocks.get("row-a").get("sys:children");
+  rowChildren.push([databaseBlockId]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /references its database/);
+  rowChildren.delete(0, 1);
+  rowChildren.push(["moved-row"]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /another parent references block 'moved-row'/);
+  rowChildren.delete(0, 1);
+  const dbChildren = db.get("sys:children");
+  dbChildren.push(["row-a"]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /duplicate child references/);
+  dbChildren.delete(dbChildren.length - 1, 1);
+  seedBlock("packed-row", "affine:paragraph");
+  const groupedRowCells = db.get("prop:cells");
+  groupedRowCells.set("packed-row", { estimate: { columnId: "estimate", value: 55 } });
+  dbChildren.delete(0, dbChildren.length);
+  dbChildren.push([["row-a", "packed-row", "row-b"]]);
+  assert.deepEqual((await readCells()).rows.map(row => row.rowBlockId), ["row-a", "packed-row", "row-b"]);
+  assert.equal((await call("delete_database_row", { databaseBlockId, rowBlockId: "packed-row" })).deleted, true);
+  assert.deepEqual(dbChildren.toArray(), [["row-a", "row-b"]]);
+  assert.equal(blocks.has("packed-row"), false);
+  assert.equal(groupedRowCells.has("packed-row"), false);
+  const groupedSiblings = (await readCells()).rows;
+  assert.deepEqual(groupedSiblings.map(row => row.rowBlockId), ["row-a", "row-b"]);
+  assert.deepEqual(groupedSiblings.map(row => row.cells.Estimate.value), [10, 20]);
+  columns.push([{ id: "estimate", name: "Duplicate ID", type: "number" }]);
+  await rejects("update_database_row", { databaseBlockId, rowBlockId: "row-a", cells: { Estimate: 5 } }, /duplicate column ID 'estimate'/);
+  await rejects("delete_database_column", { databaseBlockId, columnId: "estimate" }, /duplicate column ID 'estimate'/);
+  columns.delete(columns.length - 1, 1);
+  views.push([{ id: "board", name: "Duplicate view", mode: "kanban" }]);
+  await rejects("update_database_view", { databaseBlockId, viewId: "board", hiddenColumnIds: [] }, /duplicate view ID 'board'/);
+  views.delete(views.length - 1, 1);
 
   const [, initialBoard, implicitTable] = (await read()).views;
   assert.deepEqual(initialBoard.columnIds, ["title", "status", "estimate", "tags", "notes"]);
@@ -281,9 +342,15 @@ try {
   const rowTarget = { databaseBlockId, rowBlockId: "row-a" };
   await rejects("update_database_row", { ...rowTarget, cells: { [due.columnId]: 8_640_000_000_000_001 } },
     /expected a timestamp-compatible value/);
+  await rejects("update_database_row", { ...rowTarget, cells: { [due.columnId]: "2026-02-30" } },
+    /expected a timestamp-compatible value/);
   const validDate = "2025-05-20T12:34:56Z";
   await call("update_database_row", { ...rowTarget, cells: { [due.columnId]: validDate } });
   assert.equal((await readCells()).rows[0].cells["Due date"].value, Date.parse(validDate));
+  const approved = await call("add_database_column", { databaseBlockId, name: "Approval", type: "checkbox" });
+  await rejects("update_database_row", { ...rowTarget, cells: { [approved.columnId]: "unknown" } }, /expected true or false/);
+  await call("update_database_row", { ...rowTarget, cells: { [approved.columnId]: "YES" } });
+  assert.equal((await readCells()).rows[0].cells.Approval.value, true);
 
   const customName = "__proto__";
   const custom = await call("add_database_column", { databaseBlockId, name: customName, type: "number" });
@@ -326,6 +393,27 @@ try {
     databaseBlockId, rowBlockIds: [untitled.rowBlockId, namedById.rowBlockId],
   });
   assert.deepEqual(inserted.rows.map(row => row.title), [null, "A title"]);
+
+  const pointsDbId = "points-database";
+  const pointsDb = seedBlock(pointsDbId, "affine:database", []);
+  pointsDb.set("prop:columns", Y.Array.from([
+    yMap({ id: "row-name", name: "Name", type: "title" }),
+    yMap({ id: "title", name: "Points", type: "number" }),
+  ]));
+  pointsDb.set("prop:cells", new Y.Map());
+  const pointsRow = await call("add_database_row", { databaseBlockId: pointsDbId, cells: { title: 5 } });
+  const readPoints = async () => (await call("read_database_cells", {
+    databaseBlockId: pointsDbId, rowBlockIds: [pointsRow.rowBlockId],
+  })).rows[0];
+  const initialPoints = await readPoints();
+  assert.equal(initialPoints.title, null, "a non-title column ID must not also populate the row title");
+  assert.equal(initialPoints.cells.Points.value, 5);
+  await call("update_database_row", {
+    databaseBlockId: pointsDbId, rowBlockId: pointsRow.rowBlockId, cells: { Name: "Keep", title: 6 },
+  });
+  const updatedPoints = await readPoints();
+  assert.equal(updatedPoints.title, "Keep");
+  assert.equal(updatedPoints.cells.Points.value, 6);
 
   const attachmentDbId = "attachment-database";
   const attachmentDb = seedBlock(attachmentDbId, "affine:database", []);
@@ -537,6 +625,61 @@ try {
   const updatedLinkRow = await readLinkTitleRow();
   assert.equal(updatedLinkRow.title, updatedLinkTitle);
   assert.equal(updatedLinkRow.cells.Title.value, updatedLinkTitle);
+
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: [attachment, secondAttachment] },
+  });
+  const requiresReachableBlock = /last reachable attachment or image block.*still uses it/;
+  await rejects("delete_block", { blockId: "attachment-ref" }, requiresReachableBlock);
+  await rejects("delete_block", { blockId: "image-ref" }, requiresReachableBlock);
+  seedBlock("orphan-note-for-move", "affine:note");
+  await rejects("move_block", {
+    blockId: "attachment-ref", placement: { parentId: "orphan-note-for-move" },
+  }, requiresReachableBlock);
+
+  seedBlock("attachment-wrapper", "affine:note", ["duplicate-attachment"]);
+  seedBlock("duplicate-attachment", "affine:attachment").set("prop:sourceId", attachment.sourceId);
+  blocks.get("page").get("sys:children").push(["attachment-wrapper"]);
+  assert.equal((await call("delete_block", { blockId: "attachment-ref" })).deleted, true);
+  await rejects("delete_block", { blockId: "attachment-wrapper" }, requiresReachableBlock);
+  await rejects("delete_block", {
+    blockId: "attachment-wrapper", deleteChildren: false,
+  }, requiresReachableBlock);
+
+  const owner = await call("add_database_row", { databaseBlockId: attachmentDbId, cells: {} });
+  const ownedAttachment = { sourceId: "row-owned-attachment", name: "row-file.txt" };
+  seedBlock("row-owned-attachment-block", "affine:image").set("prop:sourceId", ownedAttachment.sourceId);
+  blocks.get(owner.rowBlockId).get("sys:children").push(["row-owned-attachment-block"]);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: ownedAttachment },
+  });
+  await rejects("delete_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+  }, requiresReachableBlock);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: [] },
+  });
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+    cells: { Title: ownedAttachment },
+  });
+  assert.equal((await call("delete_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+  })).deleted, true);
+
+  // Isolate the original database in a second note. Replacing the main note
+  // must not remove its surviving rows' image anchor.
+  const mainNoteChildren = attachmentNote.get("sys:children");
+  mainNoteChildren.delete(mainNoteChildren.toArray().indexOf(attachmentDbId), 1);
+  const secondNote = seedBlock("surviving-attachment-db-note", "affine:note", [attachmentDbId]);
+  blocks.get("page").get("sys:children").push(["surviving-attachment-db-note"]);
+  await rejects("replace_doc_with_markdown", { markdown: "Replacement" }, requiresReachableBlock);
+  secondNote.get("sys:children").delete(0, 1);
+  mainNoteChildren.push([attachmentDbId]);
+  assert.equal((await call("replace_doc_with_markdown", { markdown: "Replacement" })).replaced, true);
 
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {

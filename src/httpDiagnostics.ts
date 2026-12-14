@@ -1,3 +1,4 @@
+import { createNativeMcpClient } from "./nativeMcp.js";
 import type express from "express";
 import type { NextFunction, Request, Response } from "express";
 import { fetch } from "undici";
@@ -19,12 +20,14 @@ async function probeAffineGraphql(config: ServerConfig): Promise<void> {
     headers["x-affine-version"] = AFFINE_CLIENT_VERSION;
   }
   if (config.apiToken) headers.Authorization = `Bearer ${config.apiToken}`;
+  else if (config.cookie) headers.Cookie = config.cookie;
 
   const { response, body } = await fetchResponseBody(
     signal => fetch(config.graphqlEndpoint, {
       method: "POST",
       headers,
       body: JSON.stringify({ query: "query AffineMcpReadiness { __typename }" }),
+      redirect: "manual",
       signal,
     }),
     { label: "AFFiNE GraphQL readiness", timeoutMs: READINESS_TIMEOUT_MS },
@@ -32,17 +35,19 @@ async function probeAffineGraphql(config: ServerConfig): Promise<void> {
   if (!response.ok) {
     throw new Error(`AFFiNE GraphQL returned HTTP ${response.status}.`);
   }
-  const payload = JSON.parse(body) as {
+  let payload: {
     data?: { __typename?: unknown };
     errors?: Array<{ message?: unknown }>;
-  };
-  if (payload.errors?.length) {
-    const message = payload.errors
-      .map((error) => typeof error.message === "string" ? error.message : "Unknown GraphQL error")
-      .join("; ");
-    throw new Error(`AFFiNE GraphQL readiness query failed: ${message}`);
+  } | null;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    throw new Error("AFFiNE GraphQL returned invalid JSON.");
   }
-  if (typeof payload.data?.__typename !== "string") {
+  if (payload?.errors?.length) {
+    throw new Error("AFFiNE GraphQL readiness query returned errors.");
+  }
+  if (typeof payload?.data?.__typename !== "string") {
     throw new Error("AFFiNE GraphQL returned an unexpected readiness response.");
   }
 }
@@ -78,13 +83,26 @@ export function registerHttpDiagnosticsRoutes(
       }
     }
 
+    let component = "affine-graphql";
     try {
-      await probeAffineGraphql(config);
+      const native = config.mcpMode === "native" || config.mcpMode === "hybrid";
+      if (config.mcpMode !== "native") await probeAffineGraphql(config);
+      if (native) {
+        component = "affine-mcp";
+        const discovered = await createNativeMcpClient({
+          baseUrl: config.baseUrl,
+          workspaceId: config.defaultWorkspaceId,
+          token: config.nativeMcpToken,
+          allowInsecureHttp: config.allowInsecureHttp,
+          timeoutMs: READINESS_TIMEOUT_MS,
+        }).discover();
+        if (!discovered.tools.length) throw new Error("Official AFFiNE MCP reported no supported tools.");
+      }
       res.json({
         status: "ok",
         authMode: config.authMode,
-        upstream: "affine-graphql",
-        graphqlPath: config.graphqlPath,
+        upstream: native ? (config.mcpMode === "native" ? "affine-mcp" : "affine-hybrid") : "affine-graphql",
+        ...(config.mcpMode === "native" ? {} : { graphqlPath: config.graphqlPath }),
         ...(oauthReadiness && authState.oauthConfig
           ? {
               issuer: oauthReadiness.issuer,
@@ -98,7 +116,7 @@ export function registerHttpDiagnosticsRoutes(
       res.status(503).json({
         status: "not_ready",
         authMode: config.authMode,
-        component: "affine-graphql",
+        component,
         error: message,
       });
     }

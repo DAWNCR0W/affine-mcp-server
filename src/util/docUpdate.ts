@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { ToolFailure } from "./mcp.js";
 
 /** A one-shot capture of local transactions made after loading a document. */
 export type DocUpdateCapture = {
@@ -6,6 +7,24 @@ export type DocUpdateCapture = {
   finish(): Uint8Array;
   dispose(): void;
 };
+
+// A state-vector delta applied without its base may still expose part of the
+// document. Using that partial view for a write can overwrite unseen content.
+function requireCompleteSnapshot(doc: Y.Doc): void {
+  if (doc.store.pendingStructs || doc.store.pendingDs) {
+    throw new Error("Cannot edit an incomplete Yjs snapshot. Reload the full document before editing.");
+  }
+}
+
+export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string): void {
+  try {
+    Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+    requireCompleteSnapshot(doc);
+  } catch {
+    throw new ToolFailure("AFFiNE returned a malformed or incomplete Yjs snapshot.", "document_snapshot_unavailable",
+      "Wait for synchronization, then read the document again before acting on its contents.");
+  }
+}
 
 /**
  * Capture mutation events, not a state-vector diff. Yjs state vectors describe
@@ -19,6 +38,7 @@ export type DocUpdateCapture = {
  * document, exactly as a state-vector delta does; this is not a full snapshot.
  */
 export function captureDocUpdate(doc: Y.Doc): DocUpdateCapture {
+  requireCompleteSnapshot(doc);
   const updates: Uint8Array[] = [];
   let result: Uint8Array | undefined;
   let disposed = false;
@@ -42,6 +62,7 @@ export function captureDocUpdate(doc: Y.Doc): DocUpdateCapture {
     finish() {
       if (result) return result;
       if (disposed) throw new Error("Document update capture was disposed before completion.");
+      requireCompleteSnapshot(doc);
       result = updates.length === 1 ? updates[0]! : Y.mergeUpdates(updates);
       dispose();
       return result;

@@ -40,13 +40,21 @@ This priority is applied only within the selected environment or saved-config
 group. For example, environment email/password credentials take precedence
 over an older saved API token or session cookie.
 
+Saved credentials, custom headers and the saved GraphQL path are scoped to
+the saved AFFiNE base URL. An environment override that selects a different
+server needs its own credentials. Run `login` for the new endpoint before
+switching workspaces there.
+
 Header names are case-insensitive. The MCP runtime, `status`, `doctor`, and `show-config` use the same resolution, including header-only credentials. Diagnostic output redacts credential values.
 
 Email/password authentication is process-scoped. Concurrent HTTP MCP sessions
 share one sign-in attempt and the resulting cookie. In the default `async`
-mode, transport startup is not blocked, but the first backend operation waits
-for authentication to finish. A failed login is returned to every waiting
-operation and is never retried as an unauthenticated request.
+mode, the server starts authentication once the transport is ready. Backend
+operations wait for authentication to finish. A failed login is returned to
+every waiting operation. A later request can start a fresh sign-in attempt after
+a five-second cooldown. The server refreshes password-based sessions before
+cookie expiry. Set credentials from the deployment again when an explicitly
+configured token or cookie expires.
 
 Bearer and cookie credentials are mutually exclusive on outbound requests.
 Explicit `sign_in` replaces the current client credential with its session
@@ -54,16 +62,14 @@ cookie, while setting a bearer credential removes any cookie header.
 
 ### Diagnostic scope
 
-`affine-mcp doctor` checks the resolved config source, base URL reachability,
-authentication, an authenticated GraphQL request, the selected workspace's
-membership and realtime root access when a default workspace is configured,
-effective tool-filter settings, HTTP exposure when `MCP_TRANSPORT=http`, and
-OAuth configuration/discovery when OAuth is enabled. It does not preflight
-every environment-only proxy, WebSocket, body-limit, session-limit, or
-shutdown flag. Those values are validated by the component that starts with
-them. A successful doctor run confirms the observed checks at that moment; it
-does not grant workspace access or replace a client restart after configuration
-changes.
+`affine-mcp doctor` checks the resolved configuration and effective tool
+filters. Extended and hybrid mode verify account authentication, GraphQL, and
+the selected workspace's membership and realtime root access when a default
+workspace is configured. Native and hybrid mode also check the official AFFiNE
+workspace MCP endpoint and discover its tools. For HTTP deployments, `doctor`
+checks HTTP exposure and checks issuer discovery and signing-key reachability
+when OAuth is enabled. Runtime-only proxy, WebSocket and HTTP settings are
+validated by the components that use them.
 
 ## Environment variables
 
@@ -76,7 +82,7 @@ changes.
 | `AFFINE_GRAPHQL_PATH` | No | `/graphql` | Override only if your AFFiNE deployment uses a custom GraphQL path |
 | `AFFINE_HEADERS_JSON` | No | none | JSON object of additional string headers sent to AFFiNE; built-in token/cookie auth takes priority |
 | `AFFINE_WORKSPACE_ID` | No | unset | Sets the default workspace used when a tool call omits `workspaceId`; login may save a selected workspace, and an explicit per-call `workspaceId` can override it |
-| `AFFINE_LOGIN_AT_START` | No | `async` | `async` starts one shared login without blocking transport startup; `sync` requires login before startup |
+| `AFFINE_LOGIN_AT_START` | No | `async` | For email/password mode, `sync` requires a successful login before the transport starts. OAuth always uses `async`; native mode uses the workspace MCP key. |
 
 ### Environment-only process controls
 
@@ -149,13 +155,30 @@ cross-origin plain HTTP (except between loopback servers) are rejected.
 | `AFFINE_EMAIL` | Self-hosted email/password sign-in | Recommended for current self-hosted AFFiNE; must be paired with `AFFINE_PASSWORD` |
 | `AFFINE_PASSWORD` | Self-hosted email/password sign-in | Use a dedicated least-privilege account for unattended deployments |
 
-### Tool filtering
-
-These controls are environment-only and are not read from the saved config file.
+### Official MCP and saved preferences
 
 | Variable | Purpose |
 | --- | --- |
-| `AFFINE_TOOL_PROFILE` | Environment-only predefined tool surface profile (`full`, `compact`, `read_only`, `core`, `authoring`) |
+| `AFFINE_MCP_MODE` | Select extended (default), native, or hybrid. The environment overrides the saved [setup](setup.md) mode. |
+| `AFFINE_NATIVE_MCP_TOKEN` | Separate workspace credential for [official MCP](native-mcp.md) requests in native and hybrid modes. |
+
+When the token variable is absent, the saved key is used only if the normalized AFFiNE base URL and workspace ID both match the saved configuration. Changing either requires a matching credential. Keep explicit `--env` snippets private because they can include credentials.
+
+### Tool filtering
+
+The profile can be saved by setup. Environment overrides and the remaining controls below are configured at launch.
+
+| Variable | Purpose |
+| --- | --- |
+| `AFFINE_TOOL_PROFILE` | Override the [setup](setup.md) profile. Choose full, compact, read_only, core, authoring, essentials, knowledge, project, canvas, automation, or migration. |
+| `AFFINE_ALLOWED_WORKSPACES` | Optional comma-separated workspace IDs. See [access policy](access-policy.md). |
+| `AFFINE_ALLOWED_DOCUMENTS` | Comma-separated `workspaceId/docId` pairs. A bare document ID uses the sole allowed workspace or the configured default workspace. Hides unscoped operations. |
+| `AFFINE_ALLOWED_TOOLS` | Comma-separated tool names, further restricted by profile and denied groups. |
+| `AFFINE_SEMANTIC_OLLAMA_URL` | Optional loopback Ollama URL for [semantic search](semantic-search.md). Used only when explicitly requested. |
+| `AFFINE_SEMANTIC_OLLAMA_MODEL` | Local embedding model served by that Ollama instance. |
+| `AFFINE_OPERATION_DIR` | Absolute private directory for [durable operation receipts](operations.md). Required for operation IDs and status lookups. |
+| `AFFINE_CALLER_POLICIES_JSON` | Optional [per-subject restrictions](caller-policies.md) for verified HTTP OAuth callers. |
+| `AFFINE_WS_PROTOCOL_2_WRITES` | Opt in to verified lifecycle writes on a compatible deployment. |
 | `AFFINE_DISABLED_GROUPS` | Environment-only comma-separated tool groups to disable |
 | `AFFINE_DISABLED_TOOLS` | Environment-only exact canonical tool names to disable |
 
@@ -203,7 +226,7 @@ These controls are environment-only and are not read from the saved config file.
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `AFFINE_WS_JOIN_MODE` | No | `auto` | Environment-only `auto`, `legacy`, or `batch`. Auto uses batch for `0.27.5-beta.3` and later beta releases, stable `0.27.5+`, and date-form canaries from `2026.11.25` onward. Older `0.27.5` prereleases fail with `sync_version_unsupported`. Date-form canaries before `2026.9.8` use legacy; intermediate dates and missing, invalid, or unreachable metadata fall back to legacy with an override hint on timeout. Force batch only for a known beta.3-compatible server when a proxy hides `/info`. |
-| `AFFINE_WS_PROTOCOL_VERSION` | No | `1` | Environment-only batch sync protocol `1` or `2`. Protocol 1 matches the 0.27.5-beta.3 web client and requires an inactive workspace lifecycle. Protocol 2 requires lifecycle activation and supports reads only here; all mutating tools, pushes, and document deletion fail before local or remote mutation. No migration is activated automatically. |
+| `AFFINE_WS_PROTOCOL_VERSION` | No | `1` | Environment-only batch sync protocol `1` or `2`. Protocol 1 matches the 0.27.5-beta.3 web client and requires an inactive workspace lifecycle. Protocol 2 requires lifecycle activation. It defaults to read-only. See [verified lifecycle writes](protocol2.md) for explicit opt-in and version requirements. No migration is activated automatically. |
 | `AFFINE_WS_CLIENT_VERSION` | No | `AFFINE_CLIENT_VERSION` (else batch `0.27.5`, legacy `0.26.0`) | Environment-only AFFiNE web-client version sent on join. This overrides `AFFINE_CLIENT_VERSION`; batch servers require `>=0.27.5-0`. Raising the version alone does not change the join mode. |
 | `AFFINE_WS_INFO_TIMEOUT_MS` | No | `2000` | Environment-only milliseconds allowed for one `/info` compatibility probe, including its response body. A probe that runs out of time counts as unavailable metadata and selects legacy. |
 | `AFFINE_WS_CONNECT_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket connection, after optional discovery (at most `AFFINE_WS_INFO_TIMEOUT_MS`) |
@@ -211,7 +234,7 @@ These controls are environment-only and are not read from the saved config file.
 
 Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Decisions expire after 60 seconds (5 seconds for unavailable metadata); at most 100 decisions are cached per process. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period. Discovery responses over 64 KiB follow the same unavailable-metadata fallback.
 
-Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
+Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. On a batch document read that returns `NOT_IN_SPACE`, the client renews the subscription and retries the read once within the original timeout. It never replays a write for this error. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
 
 A join timeout names the event, client version, and protocol. Check `/info` visibility and `AFFINE_WS_JOIN_MODE` before increasing the timeout. `sync_version_rejected` means the join was not accepted (check the client-version requirement); `sync_version_unsupported` means the server advertises an unverified pre-beta.3 batch generation; beta.2 is not supported. `sync_protocol_mismatch` means the server omitted or echoed another protocol. The batch override explicitly assumes the beta.3 contract and does not enable beta.2 support. `WORKSPACE_SYNC_UNAVAILABLE` means the selected protocol does not match workspace lifecycle activation. Confirm the server state before changing `AFFINE_WS_PROTOCOL_VERSION`.
 
@@ -234,7 +257,7 @@ Important note for AFFiNE Cloud:
 Prebuilt images are published to GHCR:
 
 - `ghcr.io/dawncr0w/affine-mcp-server:latest`
-- `ghcr.io/dawncr0w/affine-mcp-server:3.18.0`
+- `ghcr.io/dawncr0w/affine-mcp-server:3.19.0`
 
 Example:
 
@@ -247,7 +270,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.18.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.19.0
 ```
 
 Health endpoints:
@@ -263,9 +286,17 @@ HTTP mode exposes:
 - `/sse` - SSE endpoint for older-compatible clients protected by the configured MCP auth mode
 - `/messages` - message endpoint for older-compatible clients protected by the configured MCP auth mode
 - `/healthz` - unauthenticated process liveness probe for trusted platform checks
-- `/readyz` - unauthenticated readiness probe that checks OAuth discovery when enabled and the exact configured AFFiNE GraphQL endpoint
+- `/readyz` - unauthenticated readiness probe. Extended mode probes the configured AFFiNE GraphQL endpoint. Native mode discovers official workspace MCP tools. Hybrid mode checks both. Probes use their configured endpoints and block redirects.
 
-`/readyz` returns `503` with the failing component when the configured AFFiNE GraphQL endpoint is unavailable. Keep both diagnostic routes private to your load balancer or trusted monitoring network.
+`/readyz` also checks issuer discovery and signing keys in OAuth mode. It
+returns `503` with the failing component (`oauth`, `affine-graphql`, or
+`affine-mcp`). Keep both diagnostic routes private to your load balancer or
+trusted monitoring network.
+
+OAuth HTTP sessions with a verified `sub` accept refreshed tokens for the
+same subject. Without `sub`, the original verified token identifies the
+session. A new token needs a new session. A configured caller map requires
+`sub` on every token.
 
 ### Runtime limits and shutdown
 
@@ -417,14 +448,10 @@ host with untrusted processes, use an `https://` loopback endpoint with a truste
 certificate and an authenticated TLS terminator, or isolate the bridge and
 listener together. Do not disable TLS certificate verification.
 
-The bridge reinitializes an expired HTTP session only when the listener explicitly
-rejects its session ID before dispatch. It never retries an ambiguous request
-after a network failure or timeout, which avoids duplicating document writes.
-Email/password login failures can recover on a later request after a five-second
-cooldown; concurrent sessions share the same login attempt.
-Sessions established with email/password renew before cookie expiry, or after
-twelve hours when the server omits an expiry. Explicit cookies and bearer tokens
-remain managed by the caller.
+The bridge can replay a request when the listener explicitly rejects its
+expired session ID before dispatch. After an ambiguous network failure or
+timeout, it returns an error so the caller can check the outcome of the
+original operation before trying again.
 
 ```bash
 affine-mcp-http-proxy
@@ -471,8 +498,7 @@ OAuth mode behavior:
 - returns `401` + `WWW-Authenticate` challenge for unauthenticated `/mcp` requests
 - disables `AFFINE_MCP_HTTP_TOKEN` and `?token=`
 - does not register `sign_in`
-- still requires backend service credentials so the server can call AFFiNE: email/password, a session cookie, or a compatible bearer token
-- authenticates callers at the MCP boundary but does not delegate their identity to AFFiNE; every request uses the same configured backend service identity
+- uses the configured backend service identity for every caller. Extended and hybrid modes require an AFFiNE account credential (email/password, session cookie, or compatible bearer token). Native and hybrid modes require a workspace MCP key.
 - defaults `AFFINE_TOOL_PROFILE` to `read_only` when no profile is configured
 - refuses any write-capable tool surface unless `AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true` is also set
 
@@ -483,7 +509,10 @@ export AFFINE_TOOL_PROFILE="authoring"
 export AFFINE_OAUTH_ALLOW_SERVICE_WRITES="true"
 ```
 
-This grants every OAuth caller accepted by the configured issuer the same AFFiNE mutation permissions. Use separate deployments or backend credentials when callers require different AFFiNE authorization boundaries.
+The enabled write tools use the deployment's AFFiNE account. Configure
+[per-subject caller policies](caller-policies.md) to limit which tools, workspaces,
+and documents a verified caller can use. Deploy separate AFFiNE credentials
+when jobs require separate upstream identities.
 
 ## Least-privilege tool exposure
 
@@ -499,12 +528,23 @@ Example:
 }
 ```
 
-Available profiles:
+The connection mode sets the upper bound on available tools. The default `extended` mode excludes official MCP calls. Choose `hybrid` to expose both sets, or `native` with the `knowledge` profile to use the official reads alone. See [setup](setup.md).
+
+| Focused profile | Intended workflow |
+| --- | --- |
+| `essentials` | Search, inspect and patch selected document blocks, and look up write receipts |
+| `knowledge` | Read, search and audit documents without granting writes |
+| `project` | Manage databases, import keyed rows, and discuss tasks |
+| `canvas` | Create and arrange native diagrams and mindmaps |
+| `automation` | Run repeatable document and database changes with receipts |
+| `migration` | Prepare external exports, transfer selected native pages and verify backups |
+
+Existing profiles remain available.
 
 - `full`: expose the complete public tool surface; this is the default outside OAuth mode
 - `compact`: expose the capabilities and permissions of `full`, using the batch tools for the single-item calls documented below
-- `read_only`: expose discovery, reading, export, fidelity, and inspection tools, plus `sign_in`
-- `core`: expose the compact everyday surface for workspace/doc discovery, basic document authoring, tags, and database row/schema edits; omits admin tools, cleanup tools, experimental organize tools, and destructive tools
+- `read_only`: expose discovery, reading, export, fidelity, and inspection tools. Bearer and stdio deployments can also expose `sign_in`.
+- `core`: expose everyday workspace and document discovery, authoring, tags, database row and schema edits, and reversible trash and restore. Permanent deletion and administrative tools require a different profile.
 - `authoring`: expose non-destructive creation and editing tools, including semantic pages, native templates, database composition, and edgeless canvas authoring; omits admin, cleanup, destructive, and experimental organize tools
 
 Set `AFFINE_TOOL_PROFILE=compact` once callers use these batch requests. Keep `workspaceId`, `docId`, and any `expectedRevision` at the top level. You can keep using the single-item names in any existing profile that exposes them.
@@ -543,6 +583,7 @@ Current group names:
 - `docs.write`
 - `docs.markdown`
 - `docs.tags`
+- `docs.properties`
 - `docs.tree`
 - `docs.export`
 - `docs.semantic`
@@ -573,6 +614,9 @@ Current group names:
 - `notifications`
 - `notifications.read`
 - `notifications.write`
+- `native`
+- `operations`
+- `portability`
 - `admin`
 - `auth`
 - `cleanup`

@@ -2,11 +2,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../graphqlClient.js";
 import { loginWithPassword } from "../auth.js";
-import { text } from "../util/mcp.js";
+import { text, ToolFailure } from "../util/mcp.js";
 
 export function registerAuthTools(server: McpServer, gql: GraphQLClient, baseUrl: string) {
   const signInHandler = async (parsed: { email: string; password: string }) => {
-    const { cookieHeader } = await loginWithPassword(baseUrl, parsed.email, parsed.password, gql.headers);
+    const { cookieHeader, expiresAt } = await loginWithPassword(baseUrl, parsed.email, parsed.password, gql.headers);
+    if (expiresAt !== undefined && expiresAt <= Date.now()) {
+      throw new ToolFailure("Sign-in returned an expired session cookie.", "auth_required");
+    }
     gql.setCookie(cookieHeader);
     return text({ signedIn: true });
   };

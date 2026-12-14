@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import {
   OAUTH_DISCOVERY_TIMEOUT_MS,
   probeOAuthReadiness,
+  verifyOAuthAccessToken,
 } from "../dist/oauth.js";
 
 function assert(condition, message) {
@@ -28,10 +30,51 @@ const state = {
   issuerRequests: 0,
   timeoutRequests: 0,
   timeoutMode: "hang",
+  signingKeyRequests: 0,
+  signingKeysAvailable: false,
 };
+const signingKeys = await generateKeyPair("ES256");
+const publicKey = await exportJWK(signingKeys.publicKey);
 const sockets = new Set();
 let releaseIssuer;
 const server = createServer(async (request, response) => {
+  if (request.url?.endsWith("/jwks")) {
+    state.signingKeyRequests++;
+    const keys = request.url === "/unavailable/jwks" && !state.signingKeysAvailable ? [] : [publicKey];
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ keys }));
+    return;
+  }
+
+  if (request.url === "/.well-known/oauth-authorization-server/unavailable"
+      || request.url === "/.well-known/oauth-authorization-server/mismatch") {
+    const issuer = `http://127.0.0.1:${server.address().port}/unavailable`;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      issuer,
+      authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`,
+      response_types_supported: ["code"],
+      jwks_uri: `${issuer}/jwks`,
+    }));
+    return;
+  }
+
+  if (request.url === "/.well-known/oauth-authorization-server/tenant"
+      || request.url === "/.well-known/oauth-authorization-server") {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const issuer = request.url.endsWith("/tenant") ? `${base}/tenant/` : base;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      issuer,
+      authorization_endpoint: new URL("authorize", issuer).href,
+      token_endpoint: new URL("token", issuer).href,
+      response_types_supported: ["code"],
+      jwks_uri: `${base}/jwks`,
+    }));
+    return;
+  }
+
   if (request.url === "/.well-known/oauth-authorization-server/issuer") {
     state.issuerRequests += 1;
     if (state.issuerFailures > 0) {
@@ -128,6 +171,45 @@ try {
     clockSkewSeconds: 60,
   });
   assert(cached.issuer === issuerUrl && state.issuerRequests === 2, "successful discovery should remain cached");
+  assert(state.signingKeyRequests === 1, "concurrent readiness probes share one signing-key fetch");
+
+  const oauthConfig = path => ({
+    publicBaseUrl: "http://127.0.0.1:3100",
+    issuerUrl: `http://127.0.0.1:${port}/${path}`,
+    scopes: ["mcp"],
+    clockSkewSeconds: 60,
+  });
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("mismatch")),
+    "issuer does not match",
+    "mismatched issuer metadata",
+  );
+  assert(state.signingKeyRequests === 1, "mismatched issuer metadata cannot request signing keys");
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("unavailable")),
+    "signing-key set has no keys",
+    "metadata alone cannot make OAuth ready",
+  );
+  state.signingKeysAvailable = true;
+  await probeOAuthReadiness(oauthConfig("unavailable"));
+
+  const tenant = oauthConfig("tenant/");
+  assert((await probeOAuthReadiness(tenant)).issuer === tenant.issuerUrl, "path issuer retains its trailing slash");
+  const token = await new SignJWT({ scope: "mcp" })
+    .setProtectedHeader({ alg: "ES256" })
+    .setIssuer(tenant.issuerUrl)
+    .setSubject("subject")
+    .setAudience(tenant.publicBaseUrl)
+    .setExpirationTime("5m")
+    .sign(signingKeys.privateKey);
+  assert((await verifyOAuthAccessToken(token, tenant)).subject === "subject", "path-based issuer can verify a token");
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("tenant")),
+    "issuer does not match",
+    "path issuer with different trailing slash",
+  );
+  assert((await probeOAuthReadiness(oauthConfig(""))).issuer === `http://127.0.0.1:${port}`,
+    "a root issuer keeps compatibility with metadata that omits the slash");
 
   const timeoutStartedAt = Date.now();
   await assertRejects(

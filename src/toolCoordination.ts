@@ -2,11 +2,13 @@ import { z, type ZodRawShape } from "zod/v3";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
+import { applyReadableDocumentUpdate } from "./util/docUpdate.js";
 import { documentRevision, isDocumentRegistered } from "./util/documentRevision.js";
 import { DocumentMutation, documentRevisionUnavailable, runDocumentMutation } from "./util/documentMutation.js";
-import { text, toolError } from "./util/mcp.js";
+import { text, toolError, ToolFailure } from "./util/mcp.js";
 import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
-import { assertSyncWritable, connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
+import { markWriteNotApplied, writeNotApplied } from "./util/writeOutcome.js";
+import { assertToolSyncWritable, connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
 type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
 
@@ -14,6 +16,7 @@ type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
 // contract; a page-content token must not imply protection for those resources.
 const DOCUMENT_CONTENT_MUTATIONS = new Set<ToolName>([
   "add_database_column", "add_database_row", "add_database_rows", "add_database_view", "add_mindmap_node", "add_surface_element", "add_surface_elements",
+  "upsert_database_rows", "import_database_csv",
   "append_block", "append_markdown", "append_semantic_section", "compose_database_from_intent",
   "create_mindmap", "delete_block", "delete_database_row", "delete_doc", "delete_surface_element", "edit_block_text",
   "delete_database_column", "update_database_column", "update_database_view",
@@ -23,6 +26,23 @@ const DOCUMENT_CONTENT_MUTATIONS = new Set<ToolName>([
   "add_table_rows", "update_table_cell", "update_table_column_widths",
   "delete_table_column", "delete_table_row", "insert_table_column",
 ]);
+const ROW_SYNC_TOOLS = new Set(["upsert_database_rows", "import_database_csv"]);
+const CANVAS_PLAN_TOOLS = new Set(["auto_layout_canvas", "mermaid_to_canvas"]);
+
+/** Check revision inputs before reserving a durable operation or dispatching a write. */
+export function requiredApplyRevision(name: string, args: Record<string, unknown>): ToolFailure | undefined {
+  if (args.expectedRevision) return;
+  if (ROW_SYNC_TOOLS.has(name) && args.dryRun === false) {
+    return new ToolFailure("Run a dry run first and supply its expectedRevision before synchronizing rows.", "invalid_arguments");
+  }
+  if (CANVAS_PLAN_TOOLS.has(name) && args.mode === "apply") {
+    return new ToolFailure(
+      "A matching expectedRevision is required to apply a diagram plan.",
+      "invalid_arguments",
+      "Preview the operation first and reuse its revision when applying with the same inputs.",
+    );
+  }
+}
 
 export async function currentDocumentRevision(gql: GraphQLClient, workspaceId: string, docId: string) {
   const { endpoint, cookie, bearer } = await gql.getConnectionAuth();
@@ -32,10 +52,10 @@ export async function currentDocumentRevision(gql: GraphQLClient, workspaceId: s
   try {
     await joinWorkspace(socket, workspaceId);
     const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-    if (workspaceSnapshot.missing) Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+    if (workspaceSnapshot.missing) applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
     const snapshot = await loadDoc(socket, workspaceId, docId);
     if (!snapshot.missing) return null;
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+    applyReadableDocumentUpdate(doc, snapshot.missing);
     return documentRevision(doc, isDocumentRegistered(workspaceDoc, docId));
   } finally {
     doc.destroy();
@@ -50,7 +70,7 @@ export function staleDocumentRevision(
   expectedRevision: string,
   currentRevision: string | null,
 ) {
-  return toolError("Document content changed. Read it again and reconcile your edit before retrying.", {
+  return writeNotApplied("Document content changed. Read it again and reconcile your edit before retrying.", {
     code: "STALE_DOCUMENT_REVISION",
     retryable: false,
     details: { workspaceId, docId, expectedRevision, currentRevision },
@@ -78,7 +98,18 @@ export function coordinateTool(
   return {
     inputSchema: schema,
     handler: async (args: Record<string, any>, extra: any) => {
-      if (write) assertSyncWritable();
+      const preflightFailure = requiredApplyRevision(name, args);
+      if (preflightFailure) return toolError(preflightFailure);
+      const preview = (ROW_SYNC_TOOLS.has(name) || name === "revert_doc_snapshot" || name === "restore_workspace_backup") ? args.dryRun !== false
+        : CANVAS_PLAN_TOOLS.has(name) && args.mode !== "apply";
+      if (write && !preview) {
+        try {
+          assertToolSyncWritable(name);
+        } catch (error) {
+          if (error instanceof ToolFailure) throw markWriteNotApplied(error);
+          throw error;
+        }
+      }
       // Workspace administrative tools use id, not workspaceId.
       const workspaceId = name === "update_workspace" || name === "delete_workspace"
         ? args.id
@@ -89,7 +120,7 @@ export function coordinateTool(
       try {
         return await writeCoordinator.run(scope, async () => {
           if (!workspaceId && supportsRevision && args.expectedRevision !== undefined) {
-            return toolError("workspaceId is required", { code: "invalid_arguments" });
+            return writeNotApplied("workspaceId is required", { code: "invalid_arguments" });
           }
           if (!supportsRevision || !workspaceId || name === "update_block" || name === "update_blocks") {
             return handler(args, extra);
@@ -121,7 +152,7 @@ export function coordinateTool(
         }, extra?.signal);
       } catch (error) {
         if (error instanceof WriteCoordinatorError) {
-          return toolError(error, { code: error.code, retryable: error.retryable });
+          return writeNotApplied(error, { code: error.code, retryable: error.retryable });
         }
         throw error;
       }

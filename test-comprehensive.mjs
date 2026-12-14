@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { testResourceName, testTempPath } from './tests/require-destructive-test-safety.mjs';
+import { testResourceName, testRunId, testTempPath } from './tests/require-destructive-test-safety.mjs';
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +8,8 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-import { getToolResultError } from './tests/support/comprehensive-result.mjs';
+import { getToolResultError, parseToolContent } from './tests/support/comprehensive-result.mjs';
+import { hasFocusedInvocation, readFocusedInvocations } from './tests/support/comprehensive-coverage.mjs';
 
 const MCP_SERVER_PATH = './dist/index.js';
 const BASE_URL = process.env.AFFINE_BASE_URL || 'http://localhost:3010';
@@ -19,9 +20,30 @@ const XDG_CONFIG_HOME = testTempPath('comprehensive-config');
 const BLOB_UPLOAD_ROOT = testTempPath('comprehensive-blob-upload');
 const TOOL_TIMEOUT_MS = Number(process.env.MCP_TOOL_TIMEOUT_MS || '60000');
 const MANIFEST_PATH = path.join(process.cwd(), 'tool-manifest.json');
-const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools;
-const ASSUME_FOCUSED_COVERAGE = process.env.AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE === 'true';
+// This runner verifies extended mode. The official tools use a separate
+// workspace credential exercised in the isolated MCP integration suite.
+const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools
+  .filter(name => !name.startsWith('native_'));
 const FOCUSED_TOOL_COVERAGE = new Map([
+  ['search_workspace', 'test-block-editing.mjs'],
+  ['get_operation_status', 'test-automation-live.mjs'],
+  ['preview_doc_changes', 'test-automation-live.mjs'],
+  ['patch_doc_markdown', 'test-automation-live.mjs'],
+  ['replace_section', 'test-automation-live.mjs'],
+  ['verify_doc_changes', 'test-automation-live.mjs'],
+  ['upsert_database_rows', 'test-automation-live.mjs'],
+  ['import_database_csv', 'test-automation-live.mjs'],
+  ['export_database_csv', 'test-automation-live.mjs'],
+  ['mermaid_to_canvas', 'test-automation-live.mjs'],
+  ['auto_layout_canvas', 'test-automation-live.mjs'],
+  ['create_doc_snapshot', 'test-automation-live.mjs'],
+  ['revert_doc_snapshot', 'test-automation-live.mjs'],
+  ['semantic_search', 'test-portability-live.mjs'],
+  ['audit_workspace', 'test-portability-live.mjs'],
+  ['backup_workspace', 'test-portability-live.mjs'],
+  ['validate_workspace_backup', 'test-portability-live.mjs'],
+  ['restore_workspace_backup', 'test-portability-live.mjs'],
+  ['prepare_external_import', 'test-portability-live.mjs'],
   ['add_database_rows', 'test-database-batch.mjs'],
   ['add_doc_to_collection', 'test-organize-tools.mjs'],
   ['add_organize_link', 'test-organize-tools.mjs'],
@@ -38,15 +60,15 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['create_workspace_blueprint', 'test-organize-tools.mjs'],
   ['delete_collection', 'test-organize-tools.mjs'],
   ['delete_custom_property', 'test-doc-properties.mjs'],
-  ['delete_database_column', 'test-database-mutations.mjs'],
+  ['delete_database_column', 'test-database-view-live.mjs'],
   ['delete_database_row', 'test-database-cells.mjs'],
   ['delete_folder', 'test-organize-tools.mjs'],
   ['delete_organize_link', 'test-organize-tools.mjs'],
-  ['delete_table_column', 'test-table-structure.mjs'],
-  ['delete_table_row', 'test-table-structure.mjs'],
-  ['edit_block_text', 'test-database-batch-safety.mjs'],
+  ['delete_table_column', 'test-block-editing.mjs'],
+  ['delete_table_row', 'test-block-editing.mjs'],
+  ['edit_block_text', 'test-block-editing.mjs'],
   ['export_with_fidelity_report', 'test-capabilities-fidelity.mjs'],
-  ['find_blocks', 'test-database-batch-safety.mjs'],
+  ['find_blocks', 'test-create-placement.mjs'],
   ['find_doc_by_title', 'test-find-doc-by-title.mjs'],
   ['get_capabilities', 'test-capabilities-fidelity.mjs'],
   ['get_collection', 'test-organize-tools.mjs'],
@@ -54,7 +76,7 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['get_doc_revision', 'test-concurrent-writes.mjs'],
   ['get_folder_icon', 'test-icons.mjs'],
   ['get_orphan_docs', 'test-create-placement.mjs'],
-  ['insert_table_column', 'test-table-structure.mjs'],
+  ['insert_table_column', 'test-block-editing.mjs'],
   ['inspect_template_structure', 'test-native-template-instantiation.mjs'],
   ['instantiate_template_native', 'test-native-template-instantiation.mjs'],
   ['list_children', 'test-create-placement.mjs'],
@@ -76,9 +98,9 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['update_blocks', 'test-concurrent-writes.mjs'],
   ['update_collection', 'test-organize-tools.mjs'],
   ['update_collection_rules', 'test-organize-tools.mjs'],
-  ['update_database_column', 'test-database-mutations.mjs'],
-  ['update_database_rows', 'test-database-batch-safety.mjs'],
-  ['update_database_view', 'test-database-mutations.mjs'],
+  ['update_database_column', 'test-database-view-live.mjs'],
+  ['update_database_rows', 'test-database-batch.mjs'],
+  ['update_database_view', 'test-database-view-live.mjs'],
   ['update_doc_icon', 'test-icons.mjs'],
   ['update_doc_title', 'test-create-placement.mjs'],
   ['update_folder_icon', 'test-icons.mjs'],
@@ -91,16 +113,6 @@ if (!PASSWORD) {
   throw new Error(
     'AFFINE_PASSWORD or AFFINE_ADMIN_PASSWORD env var required. Prefer `npm run test:comprehensive` for self-bootstrapping local validation.'
   );
-}
-
-function parseContent(result) {
-  const text = result?.content?.[0]?.text;
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
 }
 
 function isBlockedByEnvironment(_toolName, errorMessage) {
@@ -121,13 +133,15 @@ function redactSecrets(value) {
 }
 
 class ComprehensiveRunner {
-  constructor() {
+  constructor(focusedInvocations) {
     this.client = new Client({ name: 'affine-mcp-comprehensive-test', version: '3.0.0' });
     this.transport = new StdioClientTransport({
       command: 'node',
       args: [MCP_SERVER_PATH],
       cwd: process.cwd(),
       env: {
+        AFFINE_MCP_MODE: 'extended',
+        AFFINE_TOOL_PROFILE: 'full',
         AFFINE_BASE_URL: BASE_URL,
         AFFINE_EMAIL: EMAIL,
         AFFINE_PASSWORD: PASSWORD,
@@ -140,6 +154,7 @@ class ComprehensiveRunner {
 
     this.results = [];
     this.called = new Set();
+    this.focusedInvocations = focusedInvocations;
     this.serverTools = [];
 
     this.workspaceId = null;
@@ -167,6 +182,7 @@ class ComprehensiveRunner {
 
     const record = {
       name,
+      coverage: 'direct',
       args: redactSecrets(args),
       ok: false,
       blocked: false,
@@ -189,8 +205,9 @@ class ComprehensiveRunner {
         undefined,
         { timeout: TOOL_TIMEOUT_MS }
       );
-      const parsed = parseContent(result);
+      const parsed = parseToolContent(result);
       const semanticError = getToolResultError(result, parsed);
+      record.isError = result.isError === true;
       record.result = redactSecrets(parsed);
       record.durationMs = Date.now() - start;
 
@@ -299,8 +316,14 @@ class ComprehensiveRunner {
     });
 
     await this.callTool('get_doc', { workspaceId, docId });
-    await this.callTool('publish_doc', { workspaceId, docId });
-    await this.callTool('revoke_doc', { workspaceId, docId });
+    for (const [tool, published] of [['publish_doc', true], ['revoke_doc', false]]) {
+      await this.callTool(tool, { workspaceId, docId });
+      await this.callTool('get_doc', { workspaceId, docId }, document => {
+        if (document?.id !== docId || document.workspaceId !== workspaceId || document.public !== published) {
+          throw new Error(`Sharing state after ${tool} did not match the requested change`);
+        }
+      });
+    }
     await this.callTool('append_block', { workspaceId, docId, type: 'paragraph', text: 'appended from test' });
     await this.callTool('append_block', { workspaceId, docId, type: 'heading2', text: 'Heading from append_block' });
     await this.callTool('append_block', { workspaceId, docId, type: 'quote', text: 'Quote from append_block' });
@@ -662,7 +685,7 @@ class ComprehensiveRunner {
     const deletion = deletionCheck.result;
     // AFFiNE can acknowledge deletion and retain content, which must be reported as partial.
     if (
-      deletion?.kind === 'doc.delete' && deletion.status === 'partial' && deletion.ok === true &&
+      deletionCheck.isError === false && deletion?.kind === 'doc.delete' && deletion.status === 'partial' && deletion.ok === true &&
       deletion.workspaceId === workspaceId && deletion.docId === docId &&
       deletion.metadataRemoved === true && deletion.deleted === false &&
       deletion.contentDeleteAcknowledged === true && deletion.contentDeleted === false &&
@@ -676,9 +699,10 @@ class ComprehensiveRunner {
     const uncalledTools = this.serverTools.filter(name => !this.called.has(name));
     for (const name of uncalledTools) {
       const focusedCoverage = FOCUSED_TOOL_COVERAGE.get(name);
-      if (ASSUME_FOCUSED_COVERAGE && focusedCoverage) {
+      if (hasFocusedInvocation(this.focusedInvocations, FOCUSED_TOOL_COVERAGE, name)) {
         this.results.push({
           name,
+          coverage: 'focused',
           args: {},
           ok: true,
           blocked: false,
@@ -686,7 +710,6 @@ class ComprehensiveRunner {
           error: null,
           result: {
             coveredBy: focusedCoverage,
-            note: 'Covered by a focused regression in tests/run-comprehensive.sh',
           },
         });
         continue;
@@ -694,11 +717,14 @@ class ComprehensiveRunner {
 
       this.results.push({
         name,
+        coverage: 'missing',
         args: {},
         ok: false,
         blocked: false,
         durationMs: 0,
-        error: 'Tool was never called by the comprehensive test',
+        error: focusedCoverage
+          ? `No successful invocation observed in ${focusedCoverage}`
+          : 'Tool was never called by the comprehensive test',
         result: null,
       });
     }
@@ -709,6 +735,7 @@ class ComprehensiveRunner {
     const passed = this.results.filter(r => r.ok).length;
     const blocked = this.results.filter(r => r.blocked).length;
     const failed = this.results.filter(r => !r.ok).length;
+    const direct = new Set(this.results.filter(r => r.ok && r.coverage === 'direct').map(r => r.name)).size;
 
     return {
       generatedAt: new Date().toISOString(),
@@ -719,6 +746,9 @@ class ComprehensiveRunner {
       tools: {
         listed: this.serverTools.length,
         called: this.called.size,
+        directlyVerified: direct,
+        verifiedByFocusedTests: this.results.filter(r => r.coverage === 'focused').length,
+        missingInvocationEvidence: this.results.filter(r => r.coverage === 'missing').map(r => r.name),
       },
       totals: { total, passed, failed, blocked },
       results: this.results,
@@ -728,7 +758,11 @@ class ComprehensiveRunner {
 
 async function main() {
   console.log('Starting comprehensive AFFiNE MCP server test...');
-  const runner = new ComprehensiveRunner();
+  const args = process.argv.slice(2);
+  if (args.length && (args[0] !== '--focused-evidence' || args.length !== 2 || !args[1])) {
+    throw new Error('Usage: node test-comprehensive.mjs [--focused-evidence <path>]');
+  }
+  const runner = new ComprehensiveRunner(args.length ? readFocusedInvocations(args[1], testRunId) : new Map());
 
   try {
     await runner.run();
@@ -743,6 +777,9 @@ async function main() {
   console.log(JSON.stringify({
     listedTools: summary.tools.listed,
     calledTools: summary.tools.called,
+    directlyVerifiedTools: summary.tools.directlyVerified,
+    verifiedByFocusedTests: summary.tools.verifiedByFocusedTests,
+    missingInvocationEvidence: summary.tools.missingInvocationEvidence,
     totalChecks: summary.totals.total,
     passed: summary.totals.passed,
     blocked: summary.totals.blocked,

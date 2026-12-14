@@ -122,6 +122,22 @@ try {
   const pageImage = await call('append_block', { type: 'image', sourceId: 'page.png' });
   assert.equal(blocks.get(pageImage.blockId).get('prop:index'), 'a0', 'page images keep their legacy properties');
 
+  // Markdown provides no geometry. Only the canvas copy needs explicit dimensions.
+  const markdown = '![Page](affine://blob/page.png)';
+  const geometry = id => ['prop:xywh', 'prop:width', 'prop:height'].map(key => blocks.get(id).get(key));
+  for (const [parentId, expected] of [
+    ['note', ['[0,0,0,0]', 0, 0]],
+    ['surface', ['[0,0,100,100]', 100, 100]],
+  ]) {
+    const { blockIds } = await call('append_markdown', { markdown, strict: true, placement: { parentId } });
+    assert.equal(blockIds.length, 1);
+    const [id] = blockIds;
+    assert.ok(blocks.get(parentId).get('sys:children').toArray().includes(id));
+    assert.equal(blocks.get(id).get('sys:flavour'), 'affine:image');
+    assert.equal(blocks.get(id).get('prop:sourceId'), 'page.png');
+    assert.deepEqual(geometry(id), expected, `Markdown image dimensions under ${parentId}`);
+  }
+
   // Rounding the origin outwards must not shorten the bottom or right edge.
   const fractional = await call('add_surface_element', {
     type: 'shape', x: 0.8, y: -0.2, width: 10.8, height: 20.8,

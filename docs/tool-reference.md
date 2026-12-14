@@ -19,7 +19,7 @@ the primary code. SDK-level input or schema validation can remain a native
 protocol error. Use the returned fields to decide whether to inspect, correct,
 or retry an operation; do not infer success from human-readable error text.
 
-Realtime tools select legacy joins for AFFiNE 0.27.4 and document batch joins for 0.27.5-beta.3 and stable 0.27.5+ (beta.2 is unsupported). Batch sync defaults to protocol 1; lifecycle-activated workspaces require an explicit protocol-2 override for reads, and selecting protocol 2 rejects every mutating tool, including deletion, with `sync_protocol_unsupported`. See [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility) for overrides, version rejection, and lifecycle diagnostics.
+Realtime tools select legacy joins for AFFiNE 0.27.4 and document batch joins for 0.27.5-beta.3 and stable 0.27.5+ (beta.2 is unsupported). Batch sync defaults to protocol 1; lifecycle-activated workspaces require an explicit protocol-2 override for reads, and [protocol 2 writes](protocol2.md) require a separate opt-in and a verified server version. See [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility) for overrides, version rejection, and lifecycle diagnostics.
 
 ## Workspace
 
@@ -100,7 +100,7 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `read_doc` | Read block content and plain text snapshot | WebSocket-backed; block rows include formatting-preserving `deltas`, hierarchy-derived `parentId` values, `linkedDocIds` for inline LinkedPage references, code block `language`/`preview` state (`preview` is `null` when unset), image `sourceId`, `blobUri`, `caption`, and `bounds`, and attachment `sourceId`, `blobUri`, `name`, `size`, `mimeType`, `caption`, and `embed`. `blobUri` is the `affine://blob/<key>` reference to pass to `get_blob` (with the same `docId`), or `null` when the block stores no blob key |
 | `find_blocks` | Find blocks by text, type, flavour, heading section, or linked page | Returns `{ blocks, revision }` with IDs, parent IDs, types, flavours, and snippets of at most 160 characters. |
 | `get_doc_revision` | Read the current document revision | Returns only `docId` and `revision`. The revision matches `read_doc`; a missing document has `revision: null`. |
-| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Use `view: "summary"` for profile and tool counts. The default full response includes `blobUpload.filePath` for disk upload support. |
+| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Use `view: "summary"` for profile and tool counts. The default full response reports this session's tool names in `server.effective.enabledTools` and disk upload configuration in `blobUpload.filePath`. In native mode, use `native_capabilities` to discover the official endpoint's tools. |
 | `analyze_doc_fidelity` | Analyze how a document maps to Markdown and which native AFFiNE structures are lossy | Good before export or migration |
 | `list_children` | List direct child docs linked from a document | |
 
@@ -182,10 +182,18 @@ it preserves the legacy shape. Truncated Markdown is a preview and may cut a
 formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
-`{rowBlockId, title, linkedDocId?, cells: {columnName: value}}`. Values are select
+`{rowBlockId, title, linkedDocId?, cells: {columnKey: value}}`. Values are select
 labels, multi-select label arrays, UTC ISO date strings, numbers, booleans,
 plain text, or arrays of attachment references. Absent cells remain omitted and
 compare as null.
+
+Both compact and full rows use display names as cell keys when unambiguous.
+Unnamed columns, duplicate names and names matching another column's ID use
+column IDs instead. This applies even if you select just one column. For
+cell writes, projections, filters and sorts, exact IDs take precedence.
+Name matching trims whitespace and ignores case. If a name has multiple
+matches, retry with one of the IDs listed in the error.
+
 Computed `created-time` and `created-by` values always come from row metadata,
 even if stale stored cell entries exist for those columns.
 Reference-bearing cells use `{value, deltas}` with complete runs, and
@@ -266,8 +274,8 @@ counts the tools in the server's complete catalog.
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `publish_doc` | Make a document public | |
-| `revoke_doc` | Revoke public access | |
+| `publish_doc` | Make a document public | Checks the returned workspace, document, public flag and sharing mode. On `doc_sharing_unconfirmed`, inspect `get_doc` before retrying. |
+| `revoke_doc` | Revoke public access | Requires a matching document with `public: false`. An unconfirmed result can mean the page is still public. Check sharing in AFFiNE. |
 
 ### Create, duplicate, and move
 
@@ -281,6 +289,8 @@ counts the tools in the server's complete catalog.
 | `trash_doc` | Move a document to the AFFiNE trash | Recoverable with `restore_doc`; preserves document content and is safe to retry |
 | `restore_doc` | Restore a document from the AFFiNE trash | Preserves document content and is safe to retry |
 | `delete_doc` | Delete a document | WebSocket-backed and destructive; `confirmDocId` must exactly match `docId`. Metadata removal, request acknowledgement, and verified content absence are reported separately. Servers may retain readable, syncing content; unverified deletion returns `status: partial`, `contentDeleted: false`, and a warning. Returns `revision: null` only after content absence is verified; partial and error results omit `revision`. |
+
+If a legacy metadata write is acknowledged but the page is still listed after three reads, deletion stops before sending a content deletion request. The error includes `causeCode: doc_metadata_delete_unconfirmed` and omits `metadataRemoved`. Check the workspace before trying again.
 
 AFFiNE `0.27.4` can acknowledge a workspace document deletion while leaving its
 body readable. Treat `contentAbsenceVerified: true` as confirmation that the server
@@ -299,6 +309,22 @@ re-import. Parsed and applied block counts include nested items. Other import
 losses remain reported; nested list structure alone no longer produces a
 flattening warning.
 
+Markdown import links plain text automatically only when it has a scheme such as
+`https://`, starts with `www.`, or is an email address. File names such as
+`README.md` and bare domains such as `example.com` stay plain text; write
+`https://example.com` or `[example.com](https://example.com)` to link them.
+Standalone relative links such as `[Guide](./guide.md)` and `[Details](#details)`
+remain inline links. Relative images stay as text with a warning.
+
+Markdown exports report image references as lossy because the files are
+external to the Markdown. For a standalone `![caption](affine://blob/<key>)`,
+append and replace can reuse an image block reachable in the original document.
+When `append_markdown` targets the edgeless surface, the image starts at
+100 × 100, the same default as `append_block` without dimensions.
+A template's Markdown fallback can reuse an image from the source template in
+the same workspace. Fresh imports and unknown blob references produce bookmarks
+with a warning. External images are never downloaded automatically.
+
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
 equation. TeX backslashes such as `\,` are kept as written. Inline `$` follows
@@ -314,7 +340,7 @@ imported as an inline equation in that block.
 | `update_doc_icon` | Set or clear a document's sidebar icon (emoji, or named icon with optional color) | See [Sidebar icons](#sidebar-icons) |
 | `get_doc_icon` | Read a document's current sidebar icon | |
 | `append_block` | Append canonical block types with validation and placement control | Inline-rich-text block content accepts a plain string or formatting-preserving delta array. Also supports media, embeds, database, and edgeless blocks. `frame`/`edgeless_text`/`note`/`image` accept `x`/`y`/`width`/`height`; for `image` they set `prop:xywh` plus `prop:width`/`prop:height`, attach the block to the `affine:surface` block (edgeless, not inside a note), and make it a valid connector endpoint. When only a position is supplied, the omitted dimensions default to 100 so bounds and rendered size agree; surface-parented images that omit geometry reuse their stored `prop:width`/`prop:height` and default only a missing dimension to 100 (note images keep `[0,0,0,0]`). An explicit `placement` (a note `parentId` or a note sibling) overrides the automatic surface attachment: the image keeps its geometry but stays in the document flow and is not listed by `get_edgeless_canvas`. `note` with `text` auto-creates a child paragraph. `code` accepts `language`, `caption`, and an optional `preview` boolean, for example to open an `html` block in Preview. Bookmarks allow canonical web, mail, telephone, `affine://blob/<key>`, and `affine://doc/<id>` URLs; iframes require HTTP(S); provider embeds require HTTPS URLs on official hosts. URL validation does not make an outbound server fetch. Image and attachment `sourceId` values are exact opaque keys returned by `upload_blob`, including keys containing spaces or path separators. |
-| `edit_block_text` | Replace unique text spans in a paragraph, heading, quote, list, or code block | Applies 1–200 ordered edits and returns `{ updated: true, blockId, revision }`. |
+| `edit_block_text` | Replace unique text spans in a paragraph, heading, quote, list, or code block | Applies 1–200 ordered edits and returns `{ updated, blockId, revision }`. Identical plain-text replacements return `updated: false` without a write. |
 | `update_block` | Partially update an existing text block without changing its id | `text` accepts a plain string or formatting-preserving delta array. Also supports todo checked state, list style, code block `language` and `preview` state, and same-flavour paragraph/heading/quote conversions. Cross-flavour conversions are rejected because AFFiNE replaces the block id. |
 | `update_blocks` | Edit 1–200 existing blocks in one document | Pass `updates` with a distinct `blockId` in each edit. For a single edit, move the block ID and editable fields from `update_block` into `updates[0]`. Keep `expectedRevision` and `return` on the call. Full and after responses return the number of changed blocks, per-block receipts in `results`, and `revision`. Minimal responses return all requested `blockIds` in input order, including no-op edits. |
 | `add_table_rows` | Add rows to an existing native AFFiNE table | Supply a nonempty `rows` array of rich-text cells matching the column count, or omit `rows` to add one empty row. Omit `index` to append, or insert at a zero-based position from 1 through the current row count. Preserves the header, existing cells, and column widths. Returns the resulting document `revision`. |
@@ -323,7 +349,7 @@ imported as an inline equation in that block.
 | `delete_table_row` | Delete a row in place | Uses a zero-based `index`. The remaining header can stand alone. |
 | `insert_table_column` | Insert or append a column in place | Use a zero-based `index` or omit it to append. Accepts optional rich-text `header` and pixel `width` (60–4096). |
 | `delete_table_column` | Delete a column in place | Uses a zero-based `index`. Preserves other widths and cell formatting. |
-| `move_block` | Move or reorder an existing block without changing its id | Reuses `append_block` placement (`parentId`, `beforeBlockId`, `afterBlockId`, or `index`) and rejects root moves and cycles. `affine:image` blocks are moved as images, so an image can be moved onto the surface. A page image keeps its stored `prop:width`/`prop:height` (the editor may have resized it after `prop:xywh` was written), a dimensionless image receives the 100x100 default there, and moving a surface image into the page flow (note, paragraph, or list) copies its canvas size into the stored dimensions. |
+| `move_block` | Move or reorder an existing block without changing its id | Reuses `append_block` placement (`parentId`, `beforeBlockId`, `afterBlockId`, or `index`) and rejects root moves, cycles and ambiguous ownership. Only blocks with the `affine:paragraph` flavour can be placed directly in a database. Rows with stored cells can be reordered within the database but cannot be detached. `affine:image` blocks are moved as images, so an image can be moved onto the surface. A page image keeps its stored `prop:width`/`prop:height` (the editor may have resized it after `prop:xywh` was written), a dimensionless image receives the 100x100 default there, and moving a surface image into the page flow (note, paragraph, or list) copies its canvas size into the stored dimensions. |
 | `create_semantic_page` | Create an AFFiNE-native page with an intentional section skeleton and native block composition | High-level authoring helper |
 | `append_semantic_section` | Append a semantic section to an existing page by heading title | High-level authoring helper |
 | `append_markdown` | Append Markdown content to an existing document | |
@@ -332,7 +358,9 @@ imported as an inline equation in that block.
 For native tables, `append_block` accepts up to 1,000 rows, 100 columns,
 and 5,000 cells per creation request. The cell count bounds the generated
 Yjs update. Grow the existing block through `add_table_rows` and
-`insert_table_column`. The row and column deletion tools and
+`insert_table_column` in batches of up to 5,000 new cells each. Editing
+rejects populated flat and nested layouts in the same table, duplicate
+order keys and ambiguous row or column IDs. The row and column deletion tools and
 `insert_table_column` return `ok`, `blockId`, `revision`, `index`, and the
 affected row or column ID. `add_table_rows` returns the inserted `rowIds`
 and the resulting dimensions. All four accept `expectedRevision` and
@@ -476,7 +504,7 @@ Custom properties use AFFiNE's workspace-scoped tables. To recover values writte
 | `add_database_column` | Add a column to a database block | Supports `title`, `rich-text`, `select`, `multi-select`, `number`, `checkbox`, `link`, `date`, and `attachment`; attachment cells accept one or more uploaded AFFiNE blob references shaped as `{ sourceId, name, mimeType?, size? }`; rejects a title addition when the current snapshot already contains one |
 | `add_database_row` | Add a row to a database block | Rich-text and title values accept strings or delta arrays. Attachment values accept one `{ sourceId, name, mimeType?, size? }` object or an array with unique `sourceId` values. Each key needs an attachment or image block in the same document. AFFiNE's native schema may discard `size`. |
 | `add_database_rows` | Add 1–200 rows to a database block in one write | Atomic. Each row is `{cells, linkedDocId?}`; attachment cells use the same blob-reference shape as `add_database_row`. Optional `expectedRevision` rejects stale content before adding rows. |
-| `add_database_view` | Add a view (table or kanban) to an existing database block | Kanban requires `groupBy`: the name of a select/multi-select column; rejects duplicate view names; the new view inherits all current columns. Table views also support an empty stored columns array and return `groupBy: null` even when grouping input was supplied. `totalViews` includes unnamed views. Accepts optional `expectedRevision` from `read_doc` to reject stale edits before writing. |
+| `add_database_view` | Add a view (table or kanban) to an existing database block | Kanban requires `groupBy` with a select or multi-select column ID or unambiguous name. Duplicate view names are rejected. The new view inherits all current columns. Table views also support an empty stored columns array and return `groupBy: null` even when grouping input was supplied. `totalViews` includes unnamed views. Accepts optional `expectedRevision` from `read_doc` to reject stale edits before writing. |
 | `update_database_column` | Rename a column or edit select options | Use stable column and option IDs from `read_database_columns`. `optionChanges` accepts `{ action: "rename", optionId, name }` and `{ action: "delete", optionId }`. |
 | `delete_database_column` | Delete a non-title column and its cells | Also removes the column from view column lists. An active filter, sort, grouping or header dependency prevents deletion. |
 | `update_database_view` | Reorder or hide/show columns in an existing table or kanban view | `columnOrder` is a full list of IDs. `hiddenColumnIds` sets the entire hidden set. Use `[]` to show all or omit it to keep current visibility. |
@@ -491,6 +519,9 @@ To add a file to a database cell, upload it with `upload_blob`, then call
 document containing the database. An existing attachment or image block in
 that document referencing the same key also works. Set the cell value with
 that `sourceId` and keep the block in the document while any cell uses the key.
+Block moves and deletions, row deletion and Markdown replacement reject edits
+that would detach the last image or attachment for a surviving cell. Clear
+the cell with `[]` first or keep another block with the same `sourceId`.
 For `compose_database_from_intent`, add the block before supplying an attachment
 in `seedRows`.
 
@@ -541,7 +572,7 @@ AFFiNE's edgeless doc has two layers: top-level edgeless blocks (`note`, `frame`
 | `delete_surface_element` | Delete an element by id | `pruneConnectors: true` additionally removes connectors referencing the deleted element or any cascaded node shape, listed in `prunedConnectors`. Deleting a native mindmap also deletes its node shapes, listed in `deletedNodes`. |
 | `update_frame_children` | Replace a frame block's contents wholesale | Every resolved id (surface element or edgeless block) goes into `prop:childElementIds` and comes back in `ownedIds`; unknown ids in `missing`. Default `resizeToFit: true` recomputes xywh to match new contents + `padding` + title band; pass `resizeToFit: false` to preserve the current box. Pass `[]` to clear ownership (resize skipped). |
 | `update_edgeless_block` | Partially update a note/frame/edgeless-text/image block | `x`/`y`/`width`/`height` merge with current `prop:xywh` (image blocks also update `prop:width`/`prop:height` so the rendered size follows, reuse their stored dimensions when a field is omitted (for page images the editor may have resized after `xywh` was written) instead of copying a stale or zero `xywh`, and reject `width`/`height` that are not integers from 1 to 10000); `background` replaces `prop:background` (edgeless-text and image blocks have none and report it under `ignored`). Fields not applicable to the flavour come back under `ignored`. Use for repositioning / resizing / recoloring without re-creating the block. |
-| `delete_block` | Delete a block by id | Returns the deleted root and descendant snapshots so callers can reconstruct content. Removes descendants and unlinks from the parent's `sys:children` by default. `deleteChildren: false` keeps descendants orphaned; `pruneConnectors: true` also drops surface connectors referencing any deleted id. Refuses `affine:page`. |
+| `delete_block` | Delete a block by id | Returns the deleted root and descendant snapshots so callers can reconstruct content. Removes descendants and unlinks from the parent's `sys:children` by default. `deleteChildren: false` keeps descendants orphaned; `pruneConnectors: true` also drops surface connectors referencing any deleted id. Protects page and surface roots and refuses to remove content shared with a different parent. Use `delete_database_row` to remove a row with stored cells. |
 
 Single and batch surface additions/updates validate explicit `index` values as
 BlockSuite base-62 fractional-index keys; malformed values reject the write.
@@ -589,7 +620,7 @@ Plain strings and legacy `{ text: "..." }` comment objects are converted to Bloc
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `current_user` | Return the current signed-in user | |
-| `sign_in` | Sign in with email and password | Self-hosted flows only for direct programmatic sign-in |
+| `sign_in` | Sign in with email and password | For compatible self-hosted servers. Applies only to the current MCP session. OAuth and native mode hide this tool. |
 | `update_profile` | Update current user profile data | Requires at least one of `name` or `avatarUrl` |
 | `update_settings` | Update user notification preferences | |
 
@@ -613,12 +644,14 @@ Plain strings and legacy `{ text: "..." }` comment objects are converted to Bloc
 
 ## Blob storage
 
+Downloads, backup reads and snapshot verification request the original bytes with `Accept-Encoding: identity`, including on storage redirects. A proxy that still applies HTTP compression must disable it for these endpoints. Files stored as compressed archives can still be downloaded in their original form.
+
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `get_blob` | Download a blob from workspace storage | Accepts a raw key or an `affine://blob/<key>` reference from an image or attachment block. On servers using source-scoped downloads, pass the `docId` of a readable document that contains the reference. Returns `{ key, contentType, size, sha256 }` plus MCP image content for PNG, JPEG, GIF, and WebP, or an embedded base64 resource for other types. With `outputPath`, the blob is streamed to a file on the server host and only `{ key, contentType, size, sha256, path }` is returned. With `metadataOnly: true`, returns metadata and checksum without inline binary content. This option still enforces `maxBytes` and cannot be combined with `outputPath`. A directory target uses the blob key as filename, and existing files are kept unless `overwrite: true`. [File output safeguards](configuration-and-deployment.md#blob-upload-and-download-safeguards) cover the required roots, write restrictions, and platform permissions. `maxBytes` defaults to 10 MiB (max 25 MiB). Follows at most one storage redirect without AFFiNE credentials across origins; cross-origin HTTP is rejected except between loopback servers. Embedded redirect credentials and HTTPS downgrades are rejected. Authentication and download share a 30-second deadline. Read-only when file output is disabled |
+| `get_blob` | Download a blob from workspace storage | Accepts a raw key or an `affine://blob/<key>` reference from an image or attachment block. On servers using source-scoped downloads, pass the `docId` of a readable document that contains the reference. Returns `{ workspaceId, key, contentType, size, sha256 }` plus MCP image content for PNG, JPEG, GIF, and WebP, or an embedded base64 resource for other types. With `outputPath`, the blob is streamed to a file on the server host and the metadata also contains `path`. With `metadataOnly: true`, returns metadata and checksum without inline binary content. This option still enforces `maxBytes` and cannot be combined with `outputPath`. A directory target uses the blob key as filename, and existing files are kept unless `overwrite: true`. [File output safeguards](configuration-and-deployment.md#blob-upload-and-download-safeguards) cover the required roots, write restrictions, and platform permissions. `maxBytes` defaults to 10 MiB (max 25 MiB). Follows at most one storage redirect without AFFiNE credentials across origins; cross-origin HTTP is rejected except between loopback servers. Embedded redirect credentials and HTTPS downgrades are rejected. Authentication and download share a 30-second deadline. Read-only when file output is disabled |
 | `upload_blob` | Upload a file or blob to workspace storage | Pass either `content` or `filePath`. `content` defaults to `encoding: "utf8"`; pass `encoding: "base64"` explicitly for binary content. `filePath` uploads a file from the server host and requires `AFFINE_BLOB_UPLOAD_FILE_ROOTS`; `filename` and `contentType` default to the basename and an extension-based guess. The returned opaque key is accepted as image/attachment `sourceId`; it is not an external URL |
-| `delete_blob` | Delete a blob from workspace storage | Permanent deletion requires `confirmKey` to exactly match `key`; false, exception, and unconfirmed outcomes return stable MCP errors |
-| `cleanup_blobs` | Permanently remove deleted blobs | `confirmWorkspaceId` must exactly match `workspaceId`; false, exception, and unconfirmed outcomes return stable MCP errors |
+| `delete_blob` | Delete a blob from workspace storage | Permanent deletion requires `confirmKey` to exactly match `key`. A false acknowledgement returns `not_applied`. A missing or invalid reply after submission returns `unconfirmed`. Check storage before retrying. |
+| `cleanup_blobs` | Permanently remove deleted blobs | `confirmWorkspaceId` must exactly match `workspaceId`. A false acknowledgement returns `not_applied`. A missing or invalid reply after submission returns `unconfirmed`. Check storage before retrying. |
 
 ## Native mindmaps
 
@@ -662,3 +695,34 @@ read back the map after a batch. See [concurrent writes](configuration-and-deplo
 A failed push may have an uncertain outcome,
 so inspect the document before retrying creation. Existing malformed or shared
 node ownership is rejected before persistence.
+
+## Additional workflows
+
+For [workspace audits](workspace-audit.md), [semantic search](semantic-search.md), [native backups](workspace-backup.md) and external imports, start with the selection and size limits. Import guides cover [record providers](integration-rows.md) and [document providers](integration-documents.md).
+
+See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [Mermaid](mermaid.md), [canvas layout](diagrams.md), [snapshot recovery](snapshots.md) and [operation receipt](operations.md) guides.
+
+| Tool | Purpose | Notes |
+| --- | --- | --- |
+| `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
+| `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
+| `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
+| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. Use `indexed` to require the index or `local` or `hybrid` for provider-independent searches. Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
+| `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
+| `patch_doc_markdown` | Update individual native text blocks | Requires the current `expectedRevision` from a preview or read. |
+| `replace_section` | Update text under a heading | Requires the current `expectedRevision` and one matching Markdown block per editable block. Retains native structure, media, and tables. |
+| `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
+| `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
+| `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
+| `export_database_csv` | Export selected database columns | Returns CSV and row count |
+| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
+| `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
+| `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
+| `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Preview and apply both require the current revision and readable bytes for attachments the snapshot reintroduces. Apply also requires `dryRun: false` and `confirmDocId` matching `docId`. |
+| `get_operation_status` | Check a durable write receipt | Requires `AFFINE_OPERATION_DIR` and the original caller scope. Workspace and document allowlists hide this unscoped lookup. |
+| `semantic_search` | Rank passages from selected documents | Local corpus model by default. Optional loopback Ollama embeddings |
+| `audit_workspace` | Audit document links and duplicates | Read-only diagnosis with a bounded cleanup plan |
+| `backup_workspace` | Export selected native documents with Markdown and blobs | Returns a portable bundle and digest |
+| `validate_workspace_backup` | Check an inline backup without restoring it | Verifies the manifest and its contents |
+| `restore_workspace_backup` | Restore native pages into a target workspace | Creates new documents after preview and confirmation |
+| `prepare_external_import` | Normalize external exports into Markdown or keyed records | Local conversion only. Inspect warnings before writing |

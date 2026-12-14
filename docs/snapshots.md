@@ -1,0 +1,11 @@
+# Native document snapshots
+
+Use `create_doc_snapshot` before changing an active AFFiNE page. It returns a local `snapshotId`, the captured `revision`, a SHA-256 digest, the byte count and the expiration time. The server keeps the original native Yjs update in memory. The snapshot is bound to the server process, authenticated MCP actor or connection, AFFiNE credentials, endpoint, workspace and document ID. There is no snapshot payload to pass back. Restarting the process discards its snapshots.
+
+Call `get_doc_revision` immediately before `revert_doc_snapshot`. Pass the original `snapshotId` and the current page revision as `expectedRevision`. By default, the revert tool previews the update and reports whether the page would change. Pass `dryRun: false` and `confirmDocId` equal to `docId` to apply it. An intervening edit produces a stale revision error. A successful restore returns a new revision. If the native content already matches, the tool reports `unchanged`.
+
+This restores native page block content, stable BlockSuite IDs, hierarchy, text formatting and supported in-document references. The tool verifies the resulting native content after the write. Workspace metadata, server-managed comments, blob bytes and history are separate resources. A revert adds new Yjs history and does not recreate deleted internal Yjs struct IDs. A page whose history no longer includes the captured revision cannot be reverted. Documents with unsupported roots, embedded binary values, Yjs relative positions or unrecognized shared types are rejected. A snapshot is not a portable backup.
+
+When a revert would add attachment or image references, the server checks that the files are still readable before writing. It verifies up to 256 distinct reintroduced keys within one 25-second deadline. Files already referenced by the page do not count against that limit. Opaque file keys retain their original spelling.
+
+Snapshots expire after one hour. Each update can be up to 4 MiB. The server stores at most 32 snapshots and 32 MiB of snapshot update bytes. An expired snapshot is unavailable even if its handle is retained. The tool rechecks the revision immediately before writing. AFFiNE's sync protocol does not provide an atomic compare-and-set against edits submitted by another client.
