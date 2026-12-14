@@ -23,7 +23,8 @@ type CommentPage = {
 
 function isCommentPage(page: CommentPage | undefined): page is CommentPage {
   return !!page && Number.isSafeInteger(page.totalCount) && page.totalCount >= 0
-    && Array.isArray(page.edges) && typeof page.pageInfo?.hasNextPage === "boolean";
+    && Array.isArray(page.edges) && page.edges.length <= page.totalCount
+    && typeof page.pageInfo?.hasNextPage === "boolean";
 }
 
 export function registerCommentTools(server: McpServer, gql: GraphQLClient, defaults: { workspaceId?: string }) {
@@ -33,7 +34,11 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
     const offset = parsed.offset ?? 0;
     let after = parsed.after;
     const docVariables = { workspaceId, docId: parsed.docId };
-    if (offset > 0 && after === undefined) {
+    const seen = new Set<string>();
+    const signal = offset > 0 && after === undefined ? AbortSignal.timeout(COMMENT_SKIP_TIMEOUT_MS) : undefined;
+    const paginationTimeout = () =>
+      new ToolFailure("Comment offset pagination timed out.", "comment_pagination_timeout", COMMENT_CURSOR_GUIDANCE);
+    if (signal) {
       // AFFiNE's comments resolver only uses first and after, even though the shared
       // PaginationInput accepts offset. Walk the cursor without projecting bodies.
       const skipQuery = `
@@ -48,10 +53,6 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
         }
       `;
       const deadline = performance.now() + COMMENT_SKIP_TIMEOUT_MS;
-      const signal = AbortSignal.timeout(COMMENT_SKIP_TIMEOUT_MS);
-      const paginationTimeout = () =>
-        new ToolFailure("Comment offset pagination timed out.", "comment_pagination_timeout", COMMENT_CURSOR_GUIDANCE);
-      const seen = new Set<string>();
       let remaining = offset;
       while (remaining > 0) {
         const first = Math.min(remaining, COMMENT_SKIP_PAGE_SIZE);
@@ -116,11 +117,17 @@ export function registerCommentTools(server: McpServer, gql: GraphQLClient, defa
       first: parsed.first,
       after,
       includeContent: parsed.includeContent ?? true,
+    }, signal).catch(error => {
+      if (signal?.aborted) throw paginationTimeout();
+      throw error;
     });
+    if (signal?.aborted) throw paginationTimeout();
     const page = data?.workspace?.comments;
     if (!isCommentPage(page)
+      || (parsed.first !== undefined && page.edges.length > parsed.first)
       || (page.pageInfo.hasNextPage && (typeof page.pageInfo.endCursor !== "string"
-        || !page.pageInfo.endCursor.trim() || page.pageInfo.endCursor === after))) {
+        || page.edges.length === 0 || !page.pageInfo.endCursor.trim()
+        || page.pageInfo.endCursor === after || seen.has(page.pageInfo.endCursor)))) {
       throw new ToolFailure("AFFiNE returned an invalid comment page.", "comment_pagination_failed", COMMENT_CURSOR_GUIDANCE);
     }
     return text(page);

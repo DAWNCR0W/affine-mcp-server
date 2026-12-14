@@ -52,9 +52,21 @@ function patchTargets(doc: Y.Doc): Map<string, NativeTarget> {
     block instanceof Y.Map && block.get("sys:flavour") === "affine:page",
   );
   if (roots.length !== 1) throw new ToolFailure("Patching requires one native document page.", "invalid_patch");
+
+  // Count references from all native blocks, even those the patch tool never
+  // edits. A second owner makes the target and its subtree unsafe to change.
+  const referenceCounts = new Map<string, number>();
+  for (const block of blocks.values()) {
+    if (!(block instanceof Y.Map)) continue;
+    const children = block.get("sys:children");
+    const references = Array.isArray(children) ? children.flat() : childIds(block);
+    for (const id of references) {
+      if (typeof id === "string") referenceCounts.set(id, (referenceCounts.get(id) ?? 0) + 1);
+    }
+  }
+
   const visited = new Set<unknown>();
   const targets = new Map<string, NativeTarget>();
-  const ambiguous = new Set<string>();
   // Only page notes and nested lists have supported patch semantics. Database
   // rows, callouts, and canvas text have other structures to update atomically.
   const stack: Array<{ parent: Y.Map<unknown>; edge: "notes" | "content" }> = [
@@ -65,19 +77,18 @@ function patchTargets(doc: Y.Doc): Map<string, NativeTarget> {
     if (visited.has(parent)) continue;
     visited.add(parent);
     for (const id of childIds(parent)) {
+      if (referenceCounts.get(id) !== 1) continue;
       const block = blocks.get(id);
       if (!(block instanceof Y.Map)) continue;
       const flavour = block.get("sys:flavour");
       if (edge === "notes") {
         if (flavour === "affine:note") stack.push({ parent: block, edge: "content" });
       } else {
-        if (targets.has(id)) ambiguous.add(id);
         targets.set(id, { block, parent });
         if (flavour === "affine:list") stack.push({ parent: block, edge: "content" });
       }
     }
   }
-  for (const id of ambiguous) targets.delete(id);
   return targets;
 }
 

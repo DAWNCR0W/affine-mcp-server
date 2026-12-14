@@ -25,7 +25,7 @@ const MANIFEST_PATH = path.join(process.cwd(), 'tool-manifest.json');
 const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools
   .filter(name => !name.startsWith('native_'));
 const FOCUSED_TOOL_COVERAGE = new Map([
-  ['search_workspace', 'test-workspace-search.mjs'],
+  ['search_workspace', 'test-block-editing.mjs'],
   ['get_operation_status', 'test-automation-live.mjs'],
   ['preview_doc_changes', 'test-automation-live.mjs'],
   ['patch_doc_markdown', 'test-automation-live.mjs'],
@@ -60,15 +60,15 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['create_workspace_blueprint', 'test-organize-tools.mjs'],
   ['delete_collection', 'test-organize-tools.mjs'],
   ['delete_custom_property', 'test-doc-properties.mjs'],
-  ['delete_database_column', 'test-database-mutations.mjs'],
+  ['delete_database_column', 'test-database-view-live.mjs'],
   ['delete_database_row', 'test-database-cells.mjs'],
   ['delete_folder', 'test-organize-tools.mjs'],
   ['delete_organize_link', 'test-organize-tools.mjs'],
-  ['delete_table_column', 'test-table-structure.mjs'],
-  ['delete_table_row', 'test-table-structure.mjs'],
-  ['edit_block_text', 'test-database-batch-safety.mjs'],
+  ['delete_table_column', 'test-block-editing.mjs'],
+  ['delete_table_row', 'test-block-editing.mjs'],
+  ['edit_block_text', 'test-block-editing.mjs'],
   ['export_with_fidelity_report', 'test-capabilities-fidelity.mjs'],
-  ['find_blocks', 'test-database-batch-safety.mjs'],
+  ['find_blocks', 'test-create-placement.mjs'],
   ['find_doc_by_title', 'test-find-doc-by-title.mjs'],
   ['get_capabilities', 'test-capabilities-fidelity.mjs'],
   ['get_collection', 'test-organize-tools.mjs'],
@@ -76,7 +76,7 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['get_doc_revision', 'test-concurrent-writes.mjs'],
   ['get_folder_icon', 'test-icons.mjs'],
   ['get_orphan_docs', 'test-create-placement.mjs'],
-  ['insert_table_column', 'test-table-structure.mjs'],
+  ['insert_table_column', 'test-block-editing.mjs'],
   ['inspect_template_structure', 'test-native-template-instantiation.mjs'],
   ['instantiate_template_native', 'test-native-template-instantiation.mjs'],
   ['list_children', 'test-create-placement.mjs'],
@@ -98,9 +98,9 @@ const FOCUSED_TOOL_COVERAGE = new Map([
   ['update_blocks', 'test-concurrent-writes.mjs'],
   ['update_collection', 'test-organize-tools.mjs'],
   ['update_collection_rules', 'test-organize-tools.mjs'],
-  ['update_database_column', 'test-database-mutations.mjs'],
-  ['update_database_rows', 'test-database-batch-safety.mjs'],
-  ['update_database_view', 'test-database-mutations.mjs'],
+  ['update_database_column', 'test-database-view-live.mjs'],
+  ['update_database_rows', 'test-database-batch.mjs'],
+  ['update_database_view', 'test-database-view-live.mjs'],
   ['update_doc_icon', 'test-icons.mjs'],
   ['update_doc_title', 'test-create-placement.mjs'],
   ['update_folder_icon', 'test-icons.mjs'],
@@ -316,8 +316,14 @@ class ComprehensiveRunner {
     });
 
     await this.callTool('get_doc', { workspaceId, docId });
-    await this.callTool('publish_doc', { workspaceId, docId });
-    await this.callTool('revoke_doc', { workspaceId, docId });
+    for (const [tool, published] of [['publish_doc', true], ['revoke_doc', false]]) {
+      await this.callTool(tool, { workspaceId, docId });
+      await this.callTool('get_doc', { workspaceId, docId }, document => {
+        if (document?.id !== docId || document.workspaceId !== workspaceId || document.public !== published) {
+          throw new Error(`Sharing state after ${tool} did not match the requested change`);
+        }
+      });
+    }
     await this.callTool('append_block', { workspaceId, docId, type: 'paragraph', text: 'appended from test' });
     await this.callTool('append_block', { workspaceId, docId, type: 'heading2', text: 'Heading from append_block' });
     await this.callTool('append_block', { workspaceId, docId, type: 'quote', text: 'Quote from append_block' });

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
+import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
 
 import * as Y from "yjs";
 
@@ -262,8 +265,117 @@ async function testProfileFailuresDoNotHideGraphqlResults() {
   assert.match(failed.structuredContent.error, /GraphQL unavailable/);
 }
 
+async function testProfileBudgetPreservesAvailableInventoryAndClosesLateSockets() {
+  const registry = new ToolRegistry();
+  const socket = makeSocket();
+  const lateSocket = makeSocket();
+  const joined = [];
+  let mode = "slow-profile";
+  let resolveLate;
+  const pendingSocket = new Promise(resolve => { resolveLate = resolve; });
+  const gql = {
+    endpoint: "https://affine.example/graphql",
+    async request() {
+      return { workspaces: ["first", "stalled", "last"].map(id => ({ id })) };
+    },
+    async getConnectionAuth() { return { endpoint: this.endpoint, cookie: "", bearer: "" }; },
+  };
+  registerWorkspaceTools(registry, gql, {
+    profileBudgetMs: 20,
+    async connectWorkspaceSocket() { return mode === "slow-profile" ? socket : pendingSocket; },
+    async joinWorkspace(_socket, id) { joined.push(id); },
+    async loadDoc(_socket, id) {
+      if (id === "stalled") return new Promise(() => {});
+      return { missing: encodedWorkspaceProfile("Available", "") };
+    },
+  });
+  const list = registry.tools.get("list_workspaces").handler;
+  const result = parseTextContent(await list({}));
+  assert.deepEqual(result.map(({ profileStatus }) => profileStatus), ["available", "unavailable", "unavailable"]);
+  assert.deepEqual(joined, ["first", "stalled"]);
+  assert.equal(socket.disconnected, true);
+  mode = "late-connection";
+  assert.ok(parseTextContent(await list({})).every(item => item.profileStatus === "unavailable"));
+  resolveLate(lateSocket);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lateSocket.disconnected, true);
+}
+
+async function testWorkspaceCreationVerifiesInitialDocumentAndKeepsPartialIdentity() {
+  const registry = new ToolRegistry();
+  const state = new Map();
+  const workspaceId = "workspace-fixture";
+  const propertiesId = `db$${workspaceId}$docProperties`;
+  let mode = "verified";
+  let writes = 0;
+  const sockets = [];
+  const http = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const form = Buffer.concat(chunks);
+    const body = form.toString("latin1");
+    const start = body.indexOf("\r\n\r\n", body.indexOf('filename="init.yjs"')) + 4;
+    state.set(workspaceId, form.subarray(start, body.lastIndexOf("\r\n--")).toString("base64"));
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({
+      data: { createWorkspace: { id: workspaceId } },
+      ...(mode === "partial-graphql" ? { errors: [{ message: "Workspace details unavailable" }] } : {}),
+    }));
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  try {
+    const endpoint = `http://127.0.0.1:${http.address().port}/graphql`;
+    const gql = {
+      endpoint,
+      async getConnectionAuth() { return { endpoint, cookie: "", bearer: "", headers: {} }; },
+      async request() { return { currentUser: { id: "fixture-creator" } }; },
+    };
+    registerWorkspaceTools(registry, gql, {
+      async connectWorkspaceSocket() {
+        const socket = makeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      async joinWorkspace() {},
+      async loadDoc(_socket, _workspaceId, docId) {
+        const missing = state.get(docId);
+        return missing ? { missing } : { notFound: true };
+      },
+      async pushDocUpdate(_socket, _workspaceId, docId, update) {
+        writes++;
+        if (
+          (mode === "discarded-page" && docId !== propertiesId)
+          || (mode === "discarded-creator" && docId === propertiesId)
+        ) return 1;
+        state.set(docId, update);
+        return 1;
+      },
+    });
+    const create = registry.tools.get("create_workspace").handler;
+    for (const scenario of ["discarded-page", "discarded-creator", "partial-graphql", "verified"]) {
+      mode = scenario;
+      state.clear();
+      const before = writes;
+      const result = parseToolResult(await create({ name: "Audit fixture" }));
+      assert.equal(result.status, scenario === "verified" ? "success" : "partial");
+      assert.equal(result.workspaceId, workspaceId);
+      assert.equal(typeof result.firstDocId, "string");
+      if (scenario === "partial-graphql") assert.equal(writes, before, "a GraphQL partial result must not trigger follow-up writes");
+      if (scenario !== "verified") assert.match(result.recoveryGuidance, /do not call create_workspace again/);
+    }
+    assert.equal(sockets.length, 3);
+    assert.ok(sockets.every(socket => socket.disconnected));
+  } finally {
+    http.closeAllConnections();
+    await new Promise(resolve => http.close(resolve));
+  }
+}
+
 await testListEnrichesProfilesBestEffort();
 await testListCanSkipProfileLoading();
 await testGetWorkspaceUsesTheSameProfileContract();
 await testProfileFailuresDoNotHideGraphqlResults();
+await testProfileBudgetPreservesAvailableInventoryAndClosesLateSockets();
+await testWorkspaceCreationVerifiesInitialDocumentAndKeepsPartialIdentity();
 console.log("Workspace discovery tests passed");

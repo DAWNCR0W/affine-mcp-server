@@ -11,6 +11,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -69,18 +70,20 @@ async function main() {
     docId: null,
     docTitle: null,
     tag: null,
+    historyBefore: 'Tag visibility regression verification',
+    historyAfter: 'Text added after the original document version',
     createTagResult: null,
     addTagResult: null,
     readDocResult: null,
     listDocsByTagResult: null,
   };
 
-  async function call(toolName, args = {}) {
+  async function call(toolName, args = {}, timeout = TOOL_TIMEOUT_MS) {
     console.log(`  → ${toolName}(${JSON.stringify(args)})`);
     const result = await client.callTool(
       { name: toolName, arguments: args },
       undefined,
-      { timeout: TOOL_TIMEOUT_MS },
+      { timeout },
     );
 
     if (result?.isError) {
@@ -114,7 +117,7 @@ async function main() {
     const doc = await call('create_doc', {
       workspaceId: state.workspaceId,
       title: state.docTitle,
-      content: 'Tag visibility regression verification',
+      content: state.historyBefore,
     });
     state.docId = doc?.docId;
     if (!state.docId) throw new Error('create_doc did not return docId');
@@ -148,6 +151,29 @@ async function main() {
     if (totalDocs < 1) {
       throw new Error(`list_docs_by_tag totalDocs expected >= 1, got ${totalDocs}`);
     }
+
+    // AFFiNE archives an earlier snapshot when it merges a later update.
+    // The initial read above materializes the original version. Append and
+    // read again so the browser starts with real history to restore.
+    const docScope = { workspaceId: state.workspaceId, docId: state.docId };
+    const { blockId } = await call('append_block', { ...docScope, type: 'paragraph', text: state.historyAfter });
+    if (!blockId) throw new Error('append_block did not return the history fixture block ID');
+    const updated = await call('read_doc', { ...docScope, blockIds: [blockId] });
+    if (!JSON.stringify(updated?.blocks ?? []).includes(state.historyAfter)) {
+      throw new Error('The current document did not contain the appended history fixture text');
+    }
+    let historyReady = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const histories = await call('list_histories', {
+        workspaceId: state.workspaceId, guid: state.docId, take: 1,
+      }, Math.min(5_000, TOOL_TIMEOUT_MS));
+      if (Array.isArray(histories) && Number.isFinite(Date.parse(histories[0]?.timestamp))) {
+        historyReady = true;
+        break;
+      }
+      if (attempt < 7) await delay(500);
+    }
+    if (!historyReady) throw new Error('AFFiNE did not persist a restorable history entry for the fixture document');
 
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));
     console.log();

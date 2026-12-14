@@ -10,7 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-import { AuthSession, parseLoginMode } from "../src/authSession.ts";
+import { parseLoginAtStart } from "../src/config.ts";
+import { AuthSession } from "../src/authSession.ts";
 import { loginWithPassword } from "../src/auth.ts";
 import { GraphQLClient } from "../src/graphqlClient.ts";
 import { registerAuthTools } from "../src/tools/auth.ts";
@@ -295,9 +296,9 @@ async function testSingleFlightPrimitive() {
   assertEqual(loginCalls, 1, "concurrent ready calls share one login");
   assert(snapshots.every((snapshot) => snapshot.kind === "cookie" && snapshot.cookie === COOKIE), "shared login result");
   assertEqual(session.source, "cookie", "resolved auth source");
-  assertEqual(parseLoginMode(undefined), "async", "default login mode");
-  assertEqual(parseLoginMode("SYNC"), "sync", "sync login mode");
-  assertThrows(() => parseLoginMode("background"), "must be", "invalid login mode");
+  assertEqual(parseLoginAtStart(undefined), "async", "default login mode");
+  assertEqual(parseLoginAtStart("SYNC"), "sync", "sync login mode");
+  assertThrows(() => parseLoginAtStart("background"), "Invalid AFFINE_LOGIN_AT_START", "invalid login mode");
 
   const bearerPriority = new AuthSession({
     baseUrl: "http://127.0.0.1:1",
@@ -472,21 +473,12 @@ async function testCookieRenewal() {
 
 async function testExpiredCookieRenewal() {
   for (const cookieAttributes of [
-    "; Max-Age=0", "; Max-Age=-1", "; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "; Max-Age=0", "; Max-Age=-1", "; Max-Age=0 ; SameSite=Lax", "; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
   ]) {
     const mock = await startMockAffine({ cookieAttributes });
     try {
-      const result = await loginWithPassword(mock.baseUrl, EMAIL, PASSWORD);
-      assert(Number.isFinite(result.expiresAt) && result.expiresAt <= Date.now(),
-        `${cookieAttributes} must retain an expired deadline`);
-      let calls = 0;
-      const session = new AuthSession({
-        baseUrl: mock.baseUrl, email: EMAIL, password: PASSWORD,
-        login: async () => ++calls === 1 ? result : { cookieHeader: "session=renewed" },
-      });
-      await session.ready();
-      assertEqual((await session.ready()).cookie, "session=renewed", "expired cookie renews on the next request");
-      assertEqual(calls, 2, "expired cookie must not receive the no-expiry fallback");
+      await assertRejects(loginWithPassword(mock.baseUrl, EMAIL, PASSWORD), "expired session cookie",
+        cookieAttributes + " must fail before authentication reaches a tool");
     } finally {
       await mock.close();
     }
@@ -494,16 +486,32 @@ async function testExpiredCookieRenewal() {
 
   for (const cookieAttributes of ["", "; Max-Age=120"]) {
     const mock = await startMockAffine({
-      cookieAttributes, additionalCookies: ["obsolete=; Max-Age=0; Path=/"],
+      cookieAttributes, additionalCookies: ["obsolete=; Max-Age=0; Path=/", "expired=unused; Max-Age=0; Path=/"],
     });
     try {
       const result = await loginWithPassword(mock.baseUrl, EMAIL, PASSWORD);
+      assertEqual(result.cookieHeader, COOKIE, "expired cookies are excluded even when another cookie is active");
       if (cookieAttributes) assert(result.expiresAt > Date.now(), "cleared cookie must not expire a live cookie");
       else assertEqual(result.expiresAt, undefined, "cleared cookie must not change a session cookie's fallback");
     } finally {
       await mock.close();
     }
   }
+
+  let expiredAt = 1_000;
+  let attempts = 0;
+  const expired = new AuthSession({
+    baseUrl: "http://127.0.0.1:1", email: EMAIL, password: PASSWORD,
+    now: () => expiredAt,
+    login: async () => ++attempts === 1
+      ? { cookieHeader: "session=expired", expiresAt: expiredAt }
+      : { cookieHeader: "session=renewed" },
+  });
+  await assertRejects(expired.ready(), "expired session cookie", "an expired login result must never be returned");
+  await assertRejects(expired.ready(), "expired session cookie", "expired login attempts share a cooldown");
+  assertEqual(attempts, 1, "the expired login has not been retried before the cooldown");
+  expiredAt += 5_000;
+  assertEqual((await expired.ready()).cookie, "session=renewed", "a later login can recover");
 
   let now = 0;
   let calls = 0;

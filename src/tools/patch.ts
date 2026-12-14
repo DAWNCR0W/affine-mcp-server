@@ -34,6 +34,9 @@ async function loadPatchSnapshot(socket: SyncSocket, workspaceId: string, docId:
   try {
     if (workspace.missing) Y.applyUpdate(workspaceDoc, Buffer.from(workspace.missing, "base64"));
     Y.applyUpdate(doc, Buffer.from(page.missing, "base64"));
+    if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs || doc.store.pendingStructs || doc.store.pendingDs) {
+      throw new ToolFailure("The document or workspace snapshot is incomplete. Read it again before patching or verifying.", "document_snapshot_incomplete");
+    }
     return { doc, revision: documentRevision(doc, isDocumentRegistered(workspaceDoc, docId)) };
   } catch (error) {
     doc.destroy();

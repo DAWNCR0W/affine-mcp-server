@@ -10,7 +10,7 @@ import {
   usesWorkspaceLifecycle,
   wsUrlFromGraphQLEndpoint,
 } from "./ws.js";
-import { validSearchId, waitForSearch } from "./workspaceSearch.js";
+import { searchWorkspaceAccessFailure, validSearchId, waitForSearch } from "./workspaceSearch.js";
 
 const DISCOVERY_DEADLINE_MS = 15_000;
 const SCOPE_QUERY = `query WorkspaceSearchScope($workspaceId: String!) {
@@ -135,6 +135,8 @@ export async function discoverSearchDocuments(
     return inventory;
   } catch (error) {
     signal?.throwIfAborted();
+    const workspaceDenial = searchWorkspaceAccessFailure(error);
+    if (workspaceDenial) throw workspaceDenial;
     if (error instanceof ToolFailure) {
       if (error.code === "access_denied") throw denied();
       if (["auth_required", "rate_limited", "upstream_unavailable"].includes(error.code)) throw error;

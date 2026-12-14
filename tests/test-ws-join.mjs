@@ -17,7 +17,7 @@ process.env.AFFINE_WS_INFO_TIMEOUT_MS = '250';
 for (const name of ['AFFINE_WS_JOIN_MODE', 'AFFINE_WS_PROTOCOL_VERSION', 'AFFINE_WS_PROTOCOL_2_WRITES', 'AFFINE_WS_CLIENT_VERSION', 'AFFINE_CLIENT_VERSION']) delete process.env[name];
 const {
   applyWorkspaceDocLifecycle, assertToolSyncWritable, connectWorkspaceSocket, deleteDoc,
-  ensureDocJoined, getWorkspaceLifecycleDoc, getWorkspaceSyncStatus, joinWorkspace,
+  ensureDocJoined, getWorkspaceLifecycleDoc, getWorkspaceSyncStatus, isExplicitDocumentTombstone, joinWorkspace,
   listWorkspaceLifecycleDocs, loadDoc, pushDocUpdate, pushPageDocUpdate, pushProtocol2NewDocument,
 } = await import('../dist/ws.js');
 
@@ -216,6 +216,23 @@ for (const [label, joinAck, code, message] of [
   }, { joinAck }));
 }
 
+test('a contradictory or multi-document join denial cannot prove a document is absent', async () => {
+  const error = { code: 'DOC_NOT_FOUND', message: 'Document not found' };
+  await fixture('0.27.5-beta.6', async ({ connect }) => {
+    const socket = await connect();
+    await assert.rejects(loadDoc(socket, 'workspace', 'doc'), isExplicitDocumentTombstone);
+    const rejected = await Promise.allSettled([
+      loadDoc(socket, 'workspace', 'new-doc'), loadDoc(socket, 'workspace', 'other-doc'),
+    ]);
+    assert.ok(rejected.every(result => result.status === 'rejected' && !isExplicitDocumentTombstone(result.reason)));
+  }, { joinAck: { error } });
+  await fixture('0.27.5-beta.6', async ({ connect }) => {
+    const socket = await connect();
+    await assert.rejects(loadDoc(socket, 'workspace', 'doc'),
+      cause => cause.code === 'DOC_NOT_FOUND' && !isExplicitDocumentTombstone(cause));
+  }, { joinAck: { error, data: { success: true, protocolVersion: 1 } } });
+});
+
 test('a stale batch subscription refreshes once for a read and caches the new join', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
   const socket = await connect();
   assert.equal((await loadDoc(socket, 'workspace', 'doc')).missing, 'AAA=');
@@ -309,6 +326,21 @@ test('connected batch join timeout names its version and protocol', () => fixtur
   assert.equal(socket.connected, true);
   assert.equal(socket.listeners('disconnect').length, 1);
 }, { batchOnly: true, stallJoin: true }));
+
+test('timed-out reads and deletes release Socket.IO acknowledgement callbacks', () => fixture('0.27.4', async ({ connect, events }) => {
+  const socket = await connect();
+  await joinWorkspace(socket, 'workspace');
+  for (let index = 0; index < 3; index++) {
+    await assert.rejects(loadDoc(socket, 'workspace', 'stalled-doc'), /space:load-doc timeout after/);
+  }
+  await assert.rejects(deleteDoc(socket, 'workspace', 'fixture-delete', {
+    timeoutMs: 50, verificationIntervalMs: 10,
+  }), { code: 'write_ack_uncertain' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(socket.connected, true, 'the same socket can serve later requests');
+  assert.equal(Object.keys(socket.acks).length, 0, 'timed-out packets do not retain callbacks');
+  assert.equal(events.filter(({ event }) => event === 'space:delete-doc').length, 1);
+}, { stallLoad: true }));
 
 test('subscription wait counts against the read budget', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
   const socket = await connect();

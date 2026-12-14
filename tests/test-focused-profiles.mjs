@@ -43,7 +43,7 @@ mkdirSync(configDir);
 writeFileSync(join(configDir, "config"), [
   "AFFINE_BASE_URL=" + baseUrl, "AFFINE_WORKSPACE_ID=fixture",
   "AFFINE_NATIVE_MCP_TOKEN=" + token, "AFFINE_EMAIL=fixture@example.invalid",
-  "AFFINE_PASSWORD=unused", "SETUP_TOOL_PROFILE=knowledge",
+  "AFFINE_PASSWORD=unused", "SETUP_TOOL_PROFILE=knowledge", "AFFINE_LOGIN_AT_START=sync",
 ].join("\n"), { mode: 0o600 });
 
 async function inspect(env, check) {
@@ -95,7 +95,37 @@ try {
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.code, "access_denied");
   });
+  // A blocked write exercises real receipt persistence without opening a realtime connection.
+  const operation = { operationId: "isolated-receipt" };
+  for (const [headers, expected] of [
+    [{ "X-Tenant": "one", "X-Region": "local" }, "write"],
+    [{ "x-region": "local", "x-tenant": "one" }, "not_applied"],
+    [{ "X-Tenant": "two", "X-Region": "local" }, "unknown"],
+    [{}, "unknown"],
+  ]) {
+    await inspect({
+      AFFINE_MCP_MODE: "extended", AFFINE_TOOL_PROFILE: "essentials", AFFINE_API_TOKEN: "fixture",
+      AFFINE_WS_PROTOCOL_VERSION: "2", AFFINE_HEADERS_JSON: JSON.stringify(headers),
+      AFFINE_OPERATION_DIR: join(configHome, "operations"),
+    }, async (_, client) => {
+      if (expected === "write") {
+        const result = await client.callTool({
+          name: "append_markdown", arguments: { docId: "doc", markdown: "sample", ...operation },
+        });
+        assert.equal(result.structuredContent.code, "sync_protocol_unsupported");
+      } else {
+        const result = await client.callTool({ name: "get_operation_status", arguments: operation });
+        assert.equal(result.structuredContent.state, expected);
+      }
+    });
+  }
   assert.deepEqual(requests, [], "selection or denial triggered upstream authentication or reads");
+  // The saved sync setting must wait for the rejected login before serving stdio.
+  await assert.rejects(inspect({ AFFINE_MCP_MODE: "extended" }, () =>
+    assert.fail("saved sync login was ignored")), /closed/i);
+  assert.deepEqual(requests, ["/api/auth/sign-in"]);
+  await inspect({ AFFINE_MCP_MODE: "extended", AFFINE_LOGIN_AT_START: "async" }, names =>
+    assert.ok(names.includes("read_doc")));
 } finally {
   upstream.close();
   rmSync(configHome, { recursive: true, force: true });

@@ -22,7 +22,7 @@ import { probeOAuthReadiness, validateOAuthConfig } from "./oauth.js";
 import { isAffineCloudUrl, isLoopbackHostname, parseBooleanFlag } from "./networkSecurity.js";
 import { connectWorkspaceSocket, getWorkspaceSyncStatus, wsUrlFromGraphQLEndpoint, type WorkspaceSocket } from "./ws.js";
 import { readWorkspaceProfile } from "./workspaceProfile.js";
-import { createEffectiveToolFilter } from "./toolSurface.js";
+import { createEffectiveToolFilter, knownToolSurfaceProfiles } from "./toolSurface.js";
 import { assertOAuthServiceWritePolicy } from "./oauthServicePolicy.js";
 import {
   hasAuthenticationHeader,
@@ -1178,13 +1178,18 @@ async function setup(args: string[]) {
 
   const stored = loadConfigFile();
   const envMode = process.env.AFFINE_MCP_MODE ? nativeMode() : undefined;
+  const savedMode = stored.AFFINE_MCP_MODE?.trim() || "extended";
   const mode = await setupChoice("Connection mode", ["extended", "native", "hybrid"],
-    selectedMode ?? envMode, useEnv);
+    selectedMode ?? envMode ?? (useEnv ? savedMode : undefined), useEnv);
   if (envMode !== undefined && envMode !== mode) {
     throw new CliError("AFFINE_MCP_MODE overrides the chosen mode. Update the environment and run setup again.");
   }
-  const requestedProfile = selectedProfile ?? process.env.AFFINE_TOOL_PROFILE;
-  const profile = mode === "extended"
+  const requestedProfile = selectedProfile ?? process.env.AFFINE_TOOL_PROFILE
+    ?? (useEnv && savedMode === mode ? stored.SETUP_TOOL_PROFILE : undefined);
+  const profile = useEnv
+    ? await setupChoice("Tool profile", knownToolSurfaceProfiles(),
+      requestedProfile ?? (mode === "extended" ? "essentials" : "knowledge"), true)
+    : mode === "extended"
     ? await setupChoice("Tool profile", ["essentials", "knowledge", "project", "canvas", "migration", "automation"],
       requestedProfile, useEnv)
     : await setupChoice("Tool profile", ["knowledge", "read_only", "full"], requestedProfile, true);
@@ -1200,6 +1205,7 @@ async function setup(args: string[]) {
       throw new CliError("For --use-env, set AFFINE_BASE_URL and AFFINE_WORKSPACE_ID in the environment or saved config.");
     }
     const effective = loadConfig({ mcpMode: mode });
+    createEffectiveToolFilter({ ...effective, toolProfile: profile });
     if (!effective.defaultWorkspaceId) throw new CliError("Set AFFINE_WORKSPACE_ID before running setup --use-env.");
     if (mode !== "native") {
       let discovery: WorkspaceDiscovery;

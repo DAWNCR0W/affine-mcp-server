@@ -380,6 +380,23 @@ test('delete_doc returns null only after verified content absence', async () => 
   } finally { snapshots.dispose(); }
 });
 
+test('coordinated writes never use a revision from partial workspace or page data', async t => {
+  const snapshots = revisionSnapshots();
+  t.after(() => snapshots.dispose());
+  const before = Y.encodeStateVector(snapshots.document);
+  snapshots.document.getText('content').insert(0, 'later');
+  const partial = Buffer.from(Y.encodeStateAsUpdate(snapshots.document, before)).toString('base64');
+  for (const field of ['workspaceSnapshot', 'documentSnapshot']) {
+    const socket = revisionSocket({ ...snapshots, [field]: partial });
+    const call = coordinateTool('append_markdown', shape, async () => {
+      await loadDoc(socket, context.workspaceId, 'doc');
+      assert.fail('An incomplete snapshot reached the write handler');
+    }, context);
+    await assert.rejects(call.handler({ docId: 'doc' }, {}), { code: 'document_snapshot_unavailable' });
+    assert.deepEqual(socket.pushes, []);
+  }
+});
+
 test('coordinated stale snapshots return the structured conflict without invoking the write', async () => {
   const snapshots = revisionSnapshots();
   const socket = revisionSocket(snapshots);

@@ -107,6 +107,7 @@ async function main() {
   let commentId = null;
   let blobKey = null;
   let originalName = null;
+  let restoreProfile = false;
 
   try {
     const currentUser = await call('current_user');
@@ -287,17 +288,21 @@ async function main() {
     );
 
     const profileName = `Supporting Tools ${timestamp}`;
+    restoreProfile = Boolean(originalName && originalName !== profileName);
     const updatedProfile = await call('update_profile', { name: profileName });
     expectEqual(updatedProfile?.name, profileName, 'update_profile name');
+    expectEqual((await call('current_user'))?.name, profileName, 'saved profile name');
 
     const updatedSettings = await call('update_settings', {
       settings: { receiveCommentEmail: true },
     });
     expectEqual(updatedSettings?.success, true, 'update_settings success');
 
-    if (originalName && originalName !== profileName) {
+    if (restoreProfile) {
       const restoredProfile = await call('update_profile', { name: originalName });
       expectEqual(restoredProfile?.name, originalName, 'restore original profile name');
+      expectEqual((await call('current_user'))?.name, originalName, 'restored profile name');
+      restoreProfile = false;
     }
 
     const deletedWorkspace = await call('delete_workspace', { id: workspaceId, confirmWorkspaceId: workspaceId });
@@ -312,6 +317,7 @@ async function main() {
     console.log();
     console.log('=== Supporting tools integration test passed ===');
   } finally {
+    if (restoreProfile) await call('update_profile', { name: originalName }).catch(() => {});
     if (commentId) {
       await call('delete_comment', { id: commentId }).catch(() => {});
     }

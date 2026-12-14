@@ -1094,6 +1094,21 @@ async function testGetBlobOutputPathContract() {
     assert.deepEqual(await entries(limitDirectory), ["keep.bin"]);
     assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "c.bin"), maxBytes: 16 })).size, 16);
 
+    // Even a stream that reports a clean end must agree with a declared wire length.
+    for (const overwrite of [false, true]) {
+      const filename = overwrite ? "keep.bin" : "incomplete.bin";
+      const output = path.join(limitDirectory, filename);
+      const target = await resolveBlobOutputTarget(output, filename, [root]);
+      const body = (async function* () { yield Buffer.from("short"); })();
+      const headers = new Headers({ "content-length": "10" });
+      await assert.rejects(
+        writeBlobOutput({ body, headers }, target, { maxBytes: 16, overwrite, fileRoots: [root] }),
+        /did not match its declared Content-Length/,
+      );
+    }
+    assert.equal(await readFile(path.join(limitDirectory, "keep.bin"), "utf8"), "keep");
+    assert.deepEqual((await entries(limitDirectory)).sort(), ["c.bin", "keep.bin"]);
+
     // A missing blob creates neither the file nor its parent directories.
     failed(await getBlob({ workspaceId: "workspace-1", key: "missing.png", outputPath: path.join(root, "never", "missing.png") }), /was not found/, "missing blob", "blob_not_found");
     await assert.rejects(() => lstat(path.join(root, "never")), { code: "ENOENT" });

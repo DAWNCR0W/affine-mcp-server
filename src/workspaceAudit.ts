@@ -81,18 +81,23 @@ function localInlineDocId(raw: unknown, context: AuditLinkContext | undefined): 
   if (typeof raw !== "string" || !context) return;
   const value = raw.trim();
   try {
+    if (/^LinkedPage:/i.test(value)) return decodeURIComponent(value.slice("LinkedPage:".length));
     if (/^affine:\/\/doc\//i.test(value)) {
       const match = /^\/([^/]+)\/?$/.exec(new URL(value).pathname);
       return match ? decodeURIComponent(match[1]) : undefined;
     }
-    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(value)) return;
     const base = new URL(context.baseUrl);
-    const url = new URL(value, base.origin);
+    const target = /^affine:\/\//i.test(value) ? value.replace(/^affine:/i, base.protocol) : value;
+    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(target)) return;
+    const url = new URL(target, base.origin);
     if (url.origin !== base.origin || url.username || url.password) return;
     const prefix = base.pathname.replace(/\/+$/, "") + "/workspace/";
     if (!url.pathname.startsWith(prefix)) return;
     const path = /^([^/]+)\/([^/]+)\/?$/.exec(url.pathname.slice(prefix.length));
-    if (path && decodeURIComponent(path[1]) === context.workspaceId) return decodeURIComponent(path[2]);
+    if (path && decodeURIComponent(path[1]) === context.workspaceId) {
+      const pageId = decodeURIComponent(path[2]);
+      if (!["all", "collection", "tag", "trash"].includes(pageId)) return pageId;
+    }
   } catch {
     // Malformed or nonlocal links are ordinary content, not audit references.
   }
@@ -260,9 +265,10 @@ async function readInventory(socket: WorkspaceSocket, input: AuditInput): Promis
       targets = pages.toArray().map((page: unknown) => {
         if (!(page instanceof Y.Map)) throw new Error("Workspace inventory unavailable");
         const docId = page.get("id");
-        const trash = page.get("inTrash") ?? page.get("trash");
         const trashDate = page.get("trashDate");
-        return { docId, inTrash: typeof trash === "boolean" ? trash : typeof trashDate === "number" && trashDate > 0 };
+        const inTrash = page.get("inTrash") === true || page.get("trash") === true
+          || (typeof trashDate === "number" && trashDate > 0);
+        return { docId, inTrash };
       });
     } finally {
       doc.destroy();

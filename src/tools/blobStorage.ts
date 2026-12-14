@@ -10,7 +10,7 @@ import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } f
 import path from "node:path";
 import { Readable } from "node:stream";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
-import { readLimitedResponseBody, readLimitedResponseBuffer, cancelResponseBody, consumeLimitedResponseBody } from "../util/httpResponse.js";
+import { readLimitedResponseBody, cancelResponseBody, consumeLimitedResponseBody } from "../util/httpResponse.js";
 import { buildMultipartHeaders } from "../util/multipart.js";
 import { normalizeBlobSourceId } from "../urlSafety.js";
 import { isLoopbackHostname } from "../networkSecurity.js";
@@ -581,6 +581,45 @@ async function serializeOutputWrite<T>(
 
 type BlobOutputOptions = { maxBytes: number; overwrite: boolean; fileRoots: string[]; signal?: AbortSignal };
 
+type BlobResponseHeaders = { get(name: string): string | null };
+
+function declaredBlobSize(headers: BlobResponseHeaders): number | undefined {
+  const length = headers.get("content-length");
+  if (length === null) return;
+  const size = Number(length);
+  if (!/^\d+$/.test(length) || !Number.isSafeInteger(size)) {
+    throw new Error("Blob response has an invalid Content-Length.");
+  }
+  return size;
+}
+
+function assertBlobSize(declaredSize: number | undefined, actualSize: number): void {
+  if (declaredSize !== undefined && declaredSize !== actualSize) {
+    throw new Error("Blob response body did not match its declared Content-Length.");
+  }
+}
+
+/** Read an identity-encoded blob response and verify its declared wire size. */
+export async function consumeWorkspaceBlobBody(
+  response: { body: unknown; headers: BlobResponseHeaders },
+  maxBytes: number,
+  onChunk: (chunk: Buffer) => void,
+): Promise<number> {
+  const declaredSize = declaredBlobSize(response.headers);
+  const size = await consumeLimitedResponseBody(response, maxBytes, "Blob", onChunk);
+  assertBlobSize(declaredSize, size);
+  return size;
+}
+
+export async function readWorkspaceBlobBytes(
+  response: { body: unknown; headers: BlobResponseHeaders },
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  const size = await consumeWorkspaceBlobBody(response, maxBytes, chunk => chunks.push(chunk));
+  return Buffer.concat(chunks, size);
+}
+
 /**
  * Streams a blob response into outputPath, enforcing maxBytes while reading
  * and hashing the bytes that were written. Without overwrite the target is
@@ -591,24 +630,21 @@ type BlobOutputOptions = { maxBytes: number; overwrite: boolean; fileRoots: stri
  * removes a path only while it still names the file this call created.
  */
 export async function writeBlobOutput(
-  response: { body: unknown; headers: { get(name: string): string | null } },
+  response: { body: unknown; headers: BlobResponseHeaders },
   target: BlobOutputTarget,
   options: BlobOutputOptions,
 ): Promise<{ path: string; size: number; sha256: string }> {
   options.signal?.throwIfAborted();
-  const contentLength = response.headers.get("content-length");
-  if (contentLength !== null) {
-    const declaredLength = Number(contentLength);
-    if (Number.isFinite(declaredLength) && declaredLength > options.maxBytes) {
-      throw new Error(`Blob declared ${declaredLength} bytes; the configured limit is ${options.maxBytes} bytes.`);
-    }
+  const declaredSize = declaredBlobSize(response.headers);
+  if (declaredSize !== undefined && declaredSize > options.maxBytes) {
+    throw new Error(`Blob declared ${declaredSize} bytes; the configured limit is ${options.maxBytes} bytes.`);
   }
 
   const directory = await createBlobOutputDirectories(target, options.fileRoots);
   const finalPath = path.join(directory, target.filename);
   return serializeOutputWrite(
     blobOutputQueueKey(finalPath),
-    () => streamBlobOutput(response, directory, finalPath, options),
+    () => streamBlobOutput(response, directory, finalPath, options, declaredSize),
     options.signal,
   );
 }
@@ -618,6 +654,7 @@ async function streamBlobOutput(
   directory: string,
   finalPath: string,
   options: BlobOutputOptions,
+  declaredSize: number | undefined,
 ): Promise<{ path: string; size: number; sha256: string }> {
   options.signal?.throwIfAborted();
   const writePath = options.overwrite
@@ -662,6 +699,7 @@ async function streamBlobOutput(
         }
       }
     }
+    assertBlobSize(declaredSize, size);
     await handle.close();
     // The deadline may expire while the last write or close is pending; never publish after it.
     if (options.signal?.aborted) {
@@ -1005,11 +1043,11 @@ export function registerBlobTools(
         }
         if (metadataOnly) {
           const hash = createHash("sha256");
-          const size = await consumeLimitedResponseBody(response, maxBytes, "Blob", (chunk) => hash.update(chunk));
+          const size = await consumeWorkspaceBlobBody(response, maxBytes, (chunk) => hash.update(chunk));
           signal.throwIfAborted();
           return text({ ...metadata, size, sha256: hash.digest("hex") });
         }
-        const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
+        const payload = await readWorkspaceBlobBytes(response, maxBytes);
         signal.throwIfAborted();
         const result = text({
           ...metadata,

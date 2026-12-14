@@ -390,6 +390,20 @@ for (const malformed of malformedListCases) {
   expect(malformed.message.test(payload.error), `${malformed.label}: unexpected error: ${payload.error}`);
 }
 
+for (const [label, args, notifications] of [
+  ["stalled continuation", { after: "cursor-3" }, makeConnection()],
+  ["empty nonterminal page", {}, { ...makeConnection(), edges: [] }],
+  ["oversized page", { first: 2 }, makeConnection()],
+  ["inconsistent total", {}, { ...makeConnection(), totalCount: 2 }],
+]) {
+  nextListResponse = { currentUser: { notifications } };
+  expectToolFailure(await listTool.handler(args), {
+    code: "notification_list_failed",
+    retryable: false,
+    status: "invalid_response",
+  }, label);
+}
+
 nextRequestError = new Error("GraphQL HTTP 401: session expired");
 const authFailure = await listTool.handler({ first: 5 });
 expectToolFailure(authFailure, {

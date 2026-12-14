@@ -299,7 +299,7 @@ try {
   const setupEnv = cleanEnvironment(setupHome, {
     AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: "workspace-two", AFFINE_NATIVE_MCP_TOKEN: nativeToken,
   });
-  const nativeSetup = await runCli(["setup", "--mode", "native", "--client", "codex", "--use-env"], setupEnv);
+  const nativeSetup = await runCli(["setup", "--mode", "native", "--profile", "full", "--client", "codex", "--use-env"], setupEnv);
   expect(!nativeSetup.timedOut && nativeSetup.code === 0, `native setup failed: ${nativeSetup.stderr}`);
   assert.equal(nativeSetup.stdout.trim(), "codex mcp add affine -- affine-mcp");
   expect(readConfig(setupHome).includes("AFFINE_MCP_MODE=native"), "setup did not save native mode");
@@ -337,7 +337,7 @@ try {
   assert.deepEqual(snapshotEnv, {
     AFFINE_BASE_URL: baseUrl,
     AFFINE_MCP_MODE: "native",
-    AFFINE_TOOL_PROFILE: "knowledge",
+    AFFINE_TOOL_PROFILE: "full",
     ...snapshotRestrictions,
     AFFINE_ALLOW_INSECURE_HTTP: "true",
     AFFINE_WORKSPACE_ID: "workspace-two",
@@ -366,6 +366,12 @@ try {
     "initialize", "notifications/initialized", "tools/list",
     "initialize", "notifications/initialized", "tools/list",
   ]);
+  const rerunSetup = await runCli(["setup", "--client", "cursor", "--use-env"], setupEnv);
+  expect(rerunSetup.code === 0, "rerunning noninteractive setup must use the saved native mode");
+  assert.equal(JSON.parse(rerunSetup.stdout).mcpServers.affine.command, "affine-mcp");
+  expect(readConfig(setupHome).includes("AFFINE_MCP_MODE=native"), "rerunning setup changed the saved mode");
+  expect(readConfig(setupHome).includes("SETUP_TOOL_PROFILE=full"), "rerunning setup changed the saved profile");
+  expect(!rerunSetup.stdout.includes(nativeToken), "rerunning setup exposed the workspace token");
   const alternateLoopback = await runCli(["doctor", "--json"], {
     ...setupEnv, MCP_TRANSPORT: "http", AFFINE_MCP_HTTP_HOST: "127.0.0.9",
   });

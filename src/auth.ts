@@ -5,20 +5,12 @@ import { fetchResponseBody } from "./util/httpResponse.js";
 
 const AUTH_FETCH_TIMEOUT_MS = 30_000;
 
-function cookieExpiresAt(setCookies: string[]): number | undefined {
-  const now = Date.now();
-  const deadlines = setCookies.map(cookie => {
-    const maxAge = cookie.match(/;\s*max-age=(-?\d+)(?:;|$)/i);
-    const expires = cookie.match(/;\s*expires=([^;]+)/i);
-    const deadline = maxAge ? now + Number(maxAge[1]) * 1000
-      : expires ? Date.parse(expires[1]) : NaN;
-    return Number.isFinite(deadline) ? deadline : undefined;
-  });
-  // A cleared cookie must not expire another usable cookie from the same login.
-  const active = deadlines.filter(deadline => deadline === undefined || deadline > now);
-  const finite = (active.length ? active : deadlines)
-    .filter((deadline): deadline is number => deadline !== undefined);
-  return finite.length ? Math.min(...finite) : undefined;
+function cookieExpiresAt(raw: string, now: number): number | undefined {
+  const maxAge = raw.match(/;\s*max-age\s*=\s*(-?\d+)\s*(?:;|$)/i);
+  const expires = raw.match(/;\s*expires\s*=\s*([^;]+)/i);
+  const deadline = maxAge ? now + Number(maxAge[1]) * 1000
+    : expires ? Date.parse(expires[1]) : NaN;
+  return Number.isFinite(deadline) ? deadline : undefined;
 }
 
 /** Reject cookie values containing CR/LF to prevent header injection. */
@@ -96,12 +88,16 @@ export async function loginWithPassword(
   if (!setCookies.length) {
     throw new Error("Sign-in succeeded but no Set-Cookie received");
   }
+  const now = Date.now();
   const usableCookies = setCookies.flatMap(raw => {
     const pair = raw.split(";", 1)[0].trim();
-    return /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[^;\s]+$/.test(pair) ? [{ raw, pair }] : [];
+    return /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[^;\s]+$/.test(pair) ? [{ pair, expiresAt: cookieExpiresAt(raw, now) }] : [];
   });
   if (!usableCookies.length) throw new Error("Sign-in succeeded but no usable cookies were received");
-  const cookieHeader = usableCookies.map(cookie => cookie.pair).join("; ");
+  const activeCookies = usableCookies.filter(cookie => cookie.expiresAt === undefined || cookie.expiresAt > now);
+  if (!activeCookies.length) throw new Error("Sign-in returned an expired session cookie.");
+  const cookieHeader = activeCookies.map(cookie => cookie.pair).join("; ");
   assertNoCRLF(cookieHeader, "Cookie header from sign-in");
-  return { cookieHeader, expiresAt: cookieExpiresAt(usableCookies.map(cookie => cookie.raw)) };
+  const deadlines = activeCookies.flatMap(cookie => cookie.expiresAt === undefined ? [] : [cookie.expiresAt]);
+  return { cookieHeader, expiresAt: deadlines.length ? Math.min(...deadlines) : undefined };
 }

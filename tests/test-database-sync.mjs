@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { formatDatabaseCsv, parseDatabaseCsv, unescapeDatabaseCsvText } from "../dist/databaseSyncCsv.js";
-import { normalizeDatabaseSyncValue } from "../dist/databaseSyncValues.js";
+import { normalizeDatabaseNumericKey, normalizeDatabaseSyncValue } from "../dist/databaseSyncValues.js";
 import { createResponseFixture, databaseDocId, databaseBlockId } from "./support/response-fixture.mjs";
 
 assert.deepEqual(parseDatabaseCsv('\uFEFFA,B\r\n"문단\n두 번째 줄","따옴표 "" 및 쉼표,"\r\n'), [
@@ -23,6 +23,11 @@ assert.throws(() => normalizeDatabaseSyncValue("rich-text", capText + '"', false
 assert.equal(normalizeDatabaseSyncValue("date", 1.25, false), 1);
 assert.equal(normalizeDatabaseSyncValue("date", new Date(8_640_000_000_000_000).toISOString(), true), 8_640_000_000_000_000);
 assert.equal(normalizeDatabaseSyncValue("date", "2026-12-14T09:03+0900", true), Date.parse("2026-12-14T00:03Z"));
+assert.equal(normalizeDatabaseNumericKey("0001.230e-1"), 0.123);
+assert.equal(normalizeDatabaseNumericKey("-0.00e50"), 0);
+for (const value of ["9007199254740993", "1.000000000000000001", "1e-900", 9_007_199_254_740_992]) {
+  assert.throws(() => normalizeDatabaseNumericKey(value), /without rounding/);
+}
 
 const fixture = await createResponseFixture();
 const scope = { docId: databaseDocId, databaseBlockId };
@@ -130,5 +135,66 @@ try {
   await assert.rejects(preview(firstRows), /duplicate external keys/i);
 } finally {
   await fixture.close();
+}
+
+const identityFixture = await createResponseFixture();
+try {
+  const blocks = identityFixture.docs.get(databaseDocId).getMap("blocks");
+  const database = blocks.get(databaseBlockId);
+  database.get("sys:children").delete(2, 38);
+  database.get("prop:columns").push([
+    { id: "external-key", name: "External key", type: "rich-text" },
+    { id: "choice-key", name: "Choice key", type: "select", data: { options: [] } },
+  ]);
+  const cells = database.get("prop:cells");
+  const firstRow = cells.get("row00");
+  firstRow.set("choice-key", { value: "retired-option-id" });
+  const pushes = identityFixture.pushes;
+  await assert.rejects(identityFixture.call("upsert_database_rows", {
+    ...scope, keyColumn: "choice-key", rows: [{ "choice-key": "retired-option-id", estimate: 42 }],
+  }), /Invalid stored external key on row 'row00', column 'choice-key'/);
+  firstRow.get("estimate").set("value", false);
+  await assert.rejects(identityFixture.call("upsert_database_rows", {
+    ...scope, keyColumn: "estimate", rows: [{ estimate: 0, notes: "Must not match" }],
+  }), /Invalid stored external key on row 'row00', column 'estimate'/);
+  firstRow.get("estimate").set("value", 0);
+  await assert.rejects(identityFixture.call("import_database_csv", {
+    ...scope, keyColumn: "estimate", csv: "estimate,notes\n1.000000000000000001,Must not match\n",
+  }), /without rounding/);
+  assert.equal(identityFixture.pushes, pushes);
+
+  await identityFixture.call("update_database_row", {
+    ...scope, rowBlockId: "row00", cells: { "external-key": "=literal" },
+  });
+  await identityFixture.call("update_database_row", {
+    ...scope, rowBlockId: "row01", cells: { "external-key": "'=literal" },
+  });
+  const ordinaryCsv = { ...keyed, csv: "external-key,notes\n'=literal,only this row\n" };
+  const literalPlan = await identityFixture.call("import_database_csv", ordinaryCsv);
+  assert.equal(literalPlan.rows[0].rowBlockId, "row01");
+  await identityFixture.call("import_database_csv", { ...ordinaryCsv, dryRun: false, expectedRevision: literalPlan.revision });
+  const escapedPlan = await identityFixture.call("import_database_csv", { ...ordinaryCsv, spreadsheetEscaped: true });
+  assert.equal(escapedPlan.rows[0].rowBlockId, "row00");
+  const exported = await identityFixture.call("export_database_csv", { ...scope, columns: ["external-key", "notes"] });
+  const roundTrip = await identityFixture.call("import_database_csv", { ...keyed, csv: exported.csv, spreadsheetEscaped: true });
+  assert.equal(roundTrip.unchanged, 2);
+  assert.deepEqual(roundTrip.rows.map(row => row.rowBlockId), ["row00", "row01"]);
+
+  firstRow.get("estimate").set("value", false);
+  await assert.rejects(identityFixture.call("export_database_csv", {
+    ...scope, columns: ["external-key", "estimate"],
+  }), /Invalid stored value on row 'row00', column 'estimate'/);
+  const repair = { ...keyed, rows: [{ "external-key": "=literal", estimate: 0, "choice-key": "retired-option-id" }] };
+  const repairPlan = await identityFixture.call("upsert_database_rows", repair);
+  assert.equal(repairPlan.rows[0].rowBlockId, "row00");
+  assert.deepEqual(repairPlan.rows[0].changedColumns, ["estimate", "choice-key"]);
+  await identityFixture.call("upsert_database_rows", { ...repair, dryRun: false, expectedRevision: repairPlan.revision });
+  const readBack = await identityFixture.call("read_database_cells", { ...scope, rowBlockIds: ["row00"] });
+  assert.equal(readBack.rows[0].cells.Estimate.value, 0);
+  assert.equal(readBack.rows[0].cells["Choice key"].value, "retired-option-id");
+  assert.notEqual(readBack.rows[0].cells["Choice key"].optionId, "retired-option-id");
+  assert.equal((await identityFixture.call("upsert_database_rows", repair)).unchanged, 1);
+} finally {
+  await identityFixture.close();
 }
 console.log("PASS: keyed database previews, revision guards, one-push commits, CSV fidelity and exact replays");

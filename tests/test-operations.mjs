@@ -19,7 +19,8 @@ import { coordinateTool } from "../src/toolCoordination.ts";
 import { toolOutputSchemaFor } from "../src/toolOutputSchemas.ts";
 import { activeDocumentMutation } from "../src/util/documentMutation.ts";
 import { documentRevision } from "../src/util/documentRevision.ts";
-import { text } from "../src/util/mcp.ts";
+import { text, toolError } from "../src/util/mcp.ts";
+import { WriteCoordinator } from "../src/util/writeCoordinator.ts";
 
 const fixtureScope = "server-and-actor-a";
 const fixtureTool = "create_doc_from_markdown";
@@ -122,6 +123,20 @@ if (process.argv[2] === "--child") {
       ok: false, code: "STALE_DOCUMENT_REVISION", error: "A backend returned a stale revision.",
     }))({ operationId: "unverified-error-code" }, {});
     assert.equal(untrustedFailure.structuredContent.operation.state, "uncertain");
+    for (const [operationId, payload] of [
+      ["empty-result", {}],
+      ["text-only-result", "done"],
+      ["returned-preview", { ok: true, dryRun: true }],
+    ]) {
+      const receipt = await wrap(operations, () => text(payload))({ operationId }, {});
+      assert.equal(receipt.structuredContent.operation.state, "uncertain");
+      assert.equal((await reopened.status(operationId)).state, "uncertain");
+    }
+    const retryableError = await wrap(operations, () => toolError("The write timed out.", {
+      retryable: true,
+    }))({ operationId: "uncertain-with-retry-hint" }, {});
+    assert.equal(retryableError.structuredContent.operation.state, "uncertain");
+    assert.equal(retryableError.structuredContent.retryable, false);
     const preview = operations.wrap("upsert_database_rows", { dryRun: z.boolean().optional() }, () => assert.fail());
     const previewId = "reject-preview";
     await assert.rejects(preview.handler({ operationId: previewId }, {}), rejected("invalid_arguments"));
@@ -195,6 +210,30 @@ if (process.argv[2] === "--child") {
     assert.equal(cancelledResult.structuredContent.code, "WRITE_QUEUE_ABORTED");
     assert.equal((await reopened.status(cancelledOperation)).state, "not_applied");
 
+    const cancellation = new AbortController();
+    const cancelledDuringScope = registry(directory, async () => {
+      await Promise.resolve();
+      cancellation.abort();
+      return fixtureScope;
+    });
+    const beforeDispatch = await wrap(cancelledDuringScope, () => assert.fail("The cancelled handler was called."))({
+      operationId: "cancelled-during-scope-lookup",
+    }, { signal: cancellation.signal });
+    assert.equal(beforeDispatch.structuredContent.code, "WRITE_QUEUE_ABORTED");
+    assert.equal((await reopened.status("cancelled-during-scope-lookup")).state, "not_applied");
+
+    const coordinator = new WriteCoordinator();
+    let releaseQueue;
+    const held = coordinator.run("pending-write", () => new Promise(resolve => { releaseQueue = resolve; }));
+    const queuedCancellation = new AbortController();
+    queuedCancellation.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+    const queued = coordinator.run("pending-write", () => assert.fail("The aborted queued write was dispatched."),
+      queuedCancellation.signal);
+    const rejectedQueue = assert.rejects(queued, rejected("WRITE_QUEUE_ABORTED"));
+    queuedCancellation.abort();
+    releaseQueue();
+    await Promise.all([held, rejectedQueue]);
+
     const originalProtocol = process.env.AFFINE_WS_PROTOCOL_VERSION;
     const originalProtocol2Writes = process.env.AFFINE_WS_PROTOCOL_2_WRITES;
     process.env.AFFINE_WS_PROTOCOL_VERSION = "2";
@@ -216,11 +255,23 @@ if (process.argv[2] === "--child") {
     // receipt. The same schema keeps rejecting undeclared minimal fields.
     const server = new McpServer({ name: "operation-schema-test", version: "1.0.0" });
     for (const [tool, id] of [["append_block", { blockId: "one" }], ["append_markdown", { blockIds: ["one"] }]]) {
-      const tracked = operations.wrap(tool, {}, () => text({ ok: true, ...id, revision: expectedRevision }));
+      const schema = toolOutputSchemaFor(tool);
+      const tracked = operations.wrap(tool, {}, () => text({ ok: true, ...id, revision: expectedRevision }), payload => {
+        assert.equal(payload.operation.state, "applied", "the validator sees the combined confirmation");
+        return schema.safeParse(payload).success;
+      });
       server.registerTool(tool, {
-        inputSchema: tracked.inputSchema, outputSchema: toolOutputSchemaFor(tool),
+        inputSchema: tracked.inputSchema, outputSchema: schema,
       }, tracked.handler);
     }
+    const malformedSchema = toolOutputSchemaFor("append_block");
+    const malformed = operations.wrap("append_block", {}, () => text({ ok: true, revision: expectedRevision }),
+      payload => malformedSchema.safeParse(payload).success);
+    const failedConfirmation = await malformed.handler({ operationId: "malformed-success-receipt" }, {});
+    assert.equal(failedConfirmation.structuredContent.code, "operation_outcome_uncertain");
+    assert.equal(failedConfirmation.structuredContent.operation.state, "uncertain");
+    assert.equal(malformedSchema.safeParse(failedConfirmation.structuredContent).success, true);
+    assert.equal((await reopened.status("malformed-success-receipt")).state, "uncertain");
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "operation-test-client", version: "1.0.0" });
     await Promise.all([client.connect(clientSide), server.connect(serverSide)]);

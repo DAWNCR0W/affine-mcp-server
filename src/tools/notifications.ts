@@ -292,6 +292,14 @@ export function registerNotificationTools(server: McpServer, gql: GraphQLClient)
         includeBody: parsed.includeBody ?? true,
       });
       const connection = requireNotificationConnection(data);
+      if (connection.edges.length > first || connection.edges.length > connection.totalCount) {
+        throw responseContractError("notification page contains more edges than the requested or total count");
+      }
+      if (connection.pageInfo.hasNextPage && (
+        connection.edges.length === 0 || connection.pageInfo.endCursor === parsed.after
+      )) {
+        throw responseContractError("notification page did not advance the cursor");
+      }
 
       return text(normalizeNotificationConnection(connection, {
         first,

@@ -204,7 +204,7 @@ function assertReferences(
       }
       if (name === "import_database_csv" && field === "csv") {
         for (const row of parseDatabaseCsv(value).slice(1)) {
-          for (const cell of row) pending.push(["cellValue", unescapeDatabaseCsvText(cell)]);
+          for (const cell of row) pending.push(["cellValue", args.spreadsheetEscaped ? unescapeDatabaseCsvText(cell) : cell]);
         }
       }
       if (markdownFields.has(field)) {

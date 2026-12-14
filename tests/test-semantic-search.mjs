@@ -53,6 +53,7 @@ blocks.set("paragraph", new Y.Map([
 ]));
 
 let daemonMode = "valid";
+let modelCheckStarted;
 let allowVisible = true;
 const outbound = [];
 const touches = [];
@@ -77,6 +78,10 @@ const app = createServer(async (request, response) => {
     outbound.push({ path: request.url, body });
     if (request.url === "/api/show") {
       assert.deepEqual(body, { model: "bge-m3" });
+      if (daemonMode === "stall") {
+        modelCheckStarted();
+        return;
+      }
       if (daemonMode === "redirect") {
         response.writeHead(307, { location: "/redirect-target" });
         response.end();
@@ -200,6 +205,19 @@ try {
   const stop = new AbortController();
   stop.abort();
   await assert.rejects(embedWithOllama(config, [args.query], stop.signal), { name: "AbortError" });
+  daemonMode = "stall";
+  outbound.length = 0;
+  const started = new Promise(resolve => { modelCheckStarted = resolve; });
+  const controller = new AbortController();
+  const reason = new DOMException("The embedding search was cancelled.", "AbortError");
+  const embedding = embedWithOllama(config, [args.query, excerpt], controller.signal);
+  // Set up the rejection handler before releasing the delayed model check.
+  const cancelled = assert.rejects(embedding, error => error === reason);
+  await started;
+  controller.abort(reason);
+  await cancelled;
+  assert.deepEqual(outbound.map(entry => entry.path), ["/api/show"],
+    "aborting the model check must prevent sending document passages");
   // Unicode lowercasing can expand a single code point, e.g. dotted capital I.
   // The exact match sits outside the initial excerpt.
   blocks.get("paragraph").set("prop:text", new Y.Text("intro ".repeat(60) + "İstanbul deployment"));

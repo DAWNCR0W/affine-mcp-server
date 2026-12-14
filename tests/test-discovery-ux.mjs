@@ -33,6 +33,38 @@ function parseResult(result) {
   return result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text || "null");
 }
 
+async function testSharingAcknowledgements() {
+  const registry = new ToolRegistry();
+  let reply;
+  registerDocTools(registry, { request: async () => reply }, { workspaceId: "team" });
+  const target = { workspaceId: "team", id: "page" };
+  const options = { docId: target.id };
+  const metadata = registry.tools.get("get_doc").handler;
+  reply = { workspace: { doc: null } };
+  assert.equal(parseResult(await metadata(options)).value, null);
+  reply = { workspace: { doc: { ...target, workspaceId: "another" } } };
+  await assert.rejects(metadata(options), { code: "doc_metadata_unconfirmed" });
+  for (const [name, field, published] of [
+    ["publish_doc", "publishDoc", true], ["revoke_doc", "revokePublicDoc", false],
+  ]) {
+    const invoke = registry.tools.get(name).handler;
+    const args = published ? { ...options, mode: "Edgeless" } : options;
+    const correct = { ...target, public: published, ...(published ? { mode: args.mode } : {}) };
+    for (const bad of [null, undefined, {}, { ...correct, id: "other" }, { ...correct, workspaceId: "another" },
+      { ...correct, public: !published }, ...(published ? [{ ...correct, mode: "Page" }] : [])]) {
+      reply = { [field]: bad };
+      await assert.rejects(invoke(args), { code: "doc_sharing_unconfirmed" });
+    }
+    reply = { [field]: correct };
+    const result = parseResult(await invoke(args));
+    assert.equal(result.ok, true);
+    assert.equal(result.public, published);
+    assert.equal(result.docId, target.id);
+  }
+}
+
+await testSharingAcknowledgements();
+
 function encodeWorkspaceRoot(pages) {
   const doc = new Y.Doc();
   const meta = doc.getMap("meta");
@@ -306,6 +338,97 @@ async function testUpdateDocTitleRejectsMissingDoc() {
       /Document ghost is not present in workspace workspace-ux/,
       "update_doc_title must not report success for a doc that does not exist",
     );
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots() {
+  const docId = "rename-doc";
+  const root = encodeWorkspaceRoot([{ id: docId, title: "Sidebar title" }]);
+  const fixture = await createRealtimeFixture({ rootSnapshot: root });
+  try {
+    const page = new Y.Doc();
+    Y.applyUpdate(page, Buffer.from(encodeDocBlocks([
+      ["page", { flavour: "affine:page" }],
+    ]), "base64"));
+    page.getMap("blocks").get("page").set("prop:title", new Y.Text("Page title"));
+    const fullPage = Buffer.from(Y.encodeStateAsUpdate(page)).toString("base64");
+    page.destroy();
+
+    const dependent = new Y.Doc();
+    dependent.getMap("fixture").set("base", true);
+    const vector = Y.encodeStateVector(dependent);
+    dependent.getMap("fixture").set("delta", true);
+    const missingDependency = Y.encodeStateAsUpdate(dependent, vector);
+    dependent.destroy();
+    const incomplete = snapshot => Buffer.from(Y.mergeUpdates([
+      Buffer.from(snapshot, "base64"), missingDependency,
+    ])).toString("base64");
+
+    const update = fixture.registry.tools.get("update_doc_title").handler;
+    for (const [rootSnapshot, pageSnapshot, title] of [
+      [incomplete(root), fullPage, "Sidebar title"],
+      [root, incomplete(fullPage), "Page title"],
+      [root, encodeDocBlocks([["note", { flavour: "affine:note" }]]), "No page root"],
+      [root, encodeDocBlocks([["one", { flavour: "affine:page" }], ["two", { flavour: "affine:page" }]]), "Two page roots"],
+    ]) {
+      fixture.setRootSnapshot(rootSnapshot);
+      fixture.setDocumentSnapshot(docId, pageSnapshot);
+      await assert.rejects(update({ docId, title }), { code: "doc_title_snapshot_unconfirmed" });
+      assert.equal(fixture.rootSnapshot, rootSnapshot);
+      assert.equal(fixture.documentSnapshot(docId), pageSnapshot);
+    }
+    assert.equal(fixture.pushCount, 0);
+
+    fixture.setRootSnapshot(root);
+    fixture.setDocumentSnapshot(docId, undefined);
+    const metadataOnly = parseResult(await update({ docId, title: "Renamed in sidebar" }));
+    assert.equal(metadataOnly.updated, true, "a temporarily unavailable page retains the metadata-only rename contract");
+  } finally {
+    await fixture.close();
+  }
+}
+
+async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
+  const docId = "source";
+  const toParentDocId = "destination";
+  const root = encodeWorkspaceRoot([{ id: docId, title: "Source" }, { id: toParentDocId, title: "Destination" }]);
+  const fullPage = encodeDocBlocks([
+    ["page", { flavour: "affine:page", children: ["note"] }],
+    ["note", { flavour: "affine:note", children: ["body"] }],
+    ["body", { text: "Visible text" }],
+  ]);
+  const dependent = new Y.Doc();
+  dependent.getMap("fixture").set("base", true);
+  const vector = Y.encodeStateVector(dependent);
+  dependent.getMap("fixture").set("delta", true);
+  const missingDependency = Y.encodeStateAsUpdate(dependent, vector);
+  dependent.destroy();
+  const incomplete = snapshot => Buffer.from(Y.mergeUpdates([
+    Buffer.from(snapshot, "base64"), missingDependency,
+  ])).toString("base64");
+  const fixture = await createRealtimeFixture({ rootSnapshot: root });
+  try {
+    fixture.setDocumentSnapshot(toParentDocId, fullPage);
+    for (const [rootSnapshot, pageSnapshot] of [[root, incomplete(fullPage)], [incomplete(root), fullPage]]) {
+      fixture.setRootSnapshot(rootSnapshot);
+      fixture.setDocumentSnapshot(docId, pageSnapshot);
+      for (const [tool, params] of [
+        ["get_doc_revision", { docId }],
+        ["export_doc_markdown", { docId }],
+        ["export_with_fidelity_report", { docId }],
+        ["analyze_doc_fidelity", { docId }],
+        ["inspect_template_structure", { templateDocId: docId }],
+        ["instantiate_template_native", { templateDocId: docId }],
+        ["move_doc", { docId, toParentDocId }],
+      ]) {
+        await assert.rejects(fixture.registry.tools.get(tool).handler(params), { code: "document_snapshot_unavailable" }, tool);
+      }
+      assert.equal(fixture.rootSnapshot, rootSnapshot);
+      assert.equal(fixture.documentSnapshot(docId), pageSnapshot);
+    }
+    assert.equal(fixture.pushCount, 0);
   } finally {
     await fixture.close();
   }
@@ -1303,6 +1426,42 @@ async function testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords() {
   } finally { await fixture.close(); }
 }
 
+async function testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites() {
+  const workspaceId = "workspace-ux";
+  const docId = "doc-1";
+  const propertyId = "status";
+  const propertiesId = `db$${workspaceId}$docProperties`;
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot([{ id: docId, title: "Task" }]) });
+  const props = new Y.Doc();
+  let complete;
+  let incomplete;
+  try {
+    const record = props.getMap(docId);
+    record.set("id", docId);
+    record.set(`custom:${propertyId}`, "Approved");
+    complete = Buffer.from(Y.encodeStateAsUpdate(props)).toString("base64");
+    const previous = Y.encodeStateVector(props);
+    record.set("journal", "2026-12-14");
+    incomplete = Buffer.from(Y.encodeStateAsUpdate(props, previous)).toString("base64");
+    const observed = new Y.Doc();
+    try {
+      Y.applyUpdate(observed, Buffer.from(incomplete, "base64"));
+      assert.ok(observed.store.pendingStructs);
+    } finally { observed.destroy(); }
+  } finally { props.destroy(); }
+
+  const clear = () => fixture.registry.tools.get("clear_doc_property").handler({ docId, property: propertyId });
+  try {
+    fixture.setDocumentSnapshot(propertiesId, incomplete);
+    await assert.rejects(clear(), { code: "doc_property_snapshot_unconfirmed" });
+    assert.equal(fixture.pushCount, 0);
+    fixture.setDocumentSnapshot(propertiesId, complete);
+    fixture.setPushSnapshotOverride(incomplete);
+    await assert.rejects(clear(), { code: "doc_property_write_unconfirmed" });
+    assert.equal(fixture.pushCount, 1);
+  } finally { await fixture.close(); }
+}
+
 async function testWorkspaceMetadataReadbackAndIncompleteHierarchy() {
   const workspaceId = "workspace-ux";
   const docId = "doc-1";
@@ -1808,6 +1967,8 @@ await testMoveDocWithDanglingLinks();
 await testMarkdownReplacementRejectsRootReferences();
 await testAppendBlockOperationDispatchBoundary();
 await testUpdateDocTitleRejectsMissingDoc();
+await testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots();
+await testExportsTemplatesAndMovesRequireCompleteSnapshots();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
 await testCustomPropertyRecordIdentity();
@@ -1826,6 +1987,7 @@ await testWorkspaceBlueprintCommitsOneCompleteSubtree();
 await testCollectionRulesOnlyReadRequiredLegacyTitles();
 await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();
 await testWorkspaceMetadataReadbackAndIncompleteHierarchy();
+await testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites();
 testMultipartHeaderFramingIsCaseInsensitive();
 await testDiscoveryWithMalformedWorkspaceTimestamps();
 await testUnicodeTitleDiscovery();

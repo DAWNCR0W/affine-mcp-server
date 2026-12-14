@@ -130,12 +130,31 @@ try {
   await assert.rejects(() => fixture.raw("auto_layout_canvas", { elementIds: [created.edges[0].elementId] }), /not a surface shape or text/);
   assert.equal(fixture.pushes, unchangedPushes);
 
+  // A group without a stored xywh still supplies an endpoint. Preserve the
+  // label offset from the new midpoint using native Y.Map/Y.Array fields.
+  const member = await fixture.call("add_surface_element", { type: "shape", x: 4100, y: 4000 });
+  const anchorGroup = await fixture.call("add_surface_element", { type: "group", children: [member.elementId] });
+  const outside = await fixture.call("add_surface_element", { type: "shape", x: 4500, y: 4000 });
+  const groupWire = await fixture.call("add_surface_element", {
+    type: "connector", sourceId: outside.elementId, targetId: anchorGroup.elementId, label: "Group link",
+  });
+  const groupWireValue = values.get(groupWire.elementId);
+  groupWireValue.set("source", new Y.Map([["id", outside.elementId], ["position", Y.Array.from([1, 0.5])]]));
+  groupWireValue.set("labelOffset", new Y.Map([["distance", 0.25]]));
+  groupWireValue.set("labelXYWH", [4300, 4100, 120, 30]);
+  const groupMove = { elementIds: [outside.elementId], origin: { x: 4900, y: 4400 } };
+  const groupMovePreview = await fixture.call("auto_layout_canvas", groupMove);
+  await write("auto_layout_canvas", groupMove, groupMovePreview);
+  assert.deepEqual(groupWireValue.get("labelXYWH"), [4600, 4400, 120, 30]);
+
+  const beforeLargePreview = fixture.pushes;
   const largeLabel = "승인 확인 ".repeat(45).trim();
   const clipped = await fixture.call("mermaid_to_canvas", {
     source: `flowchart TB\n Long{"${largeLabel}"}\n Short{"Yes"}`,
   });
   assert(clipped.nodes[0].height > clipped.nodes[1].height * 2);
-  assert.equal(fixture.pushes, unchangedPushes);
+  assert.equal(clipped.mode, "preview");
+  assert.equal(fixture.pushes, beforeLargePreview);
 
   const nearby = await fixture.call("mermaid_to_canvas", {
     source: "flowchart LR\nNew[Another diagram]",
@@ -174,6 +193,19 @@ try {
     const labelBounds = values.get(edge.elementId).get("labelXYWH");
     assert.ok(rectangles.every(rectangle => !overlap(labelBounds, rectangle)), "loop label collides with existing canvas content");
     rectangles.push(labelBounds);
+  }
+  // A blocker can cover both forward directions while a label still fits
+  // above or to the left. The generated coordinates also stay in range.
+  const strip = { x: 144, y: -2040, width: 10_000_000, height: 10_003_000 };
+  await fixture.call("add_surface_element", { type: "shape", ...strip });
+  for (const origin of [{ x: 0, y: -2000 }, { x: 10_000_000, y: -5000 }]) {
+    const request = { source: "flowchart LR\nB[B] -->|again| B", origin };
+    const preview = await fixture.call("mermaid_to_canvas", request);
+    const arranged = await write("mermaid_to_canvas", request, preview);
+    const labelBounds = values.get(arranged.edges[0].elementId).get("labelXYWH");
+    assert.ok(!overlap(labelBounds, box(strip)));
+    assert.ok(!overlap(labelBounds, box(arranged.nodes[0])));
+    assert.ok(labelBounds.slice(0, 2).every(coordinate => Math.abs(coordinate) <= 10_000_000));
   }
   console.log("PASS: native diagram previews, optimistic revisions, apply/readback, locks, labels, and canvas preservation");
 } finally {

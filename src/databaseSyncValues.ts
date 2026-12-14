@@ -1,4 +1,29 @@
-import { MAX_DATABASE_SYNC_CELL_BYTES, unescapeDatabaseCsvText } from "./databaseSyncCsv.js";
+import { MAX_DATABASE_SYNC_CELL_BYTES } from "./databaseSyncCsv.js";
+
+const decimalPattern = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i;
+
+function decimalIdentity(value: string): string {
+  const [significand, exponent = "0"] = value.toLowerCase().split("e");
+  const [whole, fraction = ""] = significand.replace(/^[+-]/, "").split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  const coefficient = digits.replace(/0+$/, "");
+  return `${significand.startsWith("-") ? "-" : ""}${coefficient}e${Number(exponent) - fraction.length + digits.length - coefficient.length}`;
+}
+
+// Number columns store doubles. Reject a CSV or legacy text identifier when
+// conversion would merge it with another, distinct external key.
+export function normalizeDatabaseNumericKey(value: unknown): number {
+  const source = typeof value === "string" ? value.trim() : undefined;
+  if (source?.length && !decimalPattern.test(source)) throw new Error("Expected a finite decimal numeric key.");
+  const number = source ? Number(source) : value;
+  if (typeof number !== "number" || !Number.isFinite(number)) throw new Error("Expected a finite decimal numeric key.");
+  if ((Number.isInteger(number) && !Number.isSafeInteger(number)) ||
+      (source !== undefined && decimalIdentity(source) !== decimalIdentity(String(number)))) {
+    throw new Error("Numeric external key cannot be represented without rounding. Use a text key column.");
+  }
+  return number === 0 ? 0 : number;
+}
 
 // Use canonical values for planning and readback. Keep coercion at the CSV boundary.
 export function normalizeDatabaseSyncValue(type: string, value: unknown, fromCsv: boolean): unknown {
@@ -6,7 +31,7 @@ export function normalizeDatabaseSyncValue(type: string, value: unknown, fromCsv
   if (Buffer.byteLength(content, "utf8") > MAX_DATABASE_SYNC_CELL_BYTES) {
     throw new Error("Cell exceeds 32 KiB.");
   }
-  const text = typeof value === "string" ? (fromCsv ? unescapeDatabaseCsvText(value) : value) : undefined;
+  const text = typeof value === "string" ? value : undefined;
   switch (type) {
     case "title":
     case "rich-text":
@@ -19,7 +44,7 @@ export function normalizeDatabaseSyncValue(type: string, value: unknown, fromCsv
       if (text !== undefined && (type === "link" || text.trim())) return text;
       throw new Error("Expected text.");
     case "number": {
-      const number = fromCsv && text !== undefined && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i.test(text.trim())
+      const number = fromCsv && text !== undefined && decimalPattern.test(text.trim())
         ? Number(text) : value;
       if (typeof number === "number" && Number.isFinite(number)) return number === 0 ? 0 : number;
       throw new Error("Expected a finite decimal number.");

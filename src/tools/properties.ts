@@ -257,6 +257,17 @@ export function registerPropertyTools(
     return id;
   }
 
+  function applyCompletePropertySnapshot(doc: Y.Doc, base64: string): void {
+    try {
+      Y.applyUpdate(doc, Buffer.from(base64, "base64"));
+    } catch {
+      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
+    }
+    if (doc.store.pendingStructs || doc.store.pendingDs) {
+      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
+    }
+  }
+
   /** Load a WorkspaceDB sub-doc by guid and return it with its local-transaction capture. */
   async function loadSubdoc(
     socket: any,
@@ -268,7 +279,7 @@ export function registerPropertyTools(
     try {
       let existed = false;
       if (snapshot.missing) {
-        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+        applyCompletePropertySnapshot(doc, snapshot.missing);
         existed = true;
       }
       return { doc, pendingUpdate: captureDocUpdate(doc), existed };
@@ -322,7 +333,7 @@ export function registerPropertyTools(
     }
     const wsDoc = new Y.Doc();
     try {
-      Y.applyUpdate(wsDoc, Buffer.from(snapshot.missing, "base64"));
+      applyCompletePropertySnapshot(wsDoc, snapshot.missing);
       const pages = wsDoc.getMap("meta").get("pages");
       const page = pages instanceof Y.Array
         ? pages.toArray().find((p: unknown) => p instanceof Y.Map && p.get("id") === docId)

@@ -4,6 +4,7 @@ import {
   assertLifecycleWritable,
   getWorkspaceLifecycleDoc,
   isDeniedDocumentRead,
+  isExplicitDocumentTombstone,
   loadDoc,
   loadDocForLifecycleVerification,
   pushProtocol2NewDocument,
@@ -13,10 +14,30 @@ import { receipt, toolError, ToolFailure } from "./util/mcp.js";
 import { DocumentCreationError } from "./util/mutationSafety.js";
 
 export function snapshotContainsInitialDocumentUpdate(snapshot: string, initialUpdate: Uint8Array): boolean {
+  const observedUpdate = Buffer.from(snapshot, "base64");
   const expected = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(initialUpdate));
-  const actual = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Buffer.from(snapshot, "base64")));
-  return expected.size > 0 &&
-    [...expected].every(([clientId, clock]) => (actual.get(clientId) ?? 0) >= clock);
+  const actual = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(observedUpdate));
+  if (!expected.size || ![...expected].every(([clientId, clock]) => (actual.get(clientId) ?? 0) >= clock)) return false;
+
+  // Yjs retains clocks for deleted structs. They establish that the create
+  // reached the server, but only a complete snapshot with its live page root
+  // can confirm that the caller has a usable new document.
+  const initial = new Y.Doc();
+  const observed = new Y.Doc();
+  try {
+    Y.applyUpdate(initial, initialUpdate);
+    Y.applyUpdate(observed, observedUpdate);
+    if (observed.store.pendingStructs || observed.store.pendingDs) return false;
+    const pageRoots = (doc: Y.Doc) => [...doc.getMap("blocks")].filter(([, block]) =>
+      block instanceof Y.Map && block.get("sys:flavour") === "affine:page",
+    ).map(([id]) => id);
+    const expectedRoots = pageRoots(initial);
+    const observedRoots = pageRoots(observed);
+    return expectedRoots.length === 1 && observedRoots.length === 1 && expectedRoots[0] === observedRoots[0];
+  } finally {
+    initial.destroy();
+    observed.destroy();
+  }
 }
 
 export async function createLifecycleDocument(
@@ -46,7 +67,7 @@ export async function createLifecycleDocument(
       const snapshot = await loadDoc(socket, workspaceId, docId);
       if (snapshot.notFound) contentPersisted = false;
       if (typeof snapshot.missing === "string") {
-        contentPersisted = snapshotContainsInitialDocumentUpdate(snapshot.missing, update);
+        contentPersisted = snapshotContainsInitialDocumentUpdate(snapshot.missing, update) || null;
       }
     }
   } catch (error) {
@@ -99,11 +120,6 @@ export async function setLifecycleDocumentTrashState(
     trashDate: inTrash ? after.lifecycleChangedAt : null,
     readBackVerified: true,
   });
-}
-
-function isExplicitDocumentTombstone(error: unknown): boolean {
-  return error instanceof Error &&
-    (error.name === "DOC_NOT_FOUND" || ("code" in error && error.code === "DOC_NOT_FOUND"));
 }
 
 export async function deleteLifecycleDocument(socket: WorkspaceSocket, workspaceId: string, docId: string) {

@@ -274,10 +274,16 @@ function deleteRejected(ack: any): boolean {
 // Keep only the target of typed read denials. Raw upstream error payloads
 // should never be attached to client-visible receipts or diagnostics.
 const deniedDocumentReads = new WeakMap<Error, { workspaceId: string; docId: string }>();
+const explicitDocumentTombstones = new WeakSet<Error>();
 
 export function isDeniedDocumentRead(error: unknown, workspaceId: string, docId: string): boolean {
   const target = error instanceof Error ? deniedDocumentReads.get(error) : undefined;
   return target?.workspaceId === workspaceId && target.docId === docId;
+}
+
+/** A rejected subscription can prove absence only for one unambiguous document. */
+export function isExplicitDocumentTombstone(error: unknown): boolean {
+  return error instanceof Error && explicitDocumentTombstones.has(error);
 }
 
 function subscriptionExpired(ack: any): boolean {
@@ -286,6 +292,24 @@ function subscriptionExpired(ack: any): boolean {
 
 function documentNotFound(ack: any): boolean {
   return ack?.data == null && (ack?.error?.name === 'DOC_NOT_FOUND' || ack?.error?.code === 'DOC_NOT_FOUND');
+}
+
+function emitExpiringAcknowledgement(
+  socket: WorkspaceSocket,
+  event: string,
+  payload: Record<string, any>,
+  timeoutMs: number,
+  onAck: (ack: any) => void,
+): void {
+  if (typeof socket.timeout === 'function') {
+    // Expire the Socket.IO callback and any buffered packet even when the outer
+    // operation already reported its own typed timeout or disconnect.
+    socket.timeout(timeoutMs).emit(event, payload, (error: Error | null, ack: unknown) => {
+      if (!error) onAck(ack);
+    });
+  } else {
+    socket.emit(event, payload, onAck);
+  }
 }
 
 async function emitWithAck<T>(
@@ -341,7 +365,7 @@ async function emitWithAck<T>(
     }, timeoutMs);
 
     socket.once?.('disconnect', onDisconnect);
-    socket.emit(event, payload, (ack: any) => {
+    emitExpiringAcknowledgement(socket, event, payload, timeoutMs, ack => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -355,9 +379,12 @@ async function emitWithAck<T>(
           if (typeof ack.error.name === "string" && ack.error.name.trim()) err.name = ack.error.name;
           if (ack.error.code !== undefined) Object.assign(err, { code: ack.error.code });
           const data = ack.error.data;
-          if ((ack.error.name === 'DOC_ACTION_DENIED' || ack.error.code === 'DOC_ACTION_DENIED') &&
+          if (ack.data == null && (ack.error.name === 'DOC_ACTION_DENIED' || ack.error.code === 'DOC_ACTION_DENIED') &&
             data?.action === 'Doc.Read' && typeof data.docId === 'string' && typeof data.spaceId === 'string') {
             deniedDocumentReads.set(err, { workspaceId: data.spaceId, docId: data.docId });
+          }
+          if (event === 'space:join-batch' && payload.spaces.length === 1 && documentNotFound(ack)) {
+            explicitDocumentTombstones.add(err);
           }
         }
         reject(err);
@@ -992,7 +1019,7 @@ export function deleteDoc(
     };
 
     socket.once('disconnect', onDisconnect);
-    socket.emit('space:delete-doc', payload, (ack: any) => {
+    emitExpiringAcknowledgement(socket, 'space:delete-doc', payload, timeoutMs, ack => {
       if (settled) return;
       const message = ackErrorMessage(ack, 'delete-doc failed');
       if (message) {

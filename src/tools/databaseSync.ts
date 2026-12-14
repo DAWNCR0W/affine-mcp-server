@@ -18,7 +18,7 @@ const rows = z.array(z.record(z.unknown())).min(1).max(MAX_DATABASE_SYNC_ROWS);
 
 export type DatabaseSyncScope = z.infer<z.ZodObject<typeof scope>>;
 export type DatabaseSyncInput = z.infer<z.ZodObject<typeof syncOptions>> & (
-  { rows: Array<Record<string, unknown>> } | { csv: string }
+  { rows: Array<Record<string, unknown>> } | { csv: string; spreadsheetEscaped?: boolean }
 );
 export type DatabaseCsvExportInput = DatabaseSyncScope & { columns?: string[] };
 
@@ -38,7 +38,9 @@ export function registerDatabaseSyncTools(server: McpServer, handlers: {
   server.registerTool("import_database_csv", {
     title: "Import Database CSV",
     description: "Preview or apply CSV rows with a header of column IDs or unambiguous names. Blank cells leave existing values in place.",
-    inputSchema: { ...syncOptions, csv },
+    inputSchema: { ...syncOptions, csv, spreadsheetEscaped: z.boolean().optional().describe(
+      "Reverse spreadsheet-protection escapes produced by export_database_csv. Omit for ordinary CSV.",
+    ) },
   }, async input => syncResult(await handlers.upsert(input)));
   server.registerTool("export_database_csv", {
     title: "Export Database CSV",

@@ -353,6 +353,26 @@ try {
     assert.deepEqual(connection.get("labelXYWH"), [225, 130, 50, 20]);
   }
 
+  // The editor's movable label may be anchored a quarter of the way
+  // from source to target. A shape-only write must follow that point too.
+  const movedByItself = await call("add_surface_element", { type: "shape", x: 0, y: 0, width: 100, height: 100 });
+  const innerLabelGroup = await call("add_surface_element", { type: "group", children: [movedByItself.elementId] });
+  const outerLabelGroup = await call("add_surface_element", { type: "group", children: [innerLabelGroup.elementId] });
+  const relatedLabels = [];
+  for (const sourceId of [movedByItself.elementId, outerLabelGroup.elementId]) {
+    const wire = await call("add_surface_element", {
+      type: "connector", sourceId, targetPosition: [250, 40], label: "Noncentral label",
+    });
+    const connector = values.get(wire.elementId);
+    connector.set("labelOffset", new Y.Map([["distance", 0.25]]));
+    connector.set("labelXYWH", [125, 100, 50, 20]);
+    relatedLabels.push(connector);
+  }
+  await call("update_surface_element", { elementId: movedByItself.elementId, x: 100, y: 20 });
+  for (const connector of relatedLabels) {
+    assert.deepEqual(connector.get("labelXYWH"), [200, 115, 50, 20]);
+  }
+
   const labeled = await call("add_surface_element", { type: "connector", sourceId: shapeA.elementId,
     targetId: shapeB.elementId, label: "Manually positioned label" });
   const labelBounds = [411, 222, 130, 27];

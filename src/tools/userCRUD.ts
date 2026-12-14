@@ -27,11 +27,20 @@ export function registerUserCRUDTools(server: McpServer, gql: GraphQLClient) {
       if (name !== undefined) input.name = name;
       if (avatarUrl !== undefined) input.avatarUrl = avatarUrl;
       
-      const data = await gql.request<{ updateProfile: { id: string } | null }>(mutation, { input });
-      if (typeof data?.updateProfile?.id !== "string" || !data.updateProfile.id.trim()) {
-        return toolError("AFFiNE did not confirm the profile update.", { code: "profile_update_failed" });
+      const data = await gql.request<{
+        updateProfile?: { id?: unknown; name?: unknown; avatarUrl?: unknown } | null;
+      }>(mutation, { input });
+      const updated = data?.updateProfile;
+      if (typeof updated?.id !== "string" || !updated.id.trim()
+        || (name !== undefined && updated.name !== name)
+        || (avatarUrl !== undefined && updated.avatarUrl !== avatarUrl
+          && !(avatarUrl === "" && updated.avatarUrl === null))) {
+        return toolError("AFFiNE did not confirm the requested profile changes.", {
+          code: "profile_update_failed",
+          recoveryGuidance: "Read current_user before retrying because the profile update may have applied.",
+        });
       }
-      return text(data.updateProfile);
+      return text(updated);
     } catch (error: any) {
       return toolError(error, { code: "profile_update_failed" });
     }

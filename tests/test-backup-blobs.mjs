@@ -97,6 +97,39 @@ test("aliases of one content-addressed blob cannot disagree on media type", asyn
   assert.deepEqual(requests, [], "a contradictory bundle must fail before inspecting or uploading any blob");
 });
 
+test("source-scoped restore uploads and verifies identical blob aliases once", async t => {
+  const alias = { ...canonicalBlob, key: "alias.bin" };
+  const { gql, requests, sourceDocIds } = await fixture(t, { scoped: true });
+  const backup = [canonicalBlob, alias];
+  const restored = await restoreBackupBlobs(gql, "target", backup);
+  assert.deepEqual([...restored.keyMap], [[sourceKey, contentKey], [alias.key, contentKey]]);
+  assert.deepEqual(restored.pendingVerification, [sourceKey, alias.key]);
+  assert.equal(requests.filter(request => request.method === "POST").length, 1);
+
+  sourceDocIds.add("target:destination-doc");
+  const before = requests.length;
+  await verifyRestoredBackupBlobs(gql, "target", backup, restored, new Map([
+    [sourceKey, "destination-doc"], [alias.key, "destination-doc"],
+  ]));
+  assert.deepEqual(restored.pendingVerification, []);
+  assert.deepEqual(restored.uploaded.map(entry => entry.status), ["verified", "verified"]);
+  assert.equal(requests.slice(before).filter(({ url }) => url.pathname.includes("/blobs/v1/")).length, 1);
+});
+
+test("verified blob aliases do not hide denied access through a different restored page", async t => {
+  const alias = { ...canonicalBlob, key: "alias.bin" };
+  const { gql, requests, sourceDocIds, deniedDocIds } = await fixture(t, { scoped: true });
+  const backup = [canonicalBlob, alias];
+  const restored = await restoreBackupBlobs(gql, "target", backup);
+  sourceDocIds.add("target:readable-page");
+  deniedDocIds.add("target:revoked-page");
+  await assert.rejects(verifyRestoredBackupBlobs(gql, "target", backup, restored, new Map([
+    [sourceKey, "readable-page"], [alias.key, "revoked-page"],
+  ])), error => error instanceof BackupBlobRestoreFailure && error.failedSourceKey === alias.key);
+  assert.deepEqual(restored.uploaded.map(entry => entry.status), ["verified", "pending_verification"]);
+  assert.equal(requests.filter(({ url }) => url.searchParams.get("docId") === "revoked-page").length, 1);
+});
+
 async function fixture(t, {
   scoped = false,
   uploadResult = contentKey,
@@ -107,6 +140,7 @@ async function fixture(t, {
   const requests = [];
   const stored = new Map([[`source/${sourceKey}`, bytes]]);
   const sourceDocIds = new Set(["source:source-doc"]);
+  const deniedDocIds = new Set();
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://localhost");
     requests.push({ url, method: request.method, auth: request.headers.authorization });
@@ -147,7 +181,12 @@ async function fixture(t, {
       }));
       return;
     }
-    if (scoped && (url.searchParams.get("sourceType") !== "currentDoc" || !sourceDocIds.has(`${workspaceId}:${url.searchParams.get("docId")}`))) {
+    const sourceDoc = `${workspaceId}:${url.searchParams.get("docId")}`;
+    if (scoped && deniedDocIds.has(sourceDoc)) {
+      response.writeHead(403).end();
+      return;
+    }
+    if (scoped && (url.searchParams.get("sourceType") !== "currentDoc" || !sourceDocIds.has(sourceDoc))) {
       response.writeHead(404).end();
       return;
     }
@@ -172,6 +211,7 @@ async function fixture(t, {
     anonymous: new GraphQLClient({ endpoint: `${baseUrl}/graphql`, baseUrl }),
     requests,
     sourceDocIds,
+    deniedDocIds,
     stored,
   };
 }
