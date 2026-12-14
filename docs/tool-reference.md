@@ -299,6 +299,11 @@ re-import. Parsed and applied block counts include nested items. Other import
 losses remain reported; nested list structure alone no longer produces a
 flattening warning.
 
+Markdown import links plain text automatically only when it has a scheme such as
+`https://`, starts with `www.`, or is an email address. File names such as
+`README.md` and bare domains such as `example.com` stay plain text; write
+`https://example.com` or `[example.com](https://example.com)` to link them.
+
 Markdown import and export map LaTeX math to AFFiNE's native equations: a
 `$$...$$` block becomes an equation block and `$...$` becomes an inline
 equation. TeX backslashes such as `\,` are kept as written. Inline `$` follows
