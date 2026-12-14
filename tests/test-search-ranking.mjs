@@ -35,6 +35,21 @@ assert.deepEqual(rank("ws", punctuation, "σ", [0, 1, 2], false).hits.map(hit =>
 assert.deepEqual(rank("ws", punctuation, "ＳＩＥＭ", [0, 1, 2], false).hits.map(hit => hit.index), [0]);
 assert.deepEqual(rank("ws", punctuation, "   ", [0, 1, 2], true).hits, []);
 
+// An approximate latent projection can correlate completely disjoint topics
+// on tiny corpora. Document IDs (and therefore passage order) vary in live runs.
+for (const terms of [
+  ["beta", "alpha", "gamma", "orchids thrive"],
+  ["Official MCP fixture", "Aurora orchids thrive near the quiet window", "Unrelated search fixture", "배포 도구는 야간에 준비됩니다."],
+]) {
+  for (let shift = 0; shift < terms.length; shift++) {
+    const shifted = terms.slice(shift).concat(terms.slice(0, shift));
+    const entries = shifted.map((term, i) => row(term, String(i), "doc-" + i));
+    const expected = entries.findIndex(entry => entry.text.includes("orchids thrive"));
+    const result = rank("ws", entries, "orchids thrive", [expected], true);
+    assert.deepEqual(result.hits.map(hit => hit.index), [expected], "a disconnected topic must never count as a related source");
+  }
+}
+
 const corpus = [
   row("battery pack electricity power storage battery", "exact"),
   row("electricity power storage keeps essential systems running", "semantic"),
