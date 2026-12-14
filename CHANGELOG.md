@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Add bounded workspace audits, portable native backups, local semantic search and import adapters for document and row exports.
+- Add revision-checked text patches, snapshot recovery, keyed database sync and CSV, durable operation receipts, editable Mermaid diagrams and canvas layout.
+- Add indexed and scoped workspace text search, official MCP discovery and reads, guided setup, focused profiles, deployment and caller restrictions, and opt-in protocol 2 lifecycle operations.
+
 ### Fixed
 - Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
 - Protect attachment cells when removing or detaching the last image or attachment block that keeps a file reachable.

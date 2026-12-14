@@ -504,6 +504,33 @@ try {
     "snippet omitted the custom GraphQL path",
   );
 
+  const nativeConfigHome = path.join(TEMP_ROOT, "native-config");
+  const savedNativeKey = "aff_mcp_v1.fixture.synthetic-native-key";
+  writeConfig(nativeConfigHome, {
+    AFFINE_BASE_URL: "https://AFFINE.example.test:443/subpath/",
+    AFFINE_WORKSPACE_ID: "workspace-native",
+    AFFINE_MCP_MODE: "native",
+    AFFINE_NATIVE_MCP_TOKEN: savedNativeKey,
+    SETUP_TOOL_PROFILE: "knowledge",
+  });
+  for (const [overrides, expectedNativeKey] of [
+    [{}, savedNativeKey],
+    [{ AFFINE_BASE_URL: "https://affine.example.test/subpath" }, savedNativeKey],
+    [{ AFFINE_BASE_URL: "https://affine.example.test/other" }, undefined],
+    [{ AFFINE_BASE_URL: "https://other.example.test/subpath" }, undefined],
+    [{ AFFINE_WORKSPACE_ID: "workspace-other" }, undefined],
+    [{ AFFINE_NATIVE_MCP_TOKEN: "" }, ""],
+  ]) {
+    const scopeSnapshot = await runNode([DIST_ENTRY, "snippet", "claude", "--env"], cleanEnvironment({
+      XDG_CONFIG_HOME: nativeConfigHome, ...overrides,
+    }));
+    expect(scopeSnapshot.code === 0, "could not inspect the native credential scope");
+    const { env } = JSON.parse(scopeSnapshot.stdout).mcpServers.affine;
+    expect(env.AFFINE_MCP_MODE === "native" && env.AFFINE_TOOL_PROFILE === "knowledge", "snippet omitted saved mode/profile");
+    expect(env.AFFINE_NATIVE_MCP_TOKEN === expectedNativeKey,
+      "saved native credential did not follow its canonical endpoint and workspace scope");
+  }
+
   const unsafeShellCharacters = "session=$(printf SUBSTITUTED); tick=`printf BACKTICK`; quote='; line\nbreak\rreturn";
   const shellSnippetEnv = cleanEnvironment({
     XDG_CONFIG_HOME: noConfigHome,
@@ -528,6 +555,10 @@ try {
     "affine",
     "--env",
     `AFFINE_BASE_URL=${baseUrl}`,
+    "--env",
+    "AFFINE_MCP_MODE=extended",
+    "--env",
+    "AFFINE_TOOL_PROFILE=full",
     "--env",
     "AFFINE_EMAIL=snippet@example.test",
     "--env",
@@ -970,6 +1001,7 @@ try {
       "environment-only doctor",
       "HTTP exposure diagnostics",
       "snippet propagation",
+      "canonical native credential scope and explicit token override",
       "POSIX-safe Codex snippet quoting",
       "login and logout setting preservation",
       "stdin cookie authentication",

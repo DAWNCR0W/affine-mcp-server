@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type express from "express";
 import type { NextFunction, Request, Response } from "express";
 
+import { recordVerifiedCaller } from "./callerPolicy.js";
 import type { ServerConfig } from "./config.js";
 import type { OAuthConfig } from "./oauth.js";
 import {
@@ -139,6 +140,7 @@ export function createHttpAuthState(
             );
             return;
           }
+          recordVerifiedCaller(req, authInfo.subject);
           next();
         })
         .catch((error) => {

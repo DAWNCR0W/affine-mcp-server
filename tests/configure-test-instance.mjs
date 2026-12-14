@@ -1,14 +1,24 @@
 #!/usr/bin/env node
 
 import { isDeepStrictEqual } from 'node:util';
-import './require-destructive-test-safety.mjs';
+import { destructiveTestTarget, testRunId } from './require-destructive-test-safety.mjs';
 import { acquireCredentials } from './acquire-credentials.mjs';
+import { resolveIsolatedComposeGateway } from './compose-gateway.mjs';
 
-const baseUrl = process.env.AFFINE_BASE_URL;
+const checkGatewayOnly = process.argv[2] === '--is-compose-gateway';
+const enableCopilot = process.env.AFFINE_E2E_OFFICIAL_MCP === '1';
+const gateway = (checkGatewayOnly || enableCopilot) && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
+if (checkGatewayOnly) process.exit(gateway ? 0 : 1);
+
+if (enableCopilot && !gateway) {
+  throw new Error('The official MCP test can only enable Copilot on its isolated Compose gateway');
+}
+
+const baseUrl = destructiveTestTarget.target;
 const email = process.env.AFFINE_ADMIN_EMAIL;
 const password = process.env.AFFINE_ADMIN_PASSWORD;
 
-if (!baseUrl || !email || !password) {
+if (!process.env.AFFINE_BASE_URL || !email || !password) {
   throw new Error(
     'AFFINE_BASE_URL, AFFINE_ADMIN_EMAIL, and AFFINE_ADMIN_PASSWORD are required'
   );
@@ -42,6 +52,14 @@ const auth = appConfig?.auth;
 const updates = [{ module: 'throttle', key: 'enabled', value: false }];
 if (typeof appConfig?.throttle?.enabled !== 'boolean') {
   throw new Error('AFFiNE did not expose the expected throttle configuration');
+}
+
+if (enableCopilot) {
+  if (typeof appConfig?.copilot?.enabled === 'boolean') {
+    updates.push({ module: 'copilot', key: 'enabled', value: true });
+  } else {
+    console.log('[test-instance] This AFFiNE build does not expose the Copilot feature flag');
+  }
 }
 
 if (Number.isFinite(auth?.newAccountActionDelay)) {

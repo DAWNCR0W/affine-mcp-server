@@ -46,6 +46,7 @@ services:
       AFFINE_CONFIG_PATH: /root/.affine/config
       DATABASE_URL: postgresql://${DB_USERNAME:-affine}:${DB_PASSWORD}@postgres:5432/${DB_DATABASE:-affine}
       REDIS_SERVER_HOST: redis
+      AFFINE_ENV: ${AFFINE_E2E_NAMESPACE:-production}
       AFFINE_SERVER_HOST: 0.0.0.0
       AFFINE_SERVER_PORT: 3010
     volumes:

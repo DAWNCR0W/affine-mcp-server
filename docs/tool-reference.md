@@ -19,7 +19,7 @@ the primary code. SDK-level input or schema validation can remain a native
 protocol error. Use the returned fields to decide whether to inspect, correct,
 or retry an operation; do not infer success from human-readable error text.
 
-Realtime tools select legacy joins for AFFiNE 0.27.4 and document batch joins for 0.27.5-beta.3 and stable 0.27.5+ (beta.2 is unsupported). Batch sync defaults to protocol 1; lifecycle-activated workspaces require an explicit protocol-2 override for reads, and selecting protocol 2 rejects every mutating tool, including deletion, with `sync_protocol_unsupported`. See [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility) for overrides, version rejection, and lifecycle diagnostics.
+Realtime tools select legacy joins for AFFiNE 0.27.4 and document batch joins for 0.27.5-beta.3 and stable 0.27.5+ (beta.2 is unsupported). Batch sync defaults to protocol 1; lifecycle-activated workspaces require an explicit protocol-2 override for reads, and [protocol 2 writes](protocol2.md) require a separate opt-in and a verified server version. See [WebSocket compatibility](configuration-and-deployment.md#websocket-compatibility) for overrides, version rejection, and lifecycle diagnostics.
 
 ## Workspace
 
@@ -689,3 +689,34 @@ read back the map after a batch. See [concurrent writes](configuration-and-deplo
 A failed push may have an uncertain outcome,
 so inspect the document before retrying creation. Existing malformed or shared
 node ownership is rejected before persistence.
+
+## Additional workflows
+
+For [workspace audits](workspace-audit.md), [semantic search](semantic-search.md), [native backups](workspace-backup.md) and external imports, start with the selection and size limits. Import guides cover [record providers](integration-rows.md) and [document providers](integration-documents.md).
+
+See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [Mermaid](mermaid.md), [canvas layout](diagrams.md), [snapshot recovery](snapshots.md) and [operation receipt](operations.md) guides.
+
+| Tool | Purpose | Notes |
+| --- | --- | --- |
+| `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
+| `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
+| `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
+| `search_workspace` | Search indexed content or selected documents | Includes snippets, source locations and deep links |
+| `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
+| `patch_doc_markdown` | Update individual native text blocks | Requires the preview revision |
+| `replace_section` | Update text under a heading | Retains native blocks and checks structure |
+| `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
+| `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates before applying |
+| `import_database_csv` | Sync CSV rows by a key column | Preview is the default |
+| `export_database_csv` | Export selected database columns | Returns CSV and row count |
+| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
+| `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
+| `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
+| `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Requires revision and confirmation to apply |
+| `get_operation_status` | Check a durable write receipt | Requires local storage and the same caller identity |
+| `semantic_search` | Rank passages from selected documents | Local corpus model by default. Optional loopback Ollama embeddings |
+| `audit_workspace` | Audit document links and duplicates | Read-only diagnosis with a bounded cleanup plan |
+| `backup_workspace` | Export selected native documents with Markdown and blobs | Returns a portable bundle and digest |
+| `validate_workspace_backup` | Check an inline backup without restoring it | Verifies the manifest and its contents |
+| `restore_workspace_backup` | Restore native pages into a target workspace | Creates new documents after preview and confirmation |
+| `prepare_external_import` | Normalize external exports into Markdown or keyed records | Local conversion only. Inspect warnings before writing |

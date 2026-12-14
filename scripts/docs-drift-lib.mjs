@@ -41,6 +41,7 @@ export function extractDocumentedRuntimeVariables(markdown) {
 export function extractRuntimeConfigVariables(sourceTexts) {
   const variables = [];
   const accessPatterns = [
+    /\breadList\(\s*env,\s*["']([A-Z][A-Z0-9_]+)["']/g,
     /\bprocess\.env\.([A-Z][A-Z0-9_]+)/g,
     /\bprocess\.env\[\s*["']([A-Z][A-Z0-9_]+)["']\s*\]/g,
     /\benv\.([A-Z][A-Z0-9_]+)/g,

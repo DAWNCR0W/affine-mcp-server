@@ -184,12 +184,22 @@ the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-br
 | MCP clients | Claude Code, Claude Desktop, Codex CLI, Cursor, and other clients that support stdio or Streamable HTTP |
 
 Realtime sync uses legacy joins on AFFiNE 0.27.4 and batch joins starting with
-0.27.5-beta.3. CI runs the end-to-end suite against the AFFiNE `stable` image
+0.27.5-beta.3. CI runs the end-to-end suite against the pinned AFFiNE `0.27.4` image
 and `0.27.5-beta.6` and records the resolved versions. Lifecycle-enabled
-workspaces require the protocol-2 override for reads. Selecting protocol 2
-rejects MCP writes before they run. [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
+workspaces require the protocol-2 override. Writes require a separate
+[explicit opt-in on verified servers](docs/protocol2.md). [Realtime compatibility and overrides](docs/configuration-and-deployment.md#websocket-compatibility)
 
 ## Tool Surface
+
+For ongoing workspace maintenance, [audit broken references and duplicate pages](docs/workspace-audit.md), [rank matching passages locally](docs/semantic-search.md), or [back up and restore selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. The bundle contains private document data, so store it with the same protections as the originals.
+
+Use `prepare_external_import` with [document exports](docs/integration-documents.md) from Obsidian, Notion, Google Docs or Confluence, or [record exports](docs/integration-rows.md) from GitHub, Sheets, Jira or Notion. It converts caller-provided data locally. Review the warnings and preview the destination changes before writing.
+
+For repeated writes, enable [operation receipts](docs/operations.md). Use a new operation ID for each intended write and check the original receipt after an interrupted request. [Temporary snapshots](docs/snapshots.md) support an explicit, revision-checked revert within a running server.
+
+- [Patch selected text blocks](docs/markdown-patch.md) without replacing the surrounding page.
+- [Sync a database by external key](docs/database-sync.md) from records or CSV. Review changes before applying them.
+- [Create editable diagrams and arrange existing elements](docs/diagrams.md) with [supported Mermaid syntax](docs/mermaid.md).
 
 | Workflow | What you can do |
 | --- | --- |
@@ -219,6 +229,8 @@ images. Markdown cannot restore attachment blocks or their metadata from links.
 | `compact` | Full permissions with five single-item tools hidden in favor of batch calls. |
 
 For clients with a small context window, start with `AFFINE_TOOL_PROFILE=core`.
+For a smaller tool list, use `affine-mcp setup` and choose `essentials`, `knowledge`, `project`, `canvas`, `automation`, or `migration`. See [guided setup](docs/setup.md). [Workspace search](docs/workspace-search.md) works with an index or an explicit list of documents. [Official MCP integration](docs/native-mcp.md) uses a separate workspace key. [Access policies](docs/access-policy.md) restrict what each server can expose.
+
 Use `read_only` for inspection and export. The `compact` profile keeps write access.
 
 Set `AFFINE_TOOL_PROFILE` and limit individual operations further with

@@ -734,6 +734,159 @@ async function requiresBlobSource(response: Response): Promise<boolean> {
   }
 }
 
+/** Read from AFFiNE's blob endpoint with the caller's connection credentials. */
+export async function openWorkspaceBlob(
+  gql: GraphQLClient,
+  workspaceId: string,
+  key: string,
+  docId: string | undefined,
+  signal: AbortSignal,
+  requireAuth = false,
+): Promise<Response> {
+  const { headers, bearer, cookie } = await getBlobConnectionAuth(gql, signal);
+  if (requireAuth && !bearer && !cookie) {
+    throw new ToolFailure("Workspace backup requires authentication.", "auth_required");
+  }
+  const workspacePath = `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs`;
+  let url = new URL(`${workspacePath}/${encodeURIComponent(key)}`);
+  let response = await fetch(url, { headers, redirect: "manual", signal });
+  if (await requiresBlobSource(response)) {
+    cancelResponseBody(response);
+    if (!docId) {
+      throw new ToolFailure(
+        "This AFFiNE server requires the document that references the blob.",
+        "blob_source_required",
+        "Pass docId for a document you can read that contains the image or attachment.",
+      );
+    }
+    url = new URL(`${workspacePath}/v1/${encodeURIComponent(key)}`);
+    url.searchParams.set("sourceType", "currentDoc");
+    url.searchParams.set("docId", docId);
+    response = await fetch(url, { headers, redirect: "manual", signal });
+  }
+  const location = response.status >= 300 && response.status < 400
+    ? response.headers.get("location")
+    : null;
+  if (!location) return response;
+  cancelResponseBody(response);
+  let target: URL;
+  try {
+    target = new URL(location, url);
+  } catch {
+    throw new Error("Blob download returned an invalid storage redirect.");
+  }
+  validateBlobRedirect(target, url);
+  return fetch(target, {
+    headers: target.origin === url.origin ? headers : {},
+    redirect: "error",
+    signal,
+  });
+}
+
+async function getBlobConnectionAuth(gql: GraphQLClient, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  try {
+    return await Promise.race([
+      gql.getConnectionAuth(),
+      new Promise<never>((_resolve, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+async function postBlobUpload(
+  connection: Awaited<ReturnType<GraphQLClient["getConnectionAuth"]>>,
+  workspaceId: string,
+  file: { body: Buffer | Readable; filename: string; contentType: string; size?: number },
+  maxResponseBytes: number,
+  signal: AbortSignal,
+): Promise<string | null> {
+  signal.throwIfAborted();
+  const form = new FormData();
+  form.append("operations", JSON.stringify({
+    query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
+      setBlob(workspaceId: $workspaceId, blob: $blob)
+    }`,
+    variables: { workspaceId, blob: null },
+  }));
+  form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
+  form.append("0", file.body, {
+    filename: file.filename,
+    contentType: file.contentType,
+    knownLength: file.size,
+  });
+
+  const response = await fetch(connection.endpoint, {
+    method: "POST",
+    headers: buildMultipartHeaders(connection.headers, form.getHeaders()),
+    body: form as any,
+    redirect: "manual",
+    signal,
+  });
+  try {
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error(`Blob upload returned an HTTP ${response.status} redirect. Check AFFINE_BASE_URL and AFFINE_GRAPHQL_PATH.`);
+    }
+    const responseBody = await readLimitedResponseBody(response, maxResponseBytes, "Blob upload response");
+    let result: BlobUploadGraphQLResponse;
+    try {
+      result = parseUploadResponse(responseBody);
+    } catch (error) {
+      if (!response.ok) throw new Error(`Blob upload failed with HTTP ${response.status}.`);
+      throw error;
+    }
+
+    const graphQLError = firstGraphQLError(result);
+    if (!response.ok) {
+      const detail = graphQLError ? `: ${graphQLError}` : "";
+      throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
+    }
+    const blobKey = result.data?.setBlob;
+    if (graphQLError) {
+      if (graphQLError === "Blob key mismatch" && result.errors?.length === 1
+        && blobKey == null && (!(file.body instanceof Readable) || file.body.readableEnded)) {
+        return null;
+      }
+      throw new Error(graphQLError);
+    }
+    if (typeof blobKey !== "string" || !blobKey.trim()) {
+      throw new Error("Upload succeeded but no blob key was returned.");
+    }
+    return blobKey;
+  } finally {
+    cancelResponseBody(response);
+  }
+}
+
+/** Upload only a bounded, in-memory file. The caller supplies its content-addressed name. */
+export async function uploadWorkspaceBlobBuffer(
+  gql: GraphQLClient,
+  workspaceId: string,
+  bytes: Buffer,
+  key: string,
+  contentType: string,
+  signal: AbortSignal,
+): Promise<string> {
+  assertWithinDecodedLimit(bytes.length, DEFAULT_MAX_DECODED_BYTES);
+  const connection = await getBlobConnectionAuth(gql, signal);
+  if (!connection.bearer && !connection.cookie) {
+    throw new ToolFailure("Workspace backup requires authentication.", "auth_required");
+  }
+  const returned = await postBlobUpload(connection, workspaceId, {
+    body: bytes,
+    filename: validateMultipartMetadata(key, "filename"),
+    contentType: validateMultipartMetadata(contentType, "contentType"),
+    size: bytes.length,
+  }, DEFAULT_MAX_RESPONSE_BYTES, signal);
+  if (returned === null) throw new Error("Blob key mismatch");
+  return returned;
+}
+
 export function registerBlobTools(
   server: McpServer,
   gql: GraphQLClient,
@@ -780,10 +933,6 @@ export function registerBlobTools(
       const target = outputPath === undefined
         ? undefined
         : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
-      let url = new URL(
-        `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/${encodeURIComponent(key)}`,
-      );
-
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), GET_BLOB_TIMEOUT_MS);
       let response: Response | undefined;
@@ -794,44 +943,7 @@ export function registerBlobTools(
             if (await lstat(target.path).catch(() => null)) throw blobOutputExists(target.path);
           }, controller.signal);
         }
-        // Bound authentication too. A late auth resolution must not start a request.
-        const { headers } = await Promise.race([
-          gql.getConnectionAuth(),
-          new Promise<never>((_resolve, reject) => {
-            controller.signal.addEventListener("abort", () => reject(new Error("Blob download timed out.")), { once: true });
-          }),
-        ]);
-        response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
-        if (await requiresBlobSource(response)) {
-          if (!docId) {
-            throw new ToolFailure(
-              "This AFFiNE server requires the document that references the blob.",
-              "blob_source_required",
-              "Pass docId for a document you can read that contains the image or attachment.",
-            );
-          }
-          url = new URL(
-            `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs/v1/${encodeURIComponent(key)}`,
-          );
-          url.searchParams.set("sourceType", "currentDoc");
-          url.searchParams.set("docId", docId);
-          response = await fetch(url, { headers, redirect: "manual", signal: controller.signal });
-        }
-        // AFFiNE Cloud redirects to a pre-signed storage URL. Follow one hop and
-        // send credentials only when the redirect stays on the AFFiNE origin.
-        const location = response.status >= 300 && response.status < 400
-          ? response.headers.get("location")
-          : null;
-        if (location) {
-          cancelResponseBody(response);
-          const target = new URL(location, url);
-          validateBlobRedirect(target, url);
-          response = await fetch(target, {
-            headers: target.origin === url.origin ? headers : {},
-            redirect: "error",
-            signal: controller.signal,
-          });
-        }
+        response = await openWorkspaceBlob(gql, workspaceId, key, docId, controller.signal);
         if (response.status === 404) {
           cancelResponseBody(response);
           throw new ToolFailure(
@@ -965,74 +1077,18 @@ export function registerBlobTools(
         "contentType",
       );
       controller.signal.throwIfAborted();
-      const { endpoint, headers } = await Promise.race([
-        gql.getConnectionAuth(),
-        new Promise<never>((_resolve, reject) => {
-          controller.signal.addEventListener("abort", () => reject(new BlobUploadTimeoutError(uploadConfig.timeoutMs)), { once: true });
-        }),
-      ]);
+      const connection = await getBlobConnectionAuth(gql, controller.signal);
 
       const upload = async (filename: string, firstFileHash?: Hash): Promise<string | null> => {
-        controller.signal.throwIfAborted();
-        const form = new FormData();
-        form.append("operations", JSON.stringify({
-          query: `mutation SetBlob($workspaceId: String!, $blob: Upload!) {
-            setBlob(workspaceId: $workspaceId, blob: $blob)
-          }`,
-          variables: { workspaceId, blob: null },
-        }));
-        form.append("map", JSON.stringify({ "0": ["variables.blob"] }));
         // Bound file reads to the length checked on the open descriptor.
         const fileBody = file?.size ? createUploadFileStream(file, firstFileHash) : undefined;
-        form.append("0", fileBody ?? payload ?? Buffer.alloc(0), {
-          filename,
-          contentType: mime,
-          knownLength: file?.size,
-        });
-
         try {
-          const response = await fetch(endpoint, {
-            method: "POST",
-            headers: buildMultipartHeaders(headers, form.getHeaders()),
-            body: form as any,
-            redirect: "manual",
-            signal: controller.signal,
-          });
-          const responseBody = await readLimitedResponseBody(
-            response,
-            uploadConfig.maxResponseBytes,
-            "Blob upload response",
-          );
-          if (response.status >= 300 && response.status < 400) {
-            throw new Error(`Blob upload returned an HTTP ${response.status} redirect. Check AFFINE_BASE_URL and AFFINE_GRAPHQL_PATH.`);
-          }
-          let result: BlobUploadGraphQLResponse;
-          try {
-            result = parseUploadResponse(responseBody);
-          } catch (error) {
-            if (!response.ok) {
-              throw new Error(`Blob upload failed with HTTP ${response.status}.`);
-            }
-            throw error;
-          }
-
-          const graphQLError = firstGraphQLError(result);
-          if (!response.ok) {
-            const detail = graphQLError ? `: ${graphQLError}` : "";
-            throw new Error(`Blob upload failed with HTTP ${response.status}${detail}`);
-          }
-          const blobKey = result.data?.setBlob;
-          if (graphQLError) {
-            if (graphQLError === "Blob key mismatch" && result.errors?.length === 1
-              && blobKey == null && (!fileBody || fileBody.readableEnded)) {
-              return null;
-            }
-            throw new Error(graphQLError);
-          }
-          if (typeof blobKey !== "string" || !blobKey.trim()) {
-            throw new Error("Upload succeeded but no blob key was returned.");
-          }
-          return blobKey;
+          return await postBlobUpload(connection, workspaceId, {
+            body: fileBody ?? payload ?? Buffer.alloc(0),
+            filename,
+            contentType: mime,
+            size: file?.size,
+          }, uploadConfig.maxResponseBytes, controller.signal);
         } finally {
           fileBody?.destroy();
         }

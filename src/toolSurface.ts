@@ -1,3 +1,8 @@
+import type { ServerConfig } from "./config.js";
+import { createAccessPolicy } from "./accessPolicy.js";
+import { nativeMode } from "./nativeMcp.js";
+import { createToolFilterEnvironment } from "./oauthServicePolicy.js";
+
 export const ALL_TOOLS = [
   "add_database_column",
   "add_database_row",
@@ -14,6 +19,9 @@ export const ALL_TOOLS = [
   "append_block",
   "append_markdown",
   "append_semantic_section",
+  "audit_workspace",
+  "auto_layout_canvas",
+  "backup_workspace",
   "cleanup_blobs",
   "clear_doc_property",
   "compose_database_from_intent",
@@ -22,6 +30,7 @@ export const ALL_TOOLS = [
   "create_custom_property",
   "create_doc",
   "create_doc_from_markdown",
+  "create_doc_snapshot",
   "create_folder",
   "create_mindmap",
   "create_semantic_page",
@@ -45,6 +54,7 @@ export const ALL_TOOLS = [
   "delete_tag",
   "delete_workspace",
   "edit_block_text",
+  "export_database_csv",
   "export_doc_markdown",
   "export_with_fidelity_report",
   "find_blocks",
@@ -58,8 +68,10 @@ export const ALL_TOOLS = [
   "get_edgeless_canvas",
   "get_folder_icon",
   "get_mindmap",
+  "get_operation_status",
   "get_orphan_docs",
   "get_workspace",
+  "import_database_csv",
   "insert_table_column",
   "inspect_template_structure",
   "instantiate_template_native",
@@ -76,9 +88,16 @@ export const ALL_TOOLS = [
   "list_tags",
   "list_workspace_tree",
   "list_workspaces",
+  "mermaid_to_canvas",
   "move_block",
   "move_doc",
   "move_organize_node",
+  "native_capabilities",
+  "native_read_document",
+  "native_search",
+  "patch_doc_markdown",
+  "prepare_external_import",
+  "preview_doc_changes",
   "publish_doc",
   "read_all_notifications",
   "read_database_cells",
@@ -89,10 +108,15 @@ export const ALL_TOOLS = [
   "rename_folder",
   "reparent_mindmap_node",
   "replace_doc_with_markdown",
+  "replace_section",
   "resolve_comment",
   "restore_doc",
+  "restore_workspace_backup",
+  "revert_doc_snapshot",
   "revoke_doc",
   "search_docs",
+  "search_workspace",
+  "semantic_search",
   "set_doc_journal",
   "set_doc_property",
   "set_mindmap_layout",
@@ -123,10 +147,13 @@ export const ALL_TOOLS = [
   "update_table_column_widths",
   "update_workspace",
   "upload_blob",
+  "upsert_database_rows",
+  "validate_workspace_backup",
+  "verify_doc_changes",
 ] as const;
 
 export type ToolName = typeof ALL_TOOLS[number];
-export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring";
+export type ToolProfile = "full" | "compact" | "read_only" | "core" | "authoring" | keyof typeof FOCUSED_PROFILES;
 type ToolAnnotations = {
   readOnlyHint: boolean;
   destructiveHint: boolean;
@@ -259,6 +286,28 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
   update_workspace: ["workspaces", "workspaces.write", "admin", "write"],
   upload_blob: ["blobs", "blobs.write", "write"],
   get_blob: ["blobs", "blobs.read", "read"],
+  native_capabilities: ["native", "read"],
+  native_read_document: ["native", "docs", "docs.read", "read"],
+  native_search: ["native", "docs", "docs.read", "read"],
+  search_workspace: ["docs", "docs.read", "read"],
+  preview_doc_changes: ["docs", "docs.read", "read"],
+  patch_doc_markdown: ["docs", "docs.write", "write"],
+  replace_section: ["docs", "docs.write", "write"],
+  verify_doc_changes: ["docs", "docs.read", "read"],
+  upsert_database_rows: ["docs.database", "docs", "docs.write", "write"],
+  import_database_csv: ["docs.database", "docs", "docs.write", "write"],
+  export_database_csv: ["docs.database", "docs", "docs.read", "read"],
+  mermaid_to_canvas: ["docs.edgeless", "docs.surface", "docs", "docs.write", "write"],
+  auto_layout_canvas: ["docs.edgeless", "docs.surface", "docs", "docs.write", "write"],
+  create_doc_snapshot: ["docs", "docs.read", "read"],
+  revert_doc_snapshot: ["docs", "docs.write", "write", "destructive"],
+  get_operation_status: ["operations", "read"],
+  semantic_search: ["docs", "docs.read", "read"],
+  audit_workspace: ["docs", "docs.read", "read"],
+  backup_workspace: ["portability", "docs", "docs.read", "read"],
+  validate_workspace_backup: ["portability", "read"],
+  restore_workspace_backup: ["portability", "docs", "docs.write", "write"],
+  prepare_external_import: ["portability", "read"],
 };
 
 const READ_ONLY_TOOLS = new Set<ToolName>([
@@ -298,6 +347,20 @@ const READ_ONLY_TOOLS = new Set<ToolName>([
   "read_doc",
   "search_docs",
   "sign_in",
+  "native_capabilities",
+  "native_read_document",
+  "native_search",
+  "search_workspace",
+  "preview_doc_changes",
+  "verify_doc_changes",
+  "export_database_csv",
+  "create_doc_snapshot",
+  "get_operation_status",
+  "semantic_search",
+  "audit_workspace",
+  "backup_workspace",
+  "validate_workspace_backup",
+  "prepare_external_import",
 ]);
 
 const CORE_TOOLS = new Set<ToolName>([
@@ -365,7 +428,59 @@ const IDEMPOTENT_WRITE_TOOLS = new Set<ToolName>([
   "trash_doc",
 ]);
 
-const KNOWN_PROFILES = new Set<ToolProfile>(["full", "compact", "read_only", "core", "authoring"]);
+const FOCUSED_PROFILES = {
+  essentials: [
+    "get_capabilities", "list_docs", "search_workspace", "search_docs",
+    "read_doc", "get_doc_revision", "create_doc_from_markdown", "append_markdown",
+    "find_blocks", "update_blocks", "export_doc_markdown", "preview_doc_changes",
+    "patch_doc_markdown", "verify_doc_changes", "get_operation_status",
+  ],
+  knowledge: [
+    "get_capabilities", "list_docs", "search_workspace", "search_docs",
+    "read_doc", "find_blocks", "get_doc_revision", "read_database_cells",
+    "get_edgeless_canvas", "export_doc_markdown", "list_comments", "native_capabilities",
+    "native_read_document", "native_search", "verify_doc_changes", "semantic_search",
+    "audit_workspace",
+  ],
+  project: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "find_blocks", "get_doc_revision", "compose_database_from_intent", "read_database_cells",
+    "read_database_columns", "add_database_rows", "update_database_rows", "add_database_column",
+    "add_database_view", "update_database_view", "list_tags", "add_tag_to_doc",
+    "list_comments", "create_comment", "upsert_database_rows", "import_database_csv",
+    "export_database_csv", "get_operation_status", "prepare_external_import",
+  ],
+  canvas: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "get_doc_revision", "create_doc", "get_edgeless_canvas", "list_surface_elements",
+    "add_surface_elements", "update_surface_elements", "update_frame_children", "get_mindmap",
+    "create_mindmap", "add_mindmap_node", "update_mindmap_node", "reparent_mindmap_node",
+    "set_mindmap_layout", "set_mindmap_style", "set_mindmap_lock", "mermaid_to_canvas",
+    "auto_layout_canvas", "get_operation_status",
+  ],
+  automation: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "find_blocks", "get_doc_revision", "create_doc_from_markdown", "append_markdown",
+    "update_blocks", "export_doc_markdown", "compose_database_from_intent", "read_database_cells",
+    "read_database_columns", "add_database_rows", "update_database_rows", "preview_doc_changes",
+    "patch_doc_markdown", "replace_section", "verify_doc_changes", "upsert_database_rows",
+    "import_database_csv", "export_database_csv", "get_operation_status", "create_doc_snapshot",
+    "revert_doc_snapshot", "prepare_external_import", "audit_workspace", "semantic_search",
+  ],
+  migration: [
+    "get_capabilities", "list_docs", "search_workspace", "read_doc",
+    "get_doc_revision", "create_doc_from_markdown", "export_with_fidelity_report", "analyze_doc_fidelity",
+    "export_doc_markdown", "get_blob", "upload_blob", "list_workspace_tree",
+    "import_database_csv", "export_database_csv", "upsert_database_rows", "get_operation_status",
+    "prepare_external_import", "audit_workspace", "backup_workspace", "validate_workspace_backup",
+    "restore_workspace_backup",
+  ],
+} as const satisfies Record<string, readonly ToolName[]>;
+
+const KNOWN_PROFILES = new Set<ToolProfile>([
+  "full", "compact", "read_only", "core", "authoring",
+  ...Object.keys(FOCUSED_PROFILES) as (keyof typeof FOCUSED_PROFILES)[],
+]);
 const KNOWN_TOOLS = new Set<string>(ALL_TOOLS);
 const KNOWN_GROUPS = new Set<string>(Object.values(TOOL_GROUPS).flat());
 
@@ -417,6 +532,9 @@ function profileAllowsTool(profile: ToolProfile, toolName: ToolName): boolean {
   }
   if (profile === "core") {
     return CORE_TOOLS.has(toolName);
+  }
+  if (profile !== "authoring") {
+    return (FOCUSED_PROFILES[profile] as readonly ToolName[]).includes(toolName);
   }
   const groups = TOOL_GROUPS[toolName];
   return !groups.some(group => AUTHORING_EXCLUDED_GROUPS.has(group));
@@ -483,6 +601,29 @@ export function createToolFilter(env: NodeJS.ProcessEnv = process.env) {
     enabledWriteTools,
     totalToolCount: ALL_TOOLS.length,
     isEnabled,
+  };
+}
+
+/** Apply deployment limits once, then intersect the result with each verified caller. */
+export function createEffectiveToolFilter(config: ServerConfig, env: NodeJS.ProcessEnv = process.env) {
+  const mode = config.mcpMode ?? nativeMode(env);
+  const environment = createToolFilterEnvironment(config.authMode, {
+    ...env, AFFINE_TOOL_PROFILE: env.AFFINE_TOOL_PROFILE?.trim() || config.toolProfile,
+  });
+  const filter = createToolFilter(environment);
+  const accessPolicy = createAccessPolicy(env, config.defaultWorkspaceId);
+  function isEnabled(name: string) {
+    if (!filter.isEnabled(name) || !accessPolicy.isVisible(name)) return false;
+    const native = TOOL_GROUPS[name as ToolName].includes("native");
+    return mode === "hybrid" || native === (mode === "native");
+  }
+  const enabledTools = filter.enabledTools.filter(isEnabled);
+  if (mode === "native" && !enabledTools.length) {
+    throw new Error("No official tools enabled. Select the knowledge profile and check the access policy.");
+  }
+  return {
+    ...filter, mode, accessPolicy, isEnabled, enabledTools,
+    enabledWriteTools: filter.enabledWriteTools.filter(isEnabled),
   };
 }
 

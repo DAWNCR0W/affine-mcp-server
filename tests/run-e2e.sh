@@ -6,9 +6,13 @@
 #   3. Build the MCP server
 #   4. Run the manifest-defined release integration suite
 #   5. Run Playwright UI verification (all scenarios)
-#   6. Tear down Docker (on exit)
+#   6. Exercise lifecycle writes on pinned protocol 2 AFFiNE builds
+#   7. Tear down Docker (on exit)
 #
 set -euo pipefail
+
+# Only the explicit lifecycle invocation may activate protocol 2 on the stack.
+unset AFFINE_E2E_PROTOCOL_2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -21,7 +25,7 @@ find_free_port() {
 
 # --- Configuration ---
 export PORT="${PORT:-$(find_free_port)}"
-export AFFINE_BASE_URL="${AFFINE_BASE_URL:-http://localhost:${PORT}}"
+export AFFINE_BASE_URL="${AFFINE_BASE_URL:-http://127.0.0.1:${PORT}}"
 export AFFINE_HEALTH_MAX_RETRIES="${AFFINE_HEALTH_MAX_RETRIES:-90}"
 export AFFINE_HEALTH_INTERVAL_MS="${AFFINE_HEALTH_INTERVAL_MS:-5000}"
 export AFFINE_HEALTH_REQUEST_TIMEOUT_MS="${AFFINE_HEALTH_REQUEST_TIMEOUT_MS:-3000}"
@@ -52,6 +56,13 @@ trap cleanup_test_files EXIT
 echo "=== Generating test credentials ==="
 # shellcheck source=tests/generate-test-env.sh
 . "$SCRIPT_DIR/generate-test-env.sh"
+
+# AFFiNE accepts the date-based version sent by its own canary web app only
+# in the dev namespace. This is separate from NODE_ENV and deployment type.
+export AFFINE_E2E_NAMESPACE=production
+if [[ "$AFFINE_REVISION" == "2026.12.12-canary.905" ]]; then
+  export AFFINE_E2E_NAMESPACE=dev
+fi
 
 compose() {
   docker compose --env-file "$AFFINE_TEST_ENV_FILE" -p "$COMPOSE_PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
@@ -313,6 +324,15 @@ if (/^\d+\.\d+\.\d+(-[\w.-]+)?$/.test(revision) && compatibility?.split('+')[0] 
 }
 JS
 
+# Native MCP needs the Copilot feature flag. Allow the setup helper to enable
+# it only on the per-run Compose instance, using no provider credentials.
+if node "$SCRIPT_DIR/configure-test-instance.mjs" --is-compose-gateway; then
+  # A caller's environment cannot opt a different instance in.
+  export AFFINE_E2E_OFFICIAL_MCP=1
+else
+  unset AFFINE_E2E_OFFICIAL_MCP
+fi
+
 # Repeated test logins must not exhaust the disposable backend's rate limit.
 echo "=== Configuring isolated AFFiNE test instance ==="
 node "$SCRIPT_DIR/configure-test-instance.mjs"
@@ -322,6 +342,33 @@ echo ""
 echo "=== Building MCP server ==="
 cd "$PROJECT_DIR"
 npm run build
+
+# Lifecycle activation applies to the whole database. CI uses a separate,
+# disposable Compose stack. Local and canary runs exercise both phases.
+case "${AFFINE_E2E_PHASE:-all}" in
+  lifecycle)
+    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" != 1 || "$AFFINE_REVISION" != "0.27.5-beta.6" ]]; then
+      echo "Lifecycle verification requires the isolated beta test stack." >&2
+      exit 1
+    fi
+    AFFINE_E2E_PROTOCOL_2=1 node "$SCRIPT_DIR/test-official-live.mjs"
+    exit 0
+    ;;
+  extended)
+    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" != 1 ]]; then
+      echo "Extended verification requires an isolated Compose project." >&2
+      exit 1
+    fi
+    ensure_affine_ui_ready
+    node "$SCRIPT_DIR/test-database-schema.mjs"
+    node "$SCRIPT_DIR/test-database-ui-rows.mjs"
+    node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive
+    AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE=true node "$PROJECT_DIR/test-comprehensive.mjs"
+    exit 0
+    ;;
+  standard|all) ;;
+  *) echo "Unknown E2E test phase." >&2; exit 1 ;;
+esac
 
 # --- Step 4: Run the manifest-defined release integration suite ---
 echo ""
@@ -333,6 +380,17 @@ echo ""
 echo "=== Running Playwright UI verification ==="
 ensure_affine_ui_ready
 npx playwright test --config "$SCRIPT_DIR/playwright/playwright.config.ts"
+
+# AFFiNE's activation is instance-wide. Run only after all legacy writers
+# (including browser tests) have finished and only on the isolated stack.
+case "$AFFINE_REVISION" in
+  0.27.5-beta.6|2026.12.12-canary.905)
+    if [[ "${AFFINE_E2E_PHASE:-all}" == all && "${AFFINE_E2E_OFFICIAL_MCP:-0}" == "1" ]]; then
+      echo "=== Verifying protocol 2 workspace lifecycle writes ==="
+      AFFINE_E2E_PROTOCOL_2=1 node "$SCRIPT_DIR/test-official-live.mjs"
+    fi
+    ;;
+esac
 
 echo ""
 echo "=== E2E test pipeline completed successfully ==="

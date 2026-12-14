@@ -6,21 +6,31 @@ on:
   pull_request:
     branches: [develop, main]
   workflow_dispatch:
+    inputs:
+      extra_validation:
+        description: Run the comprehensive suite and manual database checks in an isolated stack instead of repeating PR jobs
+        type: boolean
+        default: false
+      run_canary:
+        description: Also run the pinned AFFiNE canary compatibility check
+        type: boolean
+        default: false
 
 jobs:
   e2e:
-    if: ${{ github.event_name != 'pull_request' || github.base_ref == 'develop' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) }}
+    if: ${{ !inputs.extra_validation && (github.event_name != 'pull_request' || github.base_ref == 'develop' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
     name: E2E / AFFiNE ${{ matrix.revision }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        revision: [stable, '0.27.5-beta.6']
+        revision: ['0.27.4', '0.27.5-beta.6']
     env:
       AFFINE_REVISION: ${{ matrix.revision }}
+      AFFINE_E2E_PHASE: standard
 
-    steps:
+    steps: &e2e_steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -34,15 +44,44 @@ jobs:
         run: npm ci
 
       - name: Install Playwright browsers
+        if: env.AFFINE_E2E_PHASE != 'lifecycle'
         run: npx playwright install --with-deps chromium
 
       - name: Run E2E pipeline
         run: bash tests/run-e2e.sh
 
       - name: Upload Playwright report
-        if: failure()
+        if: failure() && env.AFFINE_E2E_PHASE != 'lifecycle'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: playwright-report-${{ matrix.revision }}
+          name: playwright-report-${{ env.AFFINE_REVISION }}
           path: tests/playwright/test-results/
           retention-days: 7
+  lifecycle:
+    if: ${{ !inputs.extra_validation && (github.event_name != 'pull_request' || github.base_ref == 'develop' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
+    name: Lifecycle writes / AFFiNE 0.27.5-beta.6
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AFFINE_REVISION: '0.27.5-beta.6'
+      AFFINE_E2E_PHASE: lifecycle
+    steps: *e2e_steps
+
+  extended:
+    if: github.event_name == 'workflow_dispatch' && inputs.extra_validation
+    name: Comprehensive tests and database UI / AFFiNE 0.27.4
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AFFINE_REVISION: '0.27.4'
+      AFFINE_E2E_PHASE: extended
+    steps: *e2e_steps
+
+  canary:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_canary
+    name: Canary compatibility / AFFiNE 2026.12.12-canary.905
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AFFINE_REVISION: '2026.12.12-canary.905'
+    steps: *e2e_steps

@@ -6,6 +6,7 @@ import {
 import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { isDeepStrictEqual } from "node:util";
 
+import { registerDiagramTools } from "./diagrams.js";
 import { deleteNativeMindmap, registerMindmapTools } from "./mindmap.js";
 import { normalizeBlobKey } from "./blobStorage.js";
 import { z } from "zod/v3";
@@ -50,14 +51,20 @@ import {
   loadDoc,
   pushDocUpdate,
   pushPageDocUpdate,
+  usesWorkspaceLifecycle,
+  listWorkspaceLifecycleDocs,
   deleteDoc as wsDeleteDoc,
   type WorkspaceSocket,
 } from "../ws.js";
+import { createLifecycleDocument, deleteLifecycleDocument, setLifecycleDocumentTrashState } from "../lifecycle.js";
 import * as Y from "yjs";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { implicitDatabaseViewColumnWidth, registerDatabaseMutationTools } from "./databaseMutation.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
+import { registerDatabaseSyncTools, type DatabaseCsvExportInput, type DatabaseSyncInput } from "./databaseSync.js";
+import { formatDatabaseCsv, MAX_DATABASE_SYNC_COLUMNS, MAX_DATABASE_SYNC_ROWS, parseDatabaseCsv, unescapeDatabaseCsvText } from "../databaseSyncCsv.js";
+import { normalizeDatabaseSyncValue } from "../databaseSyncValues.js";
 import { applyBlockTextEdit, type BlockTextEdit } from "./editBlockText.js";
 import {
   AFFINE_LINKED_PAGE_REFERENCE_NODE,
@@ -929,6 +936,8 @@ type CreateDocInput = {
   workspaceId?: string;
   title?: string;
   content?: string;
+  parentDocId?: string;
+  folderId?: string;
 };
 
 type SemanticPageType = "meeting_notes" | "project_hub" | "spec_page" | "wiki_page";
@@ -985,10 +994,11 @@ export async function deleteDocFromWorkspace(
   workspaceId: string,
   docId: string,
 ) {
-  assertSyncWritable(socket);
   if (docId === workspaceId) {
     throw new Error("delete_doc cannot delete the workspace metadata document; use delete_workspace instead.");
   }
+  if (usesWorkspaceLifecycle(socket)) return deleteLifecycleDocument(socket, workspaceId, docId);
+  assertSyncWritable(socket);
 
   const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
   if (typeof workspaceSnapshot.missing !== "string") {
@@ -1209,6 +1219,7 @@ export async function setDocTrashState(
   if (docId === workspaceId) {
     throw new Error("The workspace metadata document cannot be moved to trash.");
   }
+  if (usesWorkspaceLifecycle(socket)) return setLifecycleDocumentTrashState(socket, workspaceId, docId, inTrash);
 
   const workspaceDoc = await loadWorkspaceMetadataDoc(socket, workspaceId);
   const page = workspacePageById(workspaceDoc, docId);
@@ -1437,6 +1448,7 @@ export function registerDocTools(
   documentCreationTransport: DocumentCreationTransport = {},
 ) {
   registerMindmapTools(server, gql, defaults, { getSurfaceElementsValueMap, buildSurfaceElementData, writeSurfaceElement, nextSurfaceElementIndex });
+  registerDiagramTools(server, gql, defaults, { getSurfaceElementsValueMap, addSurfaceElementTo });
   const acknowledgedDeletedDocs = createAcknowledgedDeletedDocTracker();
   const connectForDocumentCreation = documentCreationTransport.connectWorkspaceSocket ?? connectWorkspaceSocket;
   const joinForDocumentCreation = documentCreationTransport.joinWorkspace ?? joinWorkspace;
@@ -4892,11 +4904,11 @@ export function registerDocTools(
     try {
       await joinForDocumentCreation(socket, workspaceId);
 
-      const creatorId = await fetchCurrentUserId(gql);
+      assertDocumentCreationPlacementSupported(socket, parsed);
       const docId = generateId();
       const title = parsed.title || "Untitled";
       const docShell = createDocSkeleton(title, parsed.content);
-      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc, creatorId);
+      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc);
 
       return {
         workspaceId,
@@ -4908,6 +4920,17 @@ export function registerDocTools(
       };
     } finally {
       socket.disconnect();
+    }
+  }
+
+  function assertDocumentCreationPlacementSupported(
+    socket: WorkspaceSocket, placement: Pick<CreateDocInput, "parentDocId" | "folderId">,
+  ): void {
+    if (usesWorkspaceLifecycle(socket) && (placement.parentDocId?.trim() || placement.folderId?.trim())) {
+      throw new ToolFailure(
+        "Creating directly in a parent document or folder is unavailable with protocol 2. Create at the workspace root.",
+        "sync_protocol_unsupported",
+      );
     }
   }
 
@@ -4926,6 +4949,7 @@ export function registerDocTools(
     );
     try {
       await joinWorkspace(socket, workspaceId);
+      assertDocumentCreationPlacementSupported(socket, { parentDocId });
       await assertMoveResourcesExist(socket, workspaceId, [normalizedParentDocId]);
     } finally {
       socket.disconnect();
@@ -5489,9 +5513,14 @@ export function registerDocTools(
     docId: string,
     title: string,
     doc: Y.Doc,
-    creatorId: string,
   ): Promise<void> {
-    const contentUpdateBase64 = Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+    const content = Y.encodeStateAsUpdate(doc);
+    if (usesWorkspaceLifecycle(socket)) {
+      await createLifecycleDocument(socket, workspaceId, docId, title, content);
+      return;
+    }
+    const creatorId = await fetchCurrentUserId(gql);
+    const contentUpdateBase64 = Buffer.from(content).toString("base64");
     try {
       await pushForDocumentCreation(socket, workspaceId, docId, contentUpdateBase64);
     } catch (error) {
@@ -5556,7 +5585,7 @@ export function registerDocTools(
     try {
       await joinForDocumentCreation(socket, workspaceId);
 
-      const creatorId = await fetchCurrentUserId(gql);
+      assertDocumentCreationPlacementSupported(socket, parsed);
       const docId = generateId();
       const title = parsed.title || "Untitled";
       const pageType = parsed.pageType ?? "wiki_page";
@@ -5570,7 +5599,7 @@ export function registerDocTools(
         docId
       );
 
-      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc, creatorId);
+      await commitNewDocument(socket, workspaceId, docId, title, docShell.doc);
 
       let parentLinked = false;
       const warnings: string[] = [];
@@ -5672,10 +5701,115 @@ export function registerDocTools(
     }
   }
 
+  type LifecycleDiscoveryPage = Pick<WorkspacePageEntry, "id" | "title" | "createDate" | "updatedDate" | "inTrash" | "tagsArray">;
+
+  async function readLifecycleDiscoveryPages(
+    socket: WorkspaceSocket, workspaceId: string, meta: Y.Map<any>,
+  ): Promise<LifecycleDiscoveryPage[]> {
+    const inventory = await listWorkspaceLifecycleDocs(socket, workspaceId);
+    const previousPages = new Map(getWorkspacePageEntries(meta).map(page => [page.id, page]));
+    return inventory.map(entry => ({
+      id: entry.docId,
+      title: null,
+      createDate: previousPages.get(entry.docId)?.createDate ?? null,
+      updatedDate: normalizeWorkspacePageTimestamp(entry.timestamp),
+      inTrash: entry.lifecycle === "trashed",
+      tagsArray: previousPages.get(entry.docId)?.tagsArray ?? null,
+    }));
+  }
+
+  async function readLifecycleTitles(
+    socket: WorkspaceSocket, workspaceId: string, ids: string[], allowUnavailable = false,
+  ): Promise<Map<string, string | null>> {
+    const titles = new Map<string, string | null>();
+    const ackTimeoutMs = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS);
+    // A list page should keep its inventory even when upstream title reads stall.
+    const budgetMs = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
+    const deadline = allowUnavailable ? performance.now() + budgetMs : Infinity;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let complete = false;
+    const timeRemaining = () => !complete && performance.now() < deadline;
+    const budget = allowUnavailable
+      ? new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); })
+      : undefined;
+    try {
+      for (let offset = 0; offset < ids.length && timeRemaining(); offset += 8) {
+        const reads = ids.slice(offset, offset + 8).map(async docId => {
+          const snapshot = await loadDoc(socket, workspaceId, docId);
+          if (!timeRemaining() || snapshot.notFound === true) return;
+          if (typeof snapshot.missing !== "string") {
+            throw new ToolFailure("AFFiNE did not return an authoritative document snapshot.", "doc_lifecycle_unconfirmed");
+          }
+          const doc = new Y.Doc();
+          try {
+            Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+            const blocks = doc.getMap("blocks");
+            const pageId = findBlockIdByFlavour(blocks, "affine:page");
+            const page = pageId ? findBlockById(blocks, pageId) : null;
+            const title = asBlockText(page?.get("prop:title")) || null;
+            if (timeRemaining()) titles.set(docId, title);
+          } finally {
+            doc.destroy();
+          }
+        });
+        if (budget) {
+          const done = await Promise.race([Promise.allSettled(reads), budget]);
+          if (done === undefined) break;
+        } else {
+          await Promise.all(reads);
+        }
+      }
+      return titles;
+    } finally {
+      complete = true;
+      clearTimeout(timer);
+    }
+  }
+
+  async function readWorkspaceSearchPages(socket: WorkspaceSocket, workspaceId: string, meta: Y.Map<any>) {
+    if (!usesWorkspaceLifecycle(socket)) return getWorkspacePageEntries(meta);
+    const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
+    if (pages.length > 500) {
+      throw new ToolFailure(
+        "Protocol 2 title search supports up to 500 readable documents. Use list_docs to browse document pages.",
+        "title_search_workspace_limit",
+      );
+    }
+    const titles = await readLifecycleTitles(socket, workspaceId, pages.map(page => page.id));
+    return pages.filter(page => titles.has(page.id)).map(page => ({ ...page, title: titles.get(page.id) ?? null }));
+  }
+
   const listDocsHandler = async (parsed: { workspaceId?: string; first?: number; offset?: number; after?: string }) => {
       const workspaceId = parsed.workspaceId || defaults.workspaceId;
       if (!workspaceId) {
         throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
+      }
+      if (process.env.AFFINE_WS_PROTOCOL_VERSION === "2" && process.env.AFFINE_WS_JOIN_MODE !== "legacy") {
+        const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+        const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+        const workspaceDoc = new Y.Doc();
+        try {
+          if (usesWorkspaceLifecycle(socket)) {
+            await joinWorkspace(socket, workspaceId);
+            const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+            if (typeof snapshot.missing === "string") {
+              Y.applyUpdate(workspaceDoc, Buffer.from(snapshot.missing, "base64"));
+            }
+            const meta = workspaceDoc.getMap("meta");
+            const pages = await readLifecycleDiscoveryPages(socket, workspaceId, meta);
+            const tagOptions = getWorkspaceTagOptionMaps(meta).byId;
+            const connection = buildWorkspaceListDocsFallbackConnection(workspaceId, pages.map(page => ({
+              id: page.id, title: null, createdAt: page.createDate, updatedAt: page.updatedDate,
+              inTrash: page.inTrash, tags: resolveTagLabels(getStringArray(page.tagsArray), tagOptions),
+            })), parsed);
+            const titles = await readLifecycleTitles(socket, workspaceId, connection.edges.map(edge => String(edge.node.id)), true);
+            for (const edge of connection.edges) edge.node.title = titles.get(String(edge.node.id)) ?? null;
+            return text(connection);
+          }
+        } finally {
+          workspaceDoc.destroy();
+          socket.disconnect();
+        }
       }
       let data: ListDocsResponse | null = null;
       let workspacePermissionError: unknown = null;
@@ -5954,16 +6088,18 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, snapshot);
+      const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
+        ? undefined
+        : requireWorkspaceRootSnapshot(workspaceId, snapshot);
       const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
       const meta = wsDoc.getMap("meta");
-      const pages = getWorkspacePageEntries(meta);
+      const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
       const compact = parsed.view === "compact";
       const tagOptions = !compact || normalizedTag ? getWorkspaceTagOptionMaps(meta).byId : undefined;
-      const pageTags = (page: WorkspacePageEntry) =>
+      const pageTags = (page: LifecycleDiscoveryPage) =>
         tagOptions ? resolveTagLabels(getStringArray(page.tagsArray), tagOptions) : [];
-      const filtered: Array<{ page: WorkspacePageEntry; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
+      const filtered: Array<{ page: LifecycleDiscoveryPage; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
       for (const page of pages) {
         const rank = getSearchMatchRank(page.title, q, matchMode);
         if (rank === null) continue;
@@ -6066,11 +6202,13 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, snapshot);
+      const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
+        ? undefined
+        : requireWorkspaceRootSnapshot(workspaceId, snapshot);
       const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
       const meta = wsDoc.getMap("meta");
-      const pages = getWorkspacePageEntries(meta);
+      const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
 
       type Match = { id: string; title: string; createdAt: string | null; updatedAt: string | null; inTrash: boolean };
       const matches: Match[] = [];
@@ -7828,6 +7966,8 @@ export function registerDocTools(
     const created = await createDocInternal({
       workspaceId,
       title,
+      parentDocId: parsed.parentDocId,
+      folderId: parsed.folderId,
     });
 
     let applied = {
@@ -8204,8 +8344,8 @@ export function registerDocTools(
       await joinWorkspace(socket, workspaceId);
       const result = await deleteDocFromWorkspace(socket, workspaceId, parsed.docId);
       const deletion = result.structuredContent as { ok?: boolean; status?: string; metadataRemoved?: boolean } | undefined;
-      if (deletion?.metadataRemoved === true
-        || (deletion?.ok === true && (deletion.status === "deleted" || deletion.status === "already_absent"))) {
+      if (!usesWorkspaceLifecycle(socket) && (deletion?.metadataRemoved === true
+        || (deletion?.ok === true && (deletion.status === "deleted" || deletion.status === "already_absent")))) {
         acknowledgedDeletedDocs.remember(workspaceId, parsed.docId);
       }
       return result;
@@ -9328,9 +9468,10 @@ export function registerDocTools(
   function resolveDatabaseTitleValue(
     cells: Record<string, unknown>,
     lookup: DatabaseColumnLookup,
+    legacyTitleAliases = true,
   ): string | TextDelta[] {
     if (lookup.titleCol) {
-      const outputKey = databaseColumnOutputKey(lookup.titleCol, lookup);
+      const outputKey = legacyTitleAliases ? databaseColumnOutputKey(lookup.titleCol, lookup) : lookup.titleCol.id;
       const value = databaseRecordValue(cells, outputKey) ?? databaseRecordValue(cells, lookup.titleCol.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
@@ -9339,7 +9480,8 @@ export function registerDocTools(
 
     for (const [key, value] of Object.entries(cells)) {
       const col = findDatabaseColumn(key, lookup);
-      if (col ? isDatabaseTitleColumn(col, lookup) : isTitleAliasKey(key)) {
+      const setsTitle = legacyTitleAliases ? (col ? isDatabaseTitleColumn(col, lookup) : isTitleAliasKey(key)) : col?.type === "title";
+      if (setsTitle) {
         return normalizeDatabaseRichTextValue(value);
       }
     }
@@ -9382,6 +9524,7 @@ export function registerDocTools(
     linkedDocId?: string;
     creatorId: string;
     hasAttachmentSource: (sourceId: string) => boolean;
+    legacyTitleAliases?: boolean;
   }): string {
     const rowBlockId = generateId();
     const rowBlock = new Y.Map<any>();
@@ -9393,7 +9536,7 @@ export function registerDocTools(
     if (parsed.linkedDocId) {
       rowBlock.set("prop:text", makeLinkedDocText(parsed.linkedDocId));
     } else {
-      const titleValue = resolveDatabaseTitleValue(parsed.cells, parsed.lookup);
+      const titleValue = resolveDatabaseTitleValue(parsed.cells, parsed.lookup, parsed.legacyTitleAliases);
       rowBlock.set("prop:text", makeText(titleValue));
     }
     parsed.blocks.set(rowBlockId, rowBlock);
@@ -10094,6 +10237,7 @@ export function registerDocTools(
     row: DatabaseRowEdit,
     createOption: boolean,
     hasAttachmentSource: (sourceId: string) => boolean,
+    legacyTitleAliases = true,
   ) {
     const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, databaseBlockId, row.rowBlockId);
     let rowCells: Y.Map<any> | undefined;
@@ -10102,7 +10246,7 @@ export function registerDocTools(
     for (const [key, value] of Object.entries(row.cells)) {
       const col = findDatabaseColumn(key, ctx);
       if (!col) {
-        if (isTitleAliasKey(key)) {
+        if (legacyTitleAliases && isTitleAliasKey(key)) {
           titleValue = normalizeDatabaseRichTextValue(value);
           continue;
         }
@@ -10111,7 +10255,7 @@ export function registerDocTools(
 
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption, hasAttachmentSource);
-      if (isDatabaseTitleColumn(col, ctx)) {
+      if (legacyTitleAliases ? isDatabaseTitleColumn(col, ctx) : col.type === "title") {
         titleValue = normalizeDatabaseRichTextValue(value);
       }
     }
@@ -10149,6 +10293,224 @@ export function registerDocTools(
       ctx.socket.disconnect();
     }
   }
+
+  function requireDatabaseSyncColumn(ctx: DatabaseColumnLookup, key: string): DatabaseColumnDef {
+    const column = findDatabaseColumn(key, ctx);
+    if (!column) throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(ctx)}.`);
+    return column;
+  }
+
+  function readDatabaseSyncCell(ctx: DatabaseDocContext, rowId: string, col: DatabaseColumnDef) {
+    if (col.type === "title") {
+      const raw = findBlockById(ctx.blocks, rowId)?.get("prop:text");
+      return { value: richTextValueToString(raw), deltas: richTextValueToDeltas(raw) ?? [] };
+    }
+    const rowCells = ctx.cellsMap.get(rowId);
+    const entry = databaseRecordValue(rowCells, col.id);
+    if (entry === undefined || databaseRecordValue(entry, "value") == null) return { value: undefined };
+    const { value, warning, deltas } = decodeDatabaseCellValue(col, entry);
+    if (warning) throw new Error(`Could not read row '${rowId}', column '${col.id}': ${String(warning)}`);
+    return { value, deltas };
+  }
+
+  function databaseSyncCellMatches(ctx: DatabaseDocContext, rowId: string, col: DatabaseColumnDef, expected: unknown) {
+    const { value, deltas } = readDatabaseSyncCell(ctx, rowId, col);
+    if (col.type === "rich-text" || col.type === "title") {
+      if (Array.isArray(expected)) return isDeepStrictEqual(deltas ?? [], expected);
+      return (value ?? "") === expected;
+    }
+    return isDeepStrictEqual(value, expected);
+  }
+
+  function databaseSyncKey(value: unknown): string {
+    if (!(typeof value === "string" && value.trim()) && !(typeof value === "number" && Number.isFinite(value))) {
+      throw new Error("Each supplied external key must be nonblank text or a finite number.");
+    }
+    return String(value);
+  }
+
+  function canonicalDatabaseSyncDeltas(value: unknown[]): TextDelta[] {
+    const document = new Y.Doc();
+    try {
+      const textValue = makeText(normalizeDatabaseRichTextValue(value));
+      document.getMap("canonical").set("cell", textValue);
+      return richTextValueToDeltas(textValue) ?? [];
+    } finally {
+      document.destroy();
+    }
+  }
+
+  function indexDatabaseSyncRows(ctx: DatabaseDocContext, keyColumn: DatabaseColumnDef): Map<string, string> {
+    const index = new Map<string, string>();
+    for (const rowId of getDatabaseRowIds(ctx.dbBlock)) {
+      const value = readDatabaseSyncCell(ctx, rowId, keyColumn).value;
+      // Existing rows without an external key are outside the managed batch.
+      if (value == null || typeof value === "string" && !value.trim()) continue;
+      const key = databaseSyncKey(value);
+      if (index.has(key)) throw new Error(`Existing rows '${index.get(key)}' and '${rowId}' have duplicate external keys in column '${keyColumn.id}'.`);
+      index.set(key, rowId);
+    }
+    return index;
+  }
+
+  function databaseCsvRows(ctx: DatabaseDocContext, csv: string) {
+    const [header, ...records] = parseDatabaseCsv(csv);
+    if (!header || !records.length) throw new Error("CSV requires a header and at least one data row.");
+    const columns = header.map(key => requireDatabaseSyncColumn(ctx, unescapeDatabaseCsvText(key)));
+    if (new Set(columns.map(col => col.id)).size !== columns.length) throw new Error("Duplicate CSV columns.");
+    return records.map((record, index) => {
+      if (record.length !== columns.length) throw new Error(`CSV record ${index + 2} has ${record.length} fields; expected ${columns.length}.`);
+      return Object.fromEntries(record.flatMap((value, field) => value === "" ? [] : [[columns[field].id, value]]));
+    });
+  }
+
+  async function upsertDatabaseSyncRows(input: DatabaseSyncInput) {
+    const { docId, databaseBlockId } = input;
+    const workspaceId = input.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId is required.");
+    const fromCsv = "csv" in input;
+    const dryRun = input.dryRun !== false;
+    const ctx = await loadDatabaseDocContext(workspaceId, docId, databaseBlockId);
+    try {
+      const keyColumn = requireDatabaseSyncColumn(ctx, input.keyColumn);
+      if (!["title", "rich-text", "number", "select", "link"].includes(keyColumn.type)) {
+        throw new Error(`External key column '${keyColumn.id}' must be title, rich-text, number, select, or link.`);
+      }
+      const source = "csv" in input ? databaseCsvRows(ctx, input.csv) : input.rows;
+      const existing = indexDatabaseSyncRows(ctx, keyColumn);
+      const incoming = new Set<string>();
+      const plans = source.map((row, index) => {
+        const normalized: Record<string, unknown> = Object.create(null);
+        const changed: Record<string, unknown> = Object.create(null);
+        const entries = Object.entries(row);
+        if (entries.length > MAX_DATABASE_SYNC_COLUMNS) throw new Error(`Row ${index + 1} has more than 200 columns.`);
+        for (const [name, value] of entries) {
+          const col = requireDatabaseSyncColumn(ctx, name);
+          if (Object.hasOwn(normalized, col.id)) throw new Error(`Row ${index + 1} specifies column '${col.id}' more than once.`);
+          try {
+            let cell = normalizeDatabaseSyncValue(col.type, value, fromCsv);
+            if ((col.type === "rich-text" || col.type === "title") && Array.isArray(cell)) {
+              cell = canonicalDatabaseSyncDeltas(cell);
+            }
+            if (col.type === "attachment") cell = normalizeDatabaseAttachmentValue(cell, col.name);
+            if (col.type === "select" || col.type === "multi-select") {
+              for (const label of Array.isArray(cell) ? cell : [cell]) {
+                if (col.options.filter(option => option.value === label).length > 1) {
+                  throw new Error(`Ambiguous select option in column '${col.id}'.`);
+                }
+              }
+            }
+            normalized[col.id] = cell;
+          } catch (error) {
+            throw new Error(`Row ${index + 1}, column '${col.id}': ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        const key = databaseSyncKey(normalized[keyColumn.id]);
+        if (incoming.has(key)) throw new Error(`Duplicate external key in input row ${index + 1}.`);
+        incoming.add(key);
+        const rowId = existing.get(key);
+        for (const [id, value] of Object.entries(normalized)) {
+          const column = requireDatabaseSyncColumn(ctx, id);
+          if (!rowId || !databaseSyncCellMatches(ctx, rowId, column, value)) changed[id] = value;
+        }
+        const action = !rowId ? "create" : Object.keys(changed).length ? "update" : "unchanged";
+        return { key, action, rowId, changed, normalized };
+      });
+
+      const creates = plans.some(plan => plan.action === "create");
+      const creatorId = !dryRun && creates ? await fetchCurrentUserId(gql) : "database-sync-preview";
+      const hasAttachmentSource = databaseAttachmentSourceCheck(ctx.blocks);
+      // Plan against the same private snapshot used to build the one update.
+      // Previews also validate native values and placement without writing.
+      ctx.doc.transact(() => {
+        for (const plan of plans) {
+          if (plan.action === "create") {
+            plan.rowId = addDatabaseRowToBlock({
+              blocks: ctx.blocks, dbBlock: ctx.dbBlock, cellsMap: ctx.cellsMap, databaseBlockId,
+              lookup: ctx, cells: plan.changed, creatorId, hasAttachmentSource, legacyTitleAliases: false,
+            });
+          } else if (plan.action === "update" && plan.rowId) {
+            // Sync inputs already resolve to concrete column IDs. A regular
+            // cell named Title must not replace the native row paragraph.
+            applyDatabaseRowEdit(ctx, databaseBlockId, { rowBlockId: plan.rowId, cells: plan.changed }, true, hasAttachmentSource, false);
+          }
+        }
+      });
+
+      if (!dryRun && ctx.pendingUpdate.hasChanges) {
+        const delta = ctx.pendingUpdate.finish();
+        await pushPageDocUpdate(ctx.socket, workspaceId, docId, Buffer.from(delta).toString("base64"), { requireAcknowledgement: true });
+        let saved: DatabaseDocContext | undefined;
+        try {
+          const savedContext = await loadDatabaseDocContext(workspaceId, docId, databaseBlockId);
+          saved = savedContext;
+          const indexed = indexDatabaseSyncRows(savedContext, requireDatabaseSyncColumn(savedContext, keyColumn.id));
+          for (const plan of plans) {
+            const rowId = plan.rowId;
+            if (!rowId || indexed.get(plan.key) !== rowId ||
+                !Object.entries(plan.normalized).every(([id, value]) =>
+                  databaseSyncCellMatches(savedContext, rowId, requireDatabaseSyncColumn(savedContext, id), value))) {
+              throw new Error("Readback did not match the requested rows.");
+            }
+          }
+        } catch {
+          throw new ToolFailure("Database rows were submitted but could not be verified.", "database_sync_unverified",
+            "Read the database before retrying. Another writer may have changed the rows.");
+        } finally {
+          saved?.doc.destroy();
+          saved?.socket.disconnect();
+        }
+      }
+
+      return {
+        docId, databaseBlockId, keyColumnId: keyColumn.id, dryRun,
+        created: plans.filter(plan => plan.action === "create").length,
+        updated: plans.filter(plan => plan.action === "update").length,
+        unchanged: plans.filter(plan => plan.action === "unchanged").length,
+        rows: plans.map(plan => ({
+          key: plan.key, action: plan.action,
+          ...(!dryRun || plan.action !== "create" ? { rowBlockId: plan.rowId } : {}),
+          changedColumns: Object.keys(plan.changed),
+        })),
+      };
+    } finally {
+      ctx.doc.destroy();
+      ctx.socket.disconnect();
+    }
+  }
+
+  async function exportDatabaseSyncCsv(input: DatabaseCsvExportInput) {
+    const { docId, databaseBlockId } = input;
+    const workspaceId = input.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId is required.");
+    const ctx = await loadDatabaseDocContext(workspaceId, docId, databaseBlockId);
+    try {
+      // Computed and unsupported columns cannot be imported back.
+      const supported = new Set(DATABASE_COLUMN_TYPE_VALUES);
+      const columns = input.columns
+        ? input.columns.map(column => requireDatabaseSyncColumn(ctx, column))
+        : ctx.columnDefs.filter(col => supported.has(col.type as typeof DATABASE_COLUMN_TYPE_VALUES[number]));
+      if (!columns.length || columns.length > MAX_DATABASE_SYNC_COLUMNS ||
+          new Set(columns.map(col => col.id)).size !== columns.length ||
+          columns.some(col => !supported.has(col.type as typeof DATABASE_COLUMN_TYPE_VALUES[number]))) {
+        throw new Error("Export requires 1–200 distinct writable columns.");
+      }
+      const rowIds = getDatabaseRowIds(ctx.dbBlock);
+      if (rowIds.length > MAX_DATABASE_SYNC_ROWS) throw new Error("CSV export has more than 200 rows.");
+      const columnIds = columns.map(col => col.id);
+      const rows = rowIds.map(rowId => columns.map(col => {
+        const { value } = readDatabaseSyncCell(ctx, rowId, col);
+        return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
+          ? new Date(value).toISOString() : value;
+      }));
+      return { docId, databaseBlockId, columns: columnIds, rowCount: rows.length, csv: formatDatabaseCsv([columnIds, ...rows]) };
+    } finally {
+      ctx.doc.destroy();
+      ctx.socket.disconnect();
+    }
+  }
+
+  registerDatabaseSyncTools(server, { upsert: upsertDatabaseSyncRows, exportCsv: exportDatabaseSyncCsv });
 
   const updateDatabaseRowHandler = async (parsed: DatabaseRowContext & DatabaseRowEdit & { createOption?: boolean }) => {
     await updateDatabaseRows(parsed, [parsed]);

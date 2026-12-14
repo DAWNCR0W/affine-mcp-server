@@ -166,6 +166,11 @@ export class GraphQLClient {
     }
   }
 
+  /** Explicit sign-in changes the actor associated with a durable operation. */
+  get hasSessionAuthOverride(): boolean {
+    return !!this.authOverride;
+  }
+
   setCookie(cookieHeader: string) {
     this.authOverride = validateAuthSnapshot({ kind: "cookie", cookie: cookieHeader });
     console.error("Session cookies set from email/password login");
@@ -213,8 +218,10 @@ export class GraphQLClient {
     };
   }
 
-  async request<T>(query: string, variables?: Record<string, any>): Promise<T> {
+  async request<T>(query: string, variables?: Record<string, any>, callerSignal?: AbortSignal): Promise<T> {
+    callerSignal?.throwIfAborted();
     const connection = await this.getConnectionAuth();
+    callerSignal?.throwIfAborted();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       "User-Agent": `affine-mcp-server/${VERSION}`,
@@ -227,7 +234,7 @@ export class GraphQLClient {
         headers,
         body: JSON.stringify({ query, variables }),
         redirect: "manual",
-        signal,
+        signal: callerSignal ? AbortSignal.any([signal, callerSignal]) : signal,
       }),
       { label: "GraphQL request", timeoutMs: GQL_FETCH_TIMEOUT_MS },
     );

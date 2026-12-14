@@ -14,6 +14,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const MANIFEST_TOOLS = JSON.parse(
   fs.readFileSync(path.resolve(REPO_ROOT, "tool-manifest.json"), "utf8"),
 ).tools;
+const EXTENDED_TOOLS = MANIFEST_TOOLS.filter(name => !name.startsWith("native_"));
 const execFileAsync = promisify(execFile);
 
 async function listToolEntries(env = {}) {
@@ -29,6 +30,7 @@ async function listToolEntries(env = {}) {
     env: {
       ...process.env,
       ...env,
+      AFFINE_MCP_MODE: "extended",
       AFFINE_BASE_URL: "http://localhost:3000", // dummy
       AFFINE_API_TOKEN: "example-dummy_token",
       XDG_CONFIG_HOME: "/tmp/affine-test-" + Date.now(),
@@ -52,6 +54,7 @@ async function inspectAdvertisedSurface(env = {}) {
     env: {
       ...process.env,
       ...env,
+      AFFINE_MCP_MODE: "extended",
       AFFINE_BASE_URL: "http://localhost:3000",
       AFFINE_API_TOKEN: "example-dummy_token",
       XDG_CONFIG_HOME: "/tmp/affine-capabilities-" + Date.now(),
@@ -171,10 +174,10 @@ async function run() {
     ];
     const stillRegistered = removedTools.filter(t => allTools.includes(t));
     const actualTools = [...allTools].sort();
-    const expectedTools = [...MANIFEST_TOOLS].sort();
+    const expectedTools = [...EXTENDED_TOOLS].sort();
     const exactManifestMatch = JSON.stringify(actualTools) === JSON.stringify(expectedTools);
     if (exactManifestMatch && stillRegistered.length === 0) {
-      console.log(`✅ Success: Default tool surface exactly matches all ${MANIFEST_TOOLS.length} manifest tools.`);
+      console.log(`✅ Success: Default tool surface exactly matches all ${EXTENDED_TOOLS.length} extended tools.`);
     } else {
       const missing = expectedTools.filter(tool => !actualTools.includes(tool));
       const extra = actualTools.filter(tool => !expectedTools.includes(tool));
@@ -243,7 +246,7 @@ async function run() {
       const profileMatches = effective?.profile === (label === "disabled" ? "full" : label);
       const compactMatches = label !== "compact" || sameToolNames(
         surface.toolNames,
-        MANIFEST_TOOLS.filter(name => ![
+        EXTENDED_TOOLS.filter(name => ![
           "add_database_row",
           "add_surface_element",
           "update_block",

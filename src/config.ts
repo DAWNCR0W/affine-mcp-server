@@ -1,3 +1,4 @@
+import { nativeMode, type NativeMcpMode } from "./nativeMcp.js";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -42,6 +43,10 @@ export type HttpServerConfig = {
 };
 
 export type ServerConfig = {
+  mcpMode?: NativeMcpMode;
+  nativeMcpToken?: string;
+  allowInsecureHttp?: boolean;
+  toolProfile?: string;
   baseUrl: string;
   graphqlEndpoint: string;
   apiToken?: string;
@@ -114,6 +119,7 @@ export type BaseUrlValidationOptions = {
   allowInsecureHttp?: boolean;
   insecureHttpOptInName?: string;
   label?: string;
+  warnOnInsecureHttp?: boolean;
 };
 
 /** Validate and sanitize a base URL. Throws on invalid or dangerous URLs. */
@@ -143,13 +149,29 @@ export function validateBaseUrl(
         : "";
       throw new Error(`${label} must use HTTPS for non-loopback destinations.${optIn}`);
     }
-    console.warn(
-      `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
-        "Credentials and content are not protected in transit.",
-    );
+    if (options.warnOnInsecureHttp !== false) {
+      console.warn(
+        `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
+          "Credentials and content are not protected in transit.",
+      );
+    }
   }
   // Return normalized URL without trailing slash
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+
+/** Compare a saved endpoint with the effective URL without logging stale settings. */
+export function sameAffineBaseUrl(
+  savedUrl: string | undefined,
+  baseUrl: string,
+  options: BaseUrlValidationOptions = {},
+): boolean {
+  if (!savedUrl) return false;
+  try {
+    return validateBaseUrl(savedUrl, { ...options, warnOnInsecureHttp: false }) === baseUrl;
+  } catch {
+    return false;
+  }
 }
 
 /** Validate a same-origin GraphQL path and normalize its leading slash. */
@@ -378,7 +400,7 @@ function parseAllowedOrigins(raw: string | undefined): string[] {
     });
 }
 
-export function loadConfig(): ServerConfig {
+export function loadConfig(overrides: { mcpMode?: NativeMcpMode } = {}): ServerConfig {
   const file = loadConfigFile();
   const allowInsecureHttp = parseBooleanFlag(
     "AFFINE_ALLOW_INSECURE_HTTP",
@@ -392,6 +414,15 @@ export function loadConfig(): ServerConfig {
       label: "AFFINE_BASE_URL",
     },
   );
+  const mcpMode = nativeMode({ AFFINE_MCP_MODE: overrides.mcpMode ?? env("AFFINE_MCP_MODE", file) });
+  const defaultWorkspaceId = env("AFFINE_WORKSPACE_ID", file);
+  // A workspace key saved by setup must never follow an endpoint or workspace override.
+  const savedNativeToken = defaultWorkspaceId && file.AFFINE_WORKSPACE_ID === defaultWorkspaceId
+    && sameAffineBaseUrl(file.AFFINE_BASE_URL, baseUrl, { allowInsecureHttp })
+    ? file.AFFINE_NATIVE_MCP_TOKEN : undefined;
+  const nativeMcpToken = mcpMode === "extended" ? undefined :
+    process.env.AFFINE_NATIVE_MCP_TOKEN ?? savedNativeToken;
+  const toolProfile = process.env.AFFINE_TOOL_PROFILE?.trim() || file.SETUP_TOOL_PROFILE;
   const authMode = parseAuthMode(env("AFFINE_MCP_AUTH_MODE", file, "bearer"));
   const {
     apiToken,
@@ -401,10 +432,9 @@ export function loadConfig(): ServerConfig {
     headers,
     kind: authKind,
     source: authSource,
-  } = resolveAuthenticationConfig(file);
+  } = mcpMode === "native" ? resolveConfiguredAuth({}) : resolveAuthenticationConfig(file);
   const graphqlPath = validateGraphqlPath(env("AFFINE_GRAPHQL_PATH", file, "/graphql")!);
   const graphqlEndpoint = `${baseUrl}${graphqlPath}`;
-  const defaultWorkspaceId = env("AFFINE_WORKSPACE_ID", file);
   const publicBaseUrlRaw = env("AFFINE_MCP_PUBLIC_BASE_URL", file);
   const oauthIssuerUrlRaw = env("AFFINE_OAUTH_ISSUER_URL", file);
   const publicBaseUrl = publicBaseUrlRaw
@@ -439,6 +469,10 @@ export function loadConfig(): ServerConfig {
   );
 
   return {
+    mcpMode,
+    nativeMcpToken,
+    allowInsecureHttp,
+    toolProfile,
     baseUrl,
     graphqlEndpoint,
     apiToken,
