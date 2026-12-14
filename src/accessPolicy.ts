@@ -282,7 +282,8 @@ export function createAccessPolicy(
       const allowedDocs = documents.get(workspaceId);
       if (!allowedDocs) deny();
       if (name === "append_block" && args.sourceId !== undefined) deny();
-      if (name === "search_workspace" && args.mode !== undefined && args.mode !== "scan") deny();
+      if (name === "search_workspace" && args.mode !== undefined &&
+        (typeof args.mode !== "string" || !["auto", "scan", "local", "hybrid"].includes(args.mode))) deny();
       if (!selectedDocumentTools.has(name)) {
         const primaryDoc = args[documentIdAliases.get(name) ?? "docId"];
         if (typeof primaryDoc !== "string" || !allowedDocs.has(primaryDoc)) deny();

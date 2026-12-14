@@ -161,6 +161,11 @@ rejected(restricted, "read_doc", { workspaceId: "alpha", docId: "other" });
 rejected(restricted, "read_doc", {});
 rejected(restricted, "inspect_template_structure", { docId: "draft", templateDocId: "outside" });
 rejected(restricted, "list_histories", { docId: "draft", guid: "outside" });
+for (const mode of ["auto", "local", "hybrid"]) {
+  restricted.assertAllowed("search_workspace", { query: "needle", mode, docIds: ["draft"] });
+  rejected(restricted, "search_workspace", { query: "needle", mode, cursor: "opaque" });
+  rejected(restricted, "search_workspace", { query: "needle", mode, docIds: ["draft", "outside"] });
+}
 rejected(restricted, "search_workspace", { query: "needle" });
 rejected(restricted, "search_workspace", { query: "needle", docIds: [] });
 rejected(restricted, "search_workspace", { query: "needle", mode: "indexed", docIds: ["draft"] });

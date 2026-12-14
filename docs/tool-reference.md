@@ -707,7 +707,7 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
 | `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
 | `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
-| `search_workspace` | Search indexed content or selected documents | Includes snippets, source locations and deep links |
+| `search_workspace` | Search indexed content, local text or related passages | Includes coverage, continuation, snippets, source locations and deep links |
 | `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
 | `patch_doc_markdown` | Update individual native text blocks | Requires the preview revision |
 | `replace_section` | Update text under a heading | Retains native blocks and checks structure |

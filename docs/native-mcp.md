@@ -55,3 +55,9 @@ credential may be expired, revoked, or scoped to another workspace. If search
 returns no matches or a degraded mode, check the instance's indexing and
 search providers. A native tool call always uses the official endpoint. Use
 this project's tools explicitly for metadata search or native block editing.
+
+## Search without a provider
+
+If official search reports `SEARCH_UNAVAILABLE` or returns document prefixes in scoped mode, `native_search` checks the supplied documents through official Markdown reads under the same workspace credential. Only literal matches appear in `hits`. The result reports `retrievalMode: scoped`, `degradedReason: SEARCH_UNAVAILABLE`, `coverage` and `warnings`. The title is empty if the read does not supply a verified title. Check skipped documents and limits before treating an empty result as complete.
+
+This fallback reads up to 20 distinct IDs and one million UTF-16 code units in the original 15-second operation budget. Its scope is the returned Markdown. Without IDs the official endpoint cannot enumerate a workspace without a search provider. The tool returns `native_mcp_search_unavailable`. For workspace-wide retrieval, call [search_workspace](workspace-search.md) in an extended or hybrid deployment. The server never switches credentials on a native call.

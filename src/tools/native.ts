@@ -68,7 +68,7 @@ export function registerNativeTools(
     "native_search",
     {
       title: "Search with Official AFFiNE MCP",
-      description: "Search document and canvas text through the official AFFiNE endpoint. Returns bounded excerpts and available locators, with the upstream retrieval mode and any degradation reason.",
+      description: "Search document and canvas text through the official AFFiNE endpoint. When its search provider is unavailable and docIds are supplied, search the selected documents' Markdown through the same native credential and report coverage.",
       inputSchema: {
         workspaceId,
         query: z.string().trim().min(1).max(2000),

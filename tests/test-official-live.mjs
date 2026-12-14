@@ -57,10 +57,10 @@ function stdio(mode, env, label = mode) {
   };
 }
 
-async function requestGraphql(query, variables) {
+async function requestGraphql(query, variables, authCookie = cookie) {
   const response = await fetch(baseUrl + '/graphql', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    headers: { 'Content-Type': 'application/json', Cookie: authCookie },
     body: JSON.stringify({ query, variables }),
     redirect: 'error',
     signal: AbortSignal.timeout(20_000),
@@ -73,7 +73,8 @@ async function requestGraphql(query, variables) {
 }
 
 async function call(client, name, args, { allowError = false } = {}) {
-  const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 30_000 });
+  const timeout = name === 'search_workspace' ? 65_000 : 30_000;
+  const result = await client.callTool({ name, arguments: args }, undefined, { timeout });
   const text = result.content?.find(item => item.type === 'text')?.text ?? '';
   let value = result.structuredContent;
   if (value === undefined) {
@@ -109,6 +110,157 @@ async function verifyScan(client, workspaceId, docId, query) {
   assert.equal(hit.kind, 'block');
   assert.ok(hit.locator.blockId, 'Expected a usable block locator');
   assert.ok(hit.snippet.toLowerCase().includes(query), 'Expected the literal content in the snippet');
+}
+
+async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless }) {
+  const query = 'orchids thrive';
+  const { docId: decoyId } = await call(client, 'create_doc', {
+    workspaceId,
+    title: 'Unrelated search fixture',
+    content: '배포 도구는 야간에 준비됩니다.',
+  });
+  assert.ok(decoyId && decoyId !== docId, 'The workspace must contain multiple distinct pages');
+
+  if (providerless) {
+    const indexed = await call(client, 'search_workspace', { workspaceId, query, mode: 'indexed' }, { allowError: true });
+    assert.equal(indexed.isError, true, 'The isolated test must run without a search provider');
+    assert.equal(indexed.value.code, 'workspace_search_index_unavailable');
+  }
+
+  for (const mode of [undefined, 'local', 'hybrid']) {
+    const search = await waitForValue(
+      () => call(client, 'search_workspace', { workspaceId, query, ...(mode && { mode }) }),
+      result => result?.results?.some(hit => hit.docId === docId),
+      'Unscoped workspace search in ' + (mode ?? 'default mode'),
+    );
+    assert.equal(search.workspaceId, workspaceId);
+    if (mode || providerless) assert.equal(search.mode, mode ?? 'local');
+    if (mode) assert.equal(search.indexStatus, 'not_requested');
+    else if (providerless) assert.equal(search.indexStatus, 'unavailable');
+    assert.equal(search.results[0]?.docId, docId, 'The exact body match should rank first');
+    assert.ok(search.results.every(hit => hit.docId === docId), 'The unrelated document must not match');
+    const hit = search.results[0];
+    assert.match(hit.snippet, /orchids thrive/i);
+    assert.ok(hit.locator.blockId, 'Expected a locator for the body match');
+    if (search.mode !== 'indexed') {
+      assert.equal(hit.kind, 'block');
+      assert.ok(search.coverage.scannedDocuments >= 2, 'Provider-independent search must discover and read both pages');
+      assert.equal(search.coverage.corpusTruncated, false);
+    }
+  }
+
+  const korean = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
+  assert.deepEqual(korean.results.map(hit => hit.docId), [decoyId]);
+  assert.match(korean.results[0].snippet, /배포 도구/);
+
+  for (const mode of providerless ? [undefined, 'local', 'hybrid'] : ['local', 'hybrid']) {
+    const absent = await call(client, 'search_workspace', {
+      workspaceId, ...(mode && { mode }), query: 'qzjvnonexistentpin',
+    });
+    assert.equal(absent.mode, mode ?? 'local');
+    assert.deepEqual(absent.results, []);
+    assert.equal(absent.status, 'no_matches');
+    assert.ok(absent.coverage.scannedDocuments >= 2, 'A zero-hit result must still record the documents searched');
+    assert.equal(absent.coverage.corpusTruncated, false);
+  }
+
+  const trashArgs = { workspaceId, docId: decoyId };
+  const trashed = await call(client, 'trash_doc', trashArgs);
+  assert.equal(trashed.inTrash, true);
+  try {
+    const search = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
+    assert.deepEqual(search.results, [], 'Trashed pages must be removed from local search');
+  } finally {
+    const restored = await call(client, 'restore_doc', trashArgs);
+    assert.equal(restored.inTrash, false);
+  }
+  const restoredSearch = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
+  assert.deepEqual(restoredSearch.results.map(hit => hit.docId), [decoyId]);
+
+  const blockId = restoredSearch.results[0].locator.blockId;
+  assert.ok(blockId, 'The restored page must expose the matching block');
+  await call(client, 'update_block', {
+    ...trashArgs, blockId, text: 'The revised workspace search marker is obsidianquest.',
+  });
+  const stale = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
+  assert.deepEqual(stale.results, [], 'The previous contents of an edited block must disappear');
+  const updated = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: 'obsidianquest' });
+  assert.deepEqual(updated.results.map(hit => hit.docId), [decoyId]);
+  assert.equal(updated.results[0].locator.blockId, blockId);
+  console.log('Workspace search without document IDs, Korean partial matching, trash, restore, and edit verified.');
+}
+
+async function verifySearchPermissionBoundary(client, workspaceId, readableDocId) {
+  const { docId } = await call(client, 'create_doc', {
+    workspaceId,
+    title: 'Scoped reader fixture',
+    content: 'Orchids thrive beside the private fixture marker.',
+  });
+  assert.ok(docId && docId !== readableDocId);
+  const page = { workspaceId, docId };
+  const { updateDocDefaultRole } = await requestGraphql(`
+    mutation RestrictSearchPage($input: UpdateDocDefaultRoleInput!) {
+      updateDocDefaultRole(input: $input)
+    }`, { input: { ...page, role: 'None' } });
+  assert.equal(updateDocDefaultRole, true);
+
+  const readerEmail = testResourceName('workspace-search-reader', 50) + '@affine.local';
+  const { createUser } = await requestGraphql(`
+    mutation CreateSearchReader($input: CreateUserInput!) {
+      createUser(input: $input) { id }
+    }`, { input: { email: readerEmail, name: 'Workspace Search Fixture Reader', password } });
+  readerId = createUser?.id;
+  assert.ok(readerId, 'Expected the disposable fixture user ID');
+  const { inviteMembers } = await requestGraphql(`
+    mutation InviteSearchReader($workspaceId: String!, $emails: [String!]!) {
+      inviteMembers(workspaceId: $workspaceId, emails: $emails) { email inviteId error }
+    }`, { workspaceId, emails: [readerEmail] });
+  const invite = inviteMembers?.find(member => member.email === readerEmail);
+  assert.ok(invite?.inviteId, invite?.error || 'The fixture reader must be invited');
+  const { cookie: readerCookie } = await acquireCredentials(baseUrl, readerEmail, password, { signal: AbortSignal.timeout(30_000) });
+  const { acceptInviteById } = await requestGraphql(`
+    mutation AcceptSearchReader($inviteId: String!) { acceptInviteById(inviteId: $inviteId) }
+  `, { inviteId: invite.inviteId }, readerCookie);
+  assert.equal(acceptInviteById, true);
+  for (const allowedDocId of [docId, readableDocId]) {
+    const { grantDocUserRoles } = await requestGraphql(`
+      mutation GrantSearchReader($input: GrantDocUserRolesInput!) { grantDocUserRoles(input: $input) }
+    `, { input: { workspaceId, docId: allowedDocId, role: 'Reader', userIds: [readerId] } });
+    assert.equal(grantDocUserRoles, true);
+  }
+
+  reader = stdio('extended', { AFFINE_COOKIE: readerCookie }, 'workspace-search-reader');
+  await connect(reader);
+  const search = (paging = {}, options) => call(reader.client, 'search_workspace', {
+    workspaceId, mode: 'local', query: 'orchids thrive', ...paging,
+  }, options);
+  const warm = await waitForValue(
+    search,
+    result => [readableDocId, docId].every(id => result?.results?.some(hit => hit.docId === id)),
+    'Workspace search while both content matches are readable',
+  );
+  assert.deepEqual(new Set(warm.results.map(hit => hit.docId)), new Set([readableDocId, docId]));
+  assert.ok(warm.results.some(hit => hit.snippet.includes('private fixture marker')));
+  const first = await search({ limit: 1 });
+  assert.equal(first.status, 'partial');
+  assert.equal(first.results.length, 1);
+  assert.ok(first.coverage.nextCursor, 'A limited first page must offer a continuation');
+  const second = await search({ limit: 1, cursor: first.coverage.nextCursor });
+  assert.equal(second.results.length, 1);
+  assert.deepEqual(new Set([first.results[0].docId, second.results[0].docId]), new Set([readableDocId, docId]));
+  assert.equal(second.coverage.nextCursor, undefined);
+
+  const { revokeDocUserRoles } = await requestGraphql(`
+    mutation RevokeSearchReader($input: RevokeDocUserRoleInput!) { revokeDocUserRoles(input: $input) }
+  `, { input: { ...page, userId: readerId } });
+  assert.equal(revokeDocUserRoles, true);
+  const afterRevoke = await search();
+  assert.deepEqual(afterRevoke.results.map(hit => hit.docId), [readableDocId]);
+  assert.ok(!JSON.stringify(afterRevoke).includes('private fixture marker'), 'A revoked excerpt must disappear from a warm search');
+  const stalePage = await search({ limit: 1, cursor: first.coverage.nextCursor }, { allowError: true });
+  assert.equal(stalePage.isError, true);
+  assert.equal(stalePage.value.code, 'workspace_search_cursor_invalid');
+  console.log('Workspace search with a second user verified result paging and immediate permission revocation.');
 }
 
 async function activateIsolatedLifecycle() {
@@ -186,11 +338,16 @@ async function verifyLifecycle(client, workspaceId) {
   });
   assert.ok(blockId, 'Expected protocol 2 to append a block');
   await verifyScan(client, workspaceId, docId, 'marigolds bloomed');
+  const search = query => call(client, 'search_workspace', { workspaceId, query, mode: 'local' });
+  const liveMatch = await search('marigolds bloomed');
+  assert.deepEqual(liveMatch.results.map(hit => hit.docId), [docId]);
+  assert.equal(liveMatch.results[0].locator.blockId, blockId);
 
   const trash = await call(client, 'trash_doc', ids);
   assert.equal(trash.status, 'trashed');
   assert.equal(trash.inTrash, true);
   assert.equal(trash.readBackVerified, true);
+  assert.deepEqual((await search('marigolds bloomed')).results, []);
   const restored = await call(client, 'restore_doc', ids);
   assert.equal(restored.status, 'restored');
   assert.equal(restored.inTrash, false);
@@ -229,7 +386,8 @@ async function verifyLifecycle(client, workspaceId) {
   const inventory = await call(client, 'list_docs', { workspaceId });
   assert.ok(Array.isArray(inventory.edges));
   assert.ok(!inventory.edges.some(edge => edge.node?.id === docId), 'Deleted document must be absent from inventory');
-  console.log('Protocol 2 live create, append, search, trash, restore, and permanent delete passed.');
+  assert.deepEqual((await search('Revised after lifecycle restore')).results, []);
+  console.log('Protocol 2 live create, append, workspace search, trash, restore, and permanent delete passed.');
 }
 
 const fixture = stdio('extended', { AFFINE_COOKIE: cookie });
@@ -239,6 +397,8 @@ let workspaceId;
 let credentialId;
 let native;
 let lifecycle;
+let reader;
+let readerId;
 try {
   await connect(fixture);
   ({ id: workspaceId } = await call(fixture.client, 'create_workspace', { name: testResourceName('native-mcp') }));
@@ -275,6 +435,10 @@ try {
     assert.ok(docId, 'Expected a fixture document ID');
     await verifyScan(fixture.client, workspaceId, docId, 'orchids thrive');
     console.log('Explicit Yjs content scan verified.');
+    const isolatedCompose = process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
+      && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
+    await verifyWorkspaceSearch(fixture.client, workspaceId, docId, { providerless: !!isolatedCompose });
+    if (isolatedCompose) await verifySearchPermissionBoundary(fixture.client, workspaceId, docId);
 
     const { appConfig } = await requestGraphql('query InspectOfficialMcpFixture { appConfig }');
     if (process.env.AFFINE_E2E_OFFICIAL_MCP === '1') {
@@ -320,25 +484,25 @@ try {
       assert.equal(read.value.workspaceId, workspaceId);
       assert.equal(read.value.docId, docId);
 
-      const stable = process.env.AFFINE_REVISION === '0.27.4' || process.env.AFFINE_REVISION === 'stable';
       const upstreamSearch = await waitForValue(
-        () => call(native.client, 'native_search', { query: 'orchids', docIds: [docId], limit: 2 }, { allowError: true }),
-        result => result.value?.hits?.some(hit => hit.docId === docId)
-          || (stable && result.isError && result.value?.code === 'native_mcp_search_unavailable'),
+        () => call(native.client, 'native_search', { query: 'orchids', docIds: [docId], limit: 2 }),
+        result => result?.hits?.some(hit => hit.docId === docId),
         'Official MCP search',
       );
-      if (upstreamSearch.isError) {
-        console.log('AFFiNE 0.27.4 reports SEARCH_UNAVAILABLE without a search provider.');
-      } else {
-        assert.equal(upstreamSearch.value.workspaceId, workspaceId);
-        const hit = upstreamSearch.value.hits.find(candidate => candidate.docId === docId);
-        assert.match(hit.excerpt, /orchids/i);
-        if (upstreamSearch.value.retrievalMode === 'scoped') {
-          assert.equal(upstreamSearch.value.degradedReason, 'SEARCH_UNAVAILABLE');
-        }
-        console.log('Official MCP search verified (' + upstreamSearch.value.retrievalMode + ').');
+      assert.equal(upstreamSearch.workspaceId, workspaceId);
+      const hit = upstreamSearch.hits.find(candidate => candidate.docId === docId);
+      assert.match(hit.excerpt, /orchids/i);
+      if (isolatedCompose) {
+        assert.equal(upstreamSearch.retrievalMode, 'scoped');
+        assert.equal(upstreamSearch.degradedReason, 'SEARCH_UNAVAILABLE');
+        assert.equal(upstreamSearch.coverage.scannedDocuments, 1);
+        const absent = await call(native.client, 'native_search', { query: 'qzjvnonexistentpin', docIds: [docId] });
+        assert.deepEqual(absent.hits, [], 'The native scoped fallback must check whether the query occurs');
+        const unscoped = await call(native.client, 'native_search', { query: 'orchids' }, { allowError: true });
+        assert.equal(unscoped.isError, true);
+        assert.equal(unscoped.value.code, 'native_mcp_search_unavailable');
       }
-      console.log('Official MCP live discovery and Markdown read passed.');
+      console.log('Official MCP live discovery, Markdown read, and explicit document search verified.');
     }
   }
 } catch (error) {
@@ -350,6 +514,10 @@ try {
   }
   if (native) {
     try { await native.transport.close(); }
+    catch (error) { errors.push(error); }
+  }
+  if (reader) {
+    try { await reader.transport.close(); }
     catch (error) { errors.push(error); }
   }
   if (credentialId) {
@@ -368,6 +536,12 @@ try {
       assert.equal(removed.deleteWorkspace, true, 'Expected deletion of the isolated workspace fixture');
     }
     catch (error) { errors.push(error); }
+  }
+  if (readerId) {
+    try {
+      const { deleteUser } = await requestGraphql('mutation CleanupSearchReader($id: String!) { deleteUser(id: $id) { success } }', { id: readerId });
+      assert.equal(deleteUser?.success, true, 'Expected deletion of the isolated search reader fixture');
+    } catch (error) { errors.push(error); }
   }
   try { await fixture.transport.close(); }
   catch (error) { errors.push(error); }

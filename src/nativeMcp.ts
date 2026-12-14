@@ -3,6 +3,7 @@ import { validateBaseUrl, VERSION } from "./config.js";
 import { parseBooleanFlag } from "./networkSecurity.js";
 import { cancelResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
+import { findWorkspaceSearchSnippet, validSearchId } from "./workspaceSearch.js";
 
 export type NativeMcpMode = "extended" | "native" | "hybrid";
 
@@ -10,6 +11,9 @@ const PROTOCOL_VERSION = "2025-11-25";
 const STREAMABLE_PROTOCOL_VERSIONS = new Set([PROTOCOL_VERSION, "2025-06-18", "2025-03-26"]);
 const MAX_NATIVE_RESPONSE_BYTES = 2 * 1024 * 1024;
 const NATIVE_TIMEOUT_MS = 15_000;
+const MAX_NATIVE_SCAN_DOCUMENTS = 20;
+const MAX_NATIVE_SCAN_CHARS = 1_000_000;
+const SEARCH_UNAVAILABLE = "SEARCH_UNAVAILABLE";
 
 const nativeTools = [
   { name: "native_search", upstreamName: "doc_search" },
@@ -19,6 +23,7 @@ const nativeTools = [
 type WorkspaceInput = { workspaceId?: string; signal?: AbortSignal };
 type DocumentInput = WorkspaceInput & { docId: string };
 type SearchInput = WorkspaceInput & { query: string; docIds?: string[]; limit?: number };
+type CallNative = (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
 type NativeMcpOptions = {
   baseUrl: string;
   workspaceId?: string;
@@ -220,19 +225,24 @@ function httpFailure(status: number): ToolFailure {
   return new ToolFailure("Official AFFiNE MCP rejected the request.", "native_mcp_request_rejected");
 }
 
+function isSearchUnavailable(message: unknown): boolean {
+  return message === SEARCH_UNAVAILABLE || message === "Error executing tool: " + SEARCH_UNAVAILABLE;
+}
+
+function searchUnavailable(): ToolFailure {
+  return new ToolFailure(
+    "Official AFFiNE document search is unavailable on this instance.",
+    "native_mcp_search_unavailable",
+    "Supply specific docIds to search their Markdown with the native credential. For workspace-wide search, verify the AFFiNE search provider or explicitly use search_workspace in extended or hybrid mode.",
+  );
+}
+
 function rpcResult(value: unknown, id: number): Record<string, unknown> {
   if (!hasResponseId(value, id)) throw invalidResponse();
   const response = record(value)!;
   if (response.error !== undefined) {
     const upstreamError = record(response.error);
-    if (upstreamError?.message === "Error executing tool: SEARCH_UNAVAILABLE"
-      || upstreamError?.message === "SEARCH_UNAVAILABLE") {
-      throw new ToolFailure(
-        "Official AFFiNE document search is unavailable on this instance.",
-        "native_mcp_search_unavailable",
-        "Verify AFFiNE indexing or search provider availability.",
-      );
-    }
+    if (isSearchUnavailable(upstreamError?.message)) throw searchUnavailable();
     if (upstreamError?.code === -32601) {
       throw new ToolFailure("An official AFFiNE MCP operation is unavailable.", "native_mcp_tool_unavailable");
     }
@@ -257,6 +267,22 @@ function resultText(result: Record<string, unknown>): string {
     if (content?.type !== "text" || typeof content.text !== "string") throw invalidResponse();
     return content.text;
   }).join("\n");
+}
+
+function singleErrorText(result: Record<string, unknown>): string | undefined {
+  if (result.isError !== true || !Array.isArray(result.content) || result.content.length !== 1) return;
+  const content = record(result.content[0]);
+  if (content?.type === "text" && typeof content.text === "string") return content.text;
+}
+
+function assertReadIdentity(result: Record<string, unknown>, workspaceId: string, docId: string) {
+  // The current official response is Markdown text. Verify optional identity
+  // metadata against the requested document and the credential's workspace.
+  const identity = record(result.structuredContent);
+  if ([identity?.docId, identity?.doc_id].some(id => id !== undefined && id !== docId) ||
+    [identity?.workspaceId, identity?.workspace_id].some(id => id !== undefined && id !== workspaceId)) {
+    throw invalidResponse("Official AFFiNE MCP returned a different document or workspace than requested.");
+  }
 }
 
 export function createNativeMcpClient(options: NativeMcpOptions) {
@@ -303,7 +329,7 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
 
   async function run<T>(
     { workspaceId: requestedWorkspaceId, signal: parentSignal }: WorkspaceInput,
-    action: (call: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+    action: (call: CallNative, signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     if (requestedWorkspaceId !== undefined && requestedWorkspaceId !== workspaceId) {
       throw new ToolFailure(
@@ -329,7 +355,7 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
       }
       await request("notifications/initialized", {}, signal, protocolVersion);
       let nextId = 2;
-      return await action((method, params) => request(method, params, signal, protocolVersion, nextId++));
+      return await action((method, params) => request(method, params, signal, protocolVersion, nextId++), signal);
     } catch (error) {
       if (parentSignal?.aborted && signal.reason === parentSignal.reason) {
         throw new ToolFailure("Official AFFiNE MCP request cancelled.", "native_mcp_cancelled");
@@ -340,6 +366,71 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
       if (error instanceof ToolFailure) throw error;
       throw new ToolFailure("Could not reach official AFFiNE MCP.", "native_mcp_unavailable");
     }
+  }
+
+  async function readResult(call: CallNative, docId: string) {
+    const result = await call("tools/call", { name: "read_document", arguments: { docId } });
+    assertReadIdentity(result, workspaceId, docId);
+    return result;
+  }
+
+  async function scanSelectedMarkdown(call: CallNative, input: SearchInput, signal: AbortSignal) {
+    const docIds = [...new Set(input.docIds)];
+    if (!docIds.length) throw searchUnavailable();
+    if (docIds.some(docId => !validSearchId(docId) || docId === workspaceId)) {
+      throw new ToolFailure("Native Markdown search requires valid AFFiNE document IDs.", "invalid_arguments");
+    }
+    const coverage = {
+      scope: "selected_documents" as const,
+      requestedDocuments: docIds.length,
+      scannedDocuments: 0,
+      skippedDocuments: 0,
+      corpusTruncated: docIds.length > MAX_NATIVE_SCAN_DOCUMENTS,
+      resultLimitReached: false,
+    };
+    const hits: { docId: string; title: string; excerpt: string; visibility: "page" }[] = [];
+    let chars = 0;
+    for (const docId of docIds.slice(0, MAX_NATIVE_SCAN_DOCUMENTS)) {
+      signal.throwIfAborted();
+      if (chars >= MAX_NATIVE_SCAN_CHARS) {
+        coverage.corpusTruncated = true;
+        break;
+      }
+      let markdown: string;
+      try {
+        // This is the official read tool and enforces Doc.Read under the same
+        // native credential. Never fall back to GraphQL or broader credentials.
+        const result = await readResult(call, docId);
+        // Upstream reports missing and unreadable documents identically.
+        if (singleErrorText(result) === "Doc with id " + docId + " not found.") continue;
+        markdown = redact(resultText(result));
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof ToolFailure) || error.code !== "native_mcp_response_too_large") throw error;
+        coverage.corpusTruncated = true;
+        continue;
+      }
+      signal.throwIfAborted();
+      if (chars + markdown.length > MAX_NATIVE_SCAN_CHARS) {
+        coverage.corpusTruncated = true;
+        continue;
+      }
+      coverage.scannedDocuments++;
+      chars += markdown.length;
+      const excerpt = findWorkspaceSearchSnippet(markdown, input.query);
+      if (excerpt === undefined) continue;
+      if (hits.length >= (input.limit ?? 10)) {
+        coverage.resultLimitReached = true;
+      } else {
+        // Native read does not independently report a verified title.
+        hits.push({ docId: redact(docId), title: "", excerpt, visibility: "page" });
+      }
+    }
+    coverage.skippedDocuments = docIds.length - coverage.scannedDocuments;
+    const warnings = ["The official search provider is unavailable. Only Markdown returned by the native read tool was searched."];
+    if (coverage.skippedDocuments > 0) warnings.push("Some requested documents could not be scanned.");
+    if (coverage.corpusTruncated) warnings.push("The Markdown scan reached a size or document limit. Retry with fewer document IDs.");
+    return { workspaceId, retrievalMode: "scoped" as const, degradedReason: SEARCH_UNAVAILABLE, hits, coverage, warnings };
   }
 
   return {
@@ -370,22 +461,25 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
     readDocument(input: DocumentInput) {
       return run(input, async call => {
         const { docId } = input;
-        const result = await call("tools/call", { name: "read_document", arguments: { docId } });
-        // The current official response is Markdown text. When a server also
-        // supplies structured identity metadata, verify it against the request.
-        const identity = record(result.structuredContent);
-        if ([identity?.docId, identity?.doc_id].some(id => id !== undefined && id !== docId)) {
-          throw invalidResponse("Official AFFiNE MCP returned a different document than requested.");
-        }
+        const result = await readResult(call, docId);
         return { workspaceId, docId: redact(docId), markdown: redact(resultText(result)) };
       });
     },
     search(input: SearchInput) {
-      return run(input, async call => {
-        const result = await call("tools/call", {
-          name: "doc_search",
-          arguments: { query: input.query, doc_ids: input.docIds, limit: input.limit },
-        });
+      return run(input, async (call, signal) => {
+        let result: Record<string, unknown>;
+        try {
+          result = await call("tools/call", {
+            name: "doc_search",
+            arguments: { query: input.query, doc_ids: input.docIds, limit: input.limit },
+          });
+          if (isSearchUnavailable(singleErrorText(result))) throw searchUnavailable();
+        } catch (error) {
+          if (error instanceof ToolFailure && error.code === "native_mcp_search_unavailable") {
+            return scanSelectedMarkdown(call, input, signal);
+          }
+          throw error;
+        }
         const parsed = searchPayloadSchema.safeParse(parseJson(resultText(result)));
         if (!parsed.success) throw invalidResponse("Official AFFiNE MCP returned an invalid search result.");
         const { retrieval_mode, degraded_reason, hits } = parsed.data;
@@ -398,6 +492,9 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
             throw invalidResponse("Official AFFiNE MCP returned a hit outside the requested documents.");
           }
         }
+        // Upstream scoped retrieval may return arbitrary Markdown prefixes.
+        // Require actual literal matches in the requested documents instead.
+        if (retrieval_mode === "scoped") return scanSelectedMarkdown(call, input, signal);
         return {
           workspaceId,
           retrievalMode: retrieval_mode,
