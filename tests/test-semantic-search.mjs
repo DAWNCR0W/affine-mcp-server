@@ -200,6 +200,11 @@ try {
   const stop = new AbortController();
   stop.abort();
   await assert.rejects(embedWithOllama(config, [args.query], stop.signal), { name: "AbortError" });
+  // Unicode lowercasing can expand a single code point, e.g. dotted capital I.
+  // The exact match sits outside the initial excerpt.
+  blocks.get("paragraph").set("prop:text", new Y.Text("intro ".repeat(60) + "İstanbul deployment"));
+  const dotted = await semantic({ ...args, query: "İstanbul" });
+  assert.ok(dotted.results[0]?.snippet.includes("İstanbul deployment"));
   console.log("PASS semantic search, corpus relationships, Hangul, permission-scoped sources, direct local Ollama, redirect rejection and response validation");
 } finally {
   envKeys.forEach((key, index) => {

@@ -82,13 +82,21 @@ function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
 }
 
 /** Distinguish missing/denied docs from a broken upstream auth or permission API. */
-export async function hasDocumentAccess(gql: SearchGraphQL, workspaceId: string, docId: string): Promise<boolean> {
+export async function hasDocumentAccess(
+  gql: SearchGraphQL, workspaceId: string, docId: string, signal?: AbortSignal,
+): Promise<boolean> {
   try {
-    const data = await gql.request<{ workspace?: { id?: string; pageMeta?: { __typename?: string } | null } }>(
-      ACCESS_QUERY, { workspaceId, docId },
+    signal?.throwIfAborted();
+    const data = await waitForSearch(
+      gql.request<{ workspace?: { id?: string; pageMeta?: { __typename?: string } | null } }>(
+        ACCESS_QUERY, { workspaceId, docId }, signal,
+      ),
+      signal,
     );
+    signal?.throwIfAborted();
     return data?.workspace?.id === workspaceId && data.workspace.pageMeta?.__typename === "WorkspaceDocMeta";
   } catch (error) {
+    signal?.throwIfAborted();
     if (isDocumentUnavailable(error, workspaceId, docId)) return false;
     const knownFailure = error instanceof ToolFailure &&
       ["auth_required", "rate_limited", "upstream_unavailable"].includes(error.code);

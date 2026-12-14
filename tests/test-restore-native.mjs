@@ -1,4 +1,3 @@
-import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
 import * as Y from "yjs";
 import { WebSocketServer } from "ws";
@@ -46,10 +45,14 @@ const { operations } = parseMarkdownToOperations("See [README](./README.md) or [
 assert.equal(operations[0].type, "paragraph");
 relativeLinks.applyDelta(operations[0].deltas);
 const columns = new Y.Array();
-columns.push([new Y.Map([["id", "files"], ["name", "Files"], ["type", "attachment"]])]);
-const row = new Y.Map([["files", new Y.Map([["value", {
-  [originalBlob]: { id: originalBlob, order: "a0", name: "document.txt" },
-}]])]]);
+columns.push([
+  new Y.Map([["id", "files"], ["name", "Files"], ["type", "attachment"]]),
+  new Y.Map([["id", "related"], ["name", "Related"], ["type", "link"]]),
+]);
+const row = new Y.Map([
+  ["files", new Y.Map([["value", { [originalBlob]: { id: originalBlob, order: "a0", name: "document.txt" } }]])],
+  ["related", new Y.Map([["value", `affine://doc/${secondId}`]])],
+]);
 const surface = new Y.Map([["value", new Y.Map([["shape", new Y.Map([
   ["type", "shape"], ["comments", { "surface-comment": true }], ["rotate", 10],
 ])]])]]);
@@ -58,6 +61,7 @@ const first = source(firstId, "First title", [
     ["prop:text", inline], ["prop:comments", { "paragraph-comment": true }],
   ])],
   ["relative-links", block("relative-links", "affine:paragraph", [], [["prop:text", relativeLinks]])],
+  ["code-caption", block("code-caption", "affine:code", [], [["prop:caption", `LinkedPage:${secondId}`]])],
   ["link", block("link", "affine:embed-linked-doc", [], [["prop:pageId", secondId]])],
   ["bookmark", block("bookmark", "affine:bookmark", [], [
     ["prop:url", `${sourceBaseUrl}/workspace/${id}/${secondId}?mode=edgeless&blockIds=note#heading`],
@@ -74,6 +78,13 @@ const first = source(firstId, "First title", [
   ["database", block("database", "affine:database", [], [["prop:columns", columns], ["prop:cells", new Y.Map([["row", row]])]])],
 ]);
 const second = source(secondId, "Second title");
+const literalOnly = planNativeBackupRestore([
+  source("literal", "Literal caption", [["code", block("code", "affine:code", [], [["prop:caption", "LinkedPage:notes"]])]]),
+], routeOptions);
+const literalDoc = new Y.Doc();
+Y.applyUpdate(literalDoc, literalOnly.documents[0].update);
+assert.equal(literalDoc.getMap("blocks").get("code").get("prop:caption"), "LinkedPage:notes");
+literalDoc.destroy();
 assert.throws(() => planNativeBackupRestore([first], routeOptions), {
   code: "backup_native_external_document",
 });
@@ -84,6 +95,14 @@ assert.throws(() => planNativeBackupRestore([first, first, second]), { code: "ba
 
 const offlinePlan = planNativeBackupRestore([first, second], { sourceWorkspaceId: id, sourceBaseUrl });
 assert.equal(offlinePlan.needsDestinationRouting, true);
+const sameWorkspace = planNativeBackupRestore([first, second], {
+  ...routeOptions, destinationWorkspaceId: id, destinationBaseUrl: sourceBaseUrl,
+});
+const sameWorkspaceDoc = new Y.Doc();
+Y.applyUpdate(sameWorkspaceDoc, sameWorkspace.documents[0].update);
+assert.equal(sameWorkspaceDoc.getMap("blocks").get("database").get("prop:cells").get("row").get("related").get("value"),
+  `${sourceBaseUrl}/workspace/${id}/${sameWorkspace.documents[1].docId}`);
+sameWorkspaceDoc.destroy();
 const initial = planNativeBackupRestore([first, second], routeOptions);
 const plan = remapNativeBackupBlobs(initial, new Map([[originalBlob, restoredBlob]]));
 assert.deepEqual(plan.documents.map(doc => doc.docId), initial.documents.map(doc => doc.docId));
@@ -95,6 +114,7 @@ const restored = new Y.Doc();
 Y.applyUpdate(restored, plannedFirst.update);
 const blocks = restored.getMap("blocks");
 assert.equal(blocks.get("link").get("prop:pageId"), plannedSecond.docId);
+assert.equal(blocks.get("code-caption").get("prop:caption"), `LinkedPage:${secondId}`);
 const targetRoute = `${destinationBaseUrl}/workspace/${destination}/${plannedSecond.docId}`;
 assert.equal(blocks.get("bookmark").get("prop:url"), `${targetRoute}?mode=edgeless&blockIds=note#heading`);
 assert.equal(blocks.get("desktop-link").get("prop:url"), `${targetRoute}?mode=page#section`);
@@ -165,7 +185,10 @@ await new Promise((resolve, reject) => {
   fixture.once("error", reject);
 });
 
-const socket = await connectWorkspaceSocket(`ws://127.0.0.1:${fixture.address().port}`);
+// All writes target the test-owned in-memory server, regardless of AFFINE_BASE_URL.
+const { address, port } = fixture.address();
+assert.equal(address, "127.0.0.1");
+const socket = await connectWorkspaceSocket(`ws://${address}:${port}`);
 try {
   await joinWorkspace(socket, destination);
   await assert.rejects(validateNativeBackupRestoreTargets(socket, destination, offlinePlan), { code: "backup_native_invalid" });

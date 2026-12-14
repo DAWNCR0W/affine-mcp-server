@@ -39,7 +39,9 @@ type Inventory = {
   targets: AuditTarget[];
   nextOffset: number | null;
 };
-type AuditGraphQL = Pick<GraphQLClient, "request" | "getConnectionAuth">;
+type AuditGraphQL = Pick<GraphQLClient, "request" | "getConnectionAuth">
+  & Partial<Pick<GraphQLClient, "baseUrl">>;
+type AuditLinkContext = { workspaceId: string; baseUrl: string };
 
 function nativeFields(value: unknown): [string, unknown][] | undefined {
   if (value instanceof Y.Map) return [...value];
@@ -75,7 +77,28 @@ function readNativeUpdate(update: Uint8Array): Y.Doc {
   }
 }
 
-function collectReferences(blocks: Y.Map<unknown>): Set<string> {
+function localInlineDocId(raw: unknown, context: AuditLinkContext | undefined): string | undefined {
+  if (typeof raw !== "string" || !context) return;
+  const value = raw.trim();
+  try {
+    if (/^affine:\/\/doc\//i.test(value)) {
+      const match = /^\/([^/]+)\/?$/.exec(new URL(value).pathname);
+      return match ? decodeURIComponent(match[1]) : undefined;
+    }
+    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(value)) return;
+    const base = new URL(context.baseUrl);
+    const url = new URL(value, base.origin);
+    if (url.origin !== base.origin || url.username || url.password) return;
+    const prefix = base.pathname.replace(/\/+$/, "") + "/workspace/";
+    if (!url.pathname.startsWith(prefix)) return;
+    const path = /^([^/]+)\/([^/]+)\/?$/.exec(url.pathname.slice(prefix.length));
+    if (path && decodeURIComponent(path[1]) === context.workspaceId) return decodeURIComponent(path[2]);
+  } catch {
+    // Malformed or nonlocal links are ordinary content, not audit references.
+  }
+}
+
+function collectReferences(blocks: Y.Map<unknown>, context?: AuditLinkContext): Set<string> {
   const references = new Set<string>();
   let values = 0;
   function add(id: unknown) {
@@ -93,6 +116,8 @@ function collectReferences(blocks: Y.Map<unknown>): Set<string> {
       if (!entries) return;
       const reference = fieldsValue(value, "reference");
       if (fieldsValue(reference, "type") === "LinkedPage") add(fieldsValue(reference, "pageId"));
+      const attributes = fieldsValue(value, "attributes");
+      add(localInlineDocId(fieldsValue(attributes, "link"), context));
       entries.forEach(([, child]) => visit(child));
     }
   }
@@ -157,7 +182,14 @@ function fingerprintBody(blocks: Y.Map<unknown>, rootId: string): string | null 
     const props = [...block].filter(([key]) => key.startsWith("prop:") && (id !== rootId || key !== "prop:title"));
     if (flavour !== "affine:page" && flavour !== "affine:note" && flavour !== "affine:surface"
       && (flavour !== "affine:paragraph" || Boolean(titleValue(block.get("prop:text"))))) substantive = true;
-    if (flavour === "affine:surface" && nativeFields(block.get("prop:elements"))?.length) substantive = true;
+    if (flavour === "affine:surface") {
+      const elements = block.get("prop:elements");
+      const wrapped = fieldsValue(elements, "type") === "$blocksuite:internal:native$";
+      const collection = wrapped ? fieldsValue(elements, "value") : elements;
+      if (nativeFields(collection)?.some(([, element]) => typeof fieldsValue(element, "type") === "string")) {
+        substantive = true;
+      }
+    }
     emit("(" + JSON.stringify(flavour));
     valueOf(Object.fromEntries(props), depth + 1);
     const children = block.get("sys:children");
@@ -175,7 +207,7 @@ function fingerprintBody(blocks: Y.Map<unknown>, rootId: string): string | null 
   }
 }
 
-export function inspectAuditPage(update: Uint8Array, target: AuditTarget): AuditPage {
+export function inspectAuditPage(update: Uint8Array, target: AuditTarget, context?: AuditLinkContext): AuditPage {
   const doc = readNativeUpdate(update);
   try {
     const blocks = doc.getMap("blocks");
@@ -186,7 +218,7 @@ export function inspectAuditPage(update: Uint8Array, target: AuditTarget): Audit
       ...target,
       title: titleValue(fieldsValue(root, "prop:title")),
       fingerprint: fingerprintBody(blocks, rootId),
-      references: collectReferences(blocks),
+      references: collectReferences(blocks, context),
     };
   } finally {
     doc.destroy();
@@ -315,14 +347,16 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
     throw new ToolFailure("Use distinct page IDs or a bounded inventory page in the selected workspace.", "invalid_arguments");
   }
   const deadline = AbortSignal.timeout(AUDIT_TIMEOUT_MS);
+  const requestSignal = callerSignal ? AbortSignal.any([deadline, callerSignal]) : deadline;
   callerSignal?.throwIfAborted();
   const scoped = await gql.request<{ workspace?: { id?: string } }>(
-    "query WorkspaceAuditScope($workspaceId: String!) { workspace(id: $workspaceId) { id } }", { workspaceId },
+    "query WorkspaceAuditScope($workspaceId: String!) { workspace(id: $workspaceId) { id } }", { workspaceId }, requestSignal,
   );
   if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
   deadline.throwIfAborted();
   callerSignal?.throwIfAborted();
   const { endpoint, cookie, bearer } = await gql.getConnectionAuth();
+  const baseUrl = gql.baseUrl ?? new URL(endpoint).origin;
   const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
   const stop = () => { socket.disconnect(); };
   deadline.addEventListener("abort", stop, { once: true });
@@ -338,19 +372,22 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
     const pages: AuditPage[] = [];
     let bytes = 0;
     let truncated = false;
-    for (const target of inventory.targets) {
+    let targetIndex = 0;
+    for (; targetIndex < inventory.targets.length; targetIndex++) {
+      const target = inventory.targets[targetIndex];
       callerSignal?.throwIfAborted();
       if (deadline.aborted || bytes >= MAX_TOTAL_SNAPSHOT_BYTES) {
         truncated = true;
         break;
       }
       try {
-        if (!await hasDocumentAccess(gql, workspaceId, target.docId)) continue;
+        const allowed = await hasDocumentAccess(gql, workspaceId, target.docId, requestSignal);
         callerSignal?.throwIfAborted();
         if (deadline.aborted) {
           truncated = true;
           break;
         }
+        if (!allowed) continue;
         if (target.inTrash === true) {
           statuses.set(target.docId, "trashed");
           continue;
@@ -362,12 +399,15 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
         }
         if (!snapshot.missing) continue;
         const update = decodeDocumentSnapshotBase64(snapshot.missing);
+        // An item that cannot fit on an otherwise empty batch is unreadable;
+        // advancing past it prevents a cursor from returning the same item forever.
+        if (update.length > MAX_TOTAL_SNAPSHOT_BYTES) continue;
         if (bytes + update.length > MAX_TOTAL_SNAPSHOT_BYTES) {
           truncated = true;
           break;
         }
         bytes += update.length;
-        pages.push(inspectAuditPage(update, target));
+        pages.push(inspectAuditPage(update, target, { workspaceId, baseUrl }));
         statuses.set(target.docId, "readable");
       } catch {
         callerSignal?.throwIfAborted();
@@ -377,9 +417,12 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
         }
       }
     }
+    const nextOffset = truncated && inventory.scope !== "selected_documents"
+      ? (offset ?? 0) + targetIndex
+      : inventory.nextOffset;
     return {
       workspaceId,
-      ...summarizeWorkspaceAudit(pages, statuses, inventory.scope, inventory.nextOffset, inventory.targets.length, truncated),
+      ...summarizeWorkspaceAudit(pages, statuses, inventory.scope, nextOffset, inventory.targets.length, truncated),
     };
   } finally {
     deadline.removeEventListener("abort", stop);

@@ -33,27 +33,33 @@ test("native blob references include image, attachment, rich-text links, and bot
   const doc = new Y.Doc();
   try {
     block(doc, "image", "affine:image").set("prop:sourceId", "image-1.png");
-    block(doc, "attachment", "affine:attachment").set("prop:sourceId", "attachment-1.pdf");
+    const attachment = block(doc, "attachment", "affine:attachment");
+    attachment.set("prop:sourceId", "attachment-1.pdf");
+    attachment.set("prop:name", "affine://blob/attachment-filename");
+    attachment.set("prop:caption", "affine://blob/literal-caption");
     const paragraph = block(doc, "text", "affine:paragraph");
     const body = new Y.Text();
     body.insert(0, "affine://blob/plain-prose", { link: "  AFFINE://BLOB/linked%2Dpdf  " });
     paragraph.set("prop:text", body);
-    paragraph.set("prop:url", "https://example.invalid/images/external");
+    paragraph.set("prop:url", "affine://blob/native-url");
     const database = block(doc, "database", "affine:database");
     const columns = new Y.Array();
-    columns.insert(0, [{ id: "file", type: "attachment" }, { id: "number", type: "number" }]);
+    columns.insert(0, [
+      { id: "file", type: "attachment" }, { id: "number", type: "number" }, { id: "urlCell", type: "link" },
+    ]);
     database.set("prop:columns", columns);
     database.set("prop:cells", {
       row1: {
-        file: { value: { "db-native": { id: "db-native", name: "native.bin", order: "a0" } } },
+        file: { value: { "db-native": { id: "db-native", name: "affine://blob/db-native-filename", order: "a0" } } },
         number: { value: { ignored: { id: "ignore-not-attachment" } } },
+        urlCell: { value: "affine://blob/db-link" },
       },
       row2: {
-        file: { value: [{ sourceId: "db-legacy", name: "legacy.bin" }, { sourceId: "image-1.png", name: "existing.png" }] },
+        file: { value: [{ sourceId: "db-legacy", name: "affine://blob/db-legacy-filename" }, { sourceId: "image-1.png", name: "existing.png" }] },
       },
     });
     assert.deepEqual(collectNativeBackupBlobKeys(doc), [
-      "attachment-1.pdf", "db-legacy", "db-native", "image-1.png", "linked-pdf",
+      "attachment-1.pdf", "db-legacy", "db-link", "db-native", "image-1.png", "linked-pdf", "native-url",
     ]);
     doc.getMap("blocks").get("image").set("prop:sourceId", "https://example.invalid/remote-image");
     assert.throws(() => collectNativeBackupBlobKeys(doc), { code: "invalid_backup_blob" });
@@ -79,7 +85,12 @@ test("strict blob wire validation checks budget, duplicates, canonical encoding,
   assert.throws(() => validateBackupBlobs([canonicalBlob, canonicalBlob], bytes.length * 2), { code: "invalid_backup_blob" });
 });
 
-async function fixture(t, { scoped = false, uploadResult = contentKey } = {}) {
+async function fixture(t, {
+  scoped = false,
+  uploadResult = contentKey,
+  sourceMediaType = "application/octet-stream",
+  targetMediaType = sourceMediaType,
+} = {}) {
   const requests = [];
   const stored = new Map([[`source/${sourceKey}`, bytes]]);
   const sourceDocIds = new Set(["source:source-doc"]);
@@ -132,7 +143,8 @@ async function fixture(t, { scoped = false, uploadResult = contentKey } = {}) {
       response.writeHead(404).end();
       return;
     }
-    response.writeHead(200, { "content-type": "application/octet-stream", "content-length": payload.length }).end(payload);
+    const mediaType = workspaceId === "source" ? sourceMediaType : targetMediaType;
+    response.writeHead(200, { "content-type": mediaType, "content-length": payload.length }).end(payload);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -182,6 +194,46 @@ test("source-scoped backup uses source and restored document IDs and reports pen
   assert.equal(restored.uploaded[0].status, "verified");
   assert.ok(requests.some(({ url }) => url.pathname.includes("/blobs/v1/") && url.searchParams.get("docId") === "source-doc"));
   assert.ok(requests.some(({ url }) => url.pathname.includes("/blobs/v1/") && url.searchParams.get("docId") === "destination-doc"));
+});
+
+test("media type verification accepts case and transport parameters but rejects a type change", async t => {
+  const match = await fixture(t, {
+    sourceMediaType: "TEXT/PLAIN; charset=UTF-8",
+    targetMediaType: "text/plain; charset=us-ascii",
+  });
+  const matchingBackup = await captureBackupBlobs(match.gql, "source", [sourceKey], bytes.length);
+  assert.equal(matchingBackup[0].mimeType, "text/plain");
+  const matchingRestore = await restoreBackupBlobs(match.gql, "target", matchingBackup);
+  assert.equal(matchingRestore.uploaded[0].status, "verified");
+
+  const mismatch = await fixture(t, { sourceMediaType: "text/plain", targetMediaType: "application/octet-stream" });
+  const mismatchedBackup = await captureBackupBlobs(mismatch.gql, "source", [sourceKey], bytes.length);
+  const targetPath = `target/${contentKey}`;
+  mismatch.stored.set(targetPath, bytes);
+  await assert.rejects(restoreBackupBlobs(mismatch.gql, "target", mismatchedBackup), {
+    reasonCode: "backup_blob_media_type_mismatch",
+    writeMayHaveApplied: false,
+  });
+  assert.equal(mismatch.requests.some(request => request.method === "POST"), false);
+  mismatch.stored.delete(targetPath);
+  await assert.rejects(restoreBackupBlobs(mismatch.gql, "target", mismatchedBackup), {
+    reasonCode: "backup_blob_media_type_mismatch",
+    writeMayHaveApplied: true,
+  });
+});
+
+test("source-scoped verification rejects matching bytes served with a different media type", async t => {
+  const { gql, sourceDocIds } = await fixture(t, {
+    scoped: true, sourceMediaType: "text/plain", targetMediaType: "application/octet-stream",
+  });
+  const backup = await captureBackupBlobs(gql, "source", [sourceKey], bytes.length, new Map([[sourceKey, "source-doc"]]));
+  const restored = await restoreBackupBlobs(gql, "target", backup);
+  sourceDocIds.add("target:destination-doc");
+  await assert.rejects(
+    verifyRestoredBackupBlobs(gql, "target", backup, restored, new Map([[sourceKey, "destination-doc"]])),
+    { reasonCode: "backup_blob_media_type_mismatch", writeMayHaveApplied: true },
+  );
+  assert.deepEqual(restored.pendingVerification, [sourceKey]);
 });
 
 test("destination collision and unexpected server storage keys produce an honest partial receipt", async t => {

@@ -66,7 +66,7 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
         break;
       }
       seen.add(location);
-      const exact = findWorkspaceSearchSnippet(passage, query.toLowerCase());
+      const exact = findWorkspaceSearchSnippet(passage, query);
       const excerpt = Array.from(passage);
       const snippet = exact ?? (
         (offset > 0 ? "…" : "") + excerpt.slice(0, 260).join("") + (excerpt.length > 260 ? "…" : "")

@@ -76,6 +76,31 @@ test("current native checkpoint omits deleted Yjs contents and includes readable
   cloned.destroy();
 });
 
+test("native code captions survive backup and mark the Markdown supplement as lossy", () => {
+  const doc = fixture();
+  try {
+    const code = doc.getMap("blocks").get("paragraph");
+    code.set("sys:flavour", "affine:code");
+    code.set("prop:text", new Y.Text("print(42)"));
+    code.set("prop:language", "python");
+    code.set("prop:caption", "");
+    assert.equal(describeNativeBackupDocument("source", doc, true).markdownLossy, false);
+    code.set("prop:caption", "Example output");
+    const archived = describeNativeBackupDocument("source", doc, true);
+    assert.equal(archived.markdownLossy, true);
+    assert.match(archived.markdown, /print\(42\)/);
+    assert.doesNotMatch(archived.markdown, /Example output/);
+    const cloned = loadSnapshotDocument(Buffer.from(archived.nativeBase64, "base64"));
+    try {
+      assert.equal(cloned.getMap("blocks").get("paragraph").get("prop:caption"), "Example output");
+    } finally {
+      cloned.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+});
+
 test("portable manifest binds native bytes, Markdown and the selected source identity", () => {
   const original = makeWorkspaceBackupBundle("workspace", [page("first"), page("second")], [], {
     sourceBaseUrl: "https://affine.example/path/",

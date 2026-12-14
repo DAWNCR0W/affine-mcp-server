@@ -13,7 +13,7 @@ const missingId = "missing-doc";
 const outsideId = "outside-doc";
 const archivedId = "archived-doc";
 
-function makePage(id, title, targets) {
+function makePage(id, title, targets, padding = "", links = []) {
   const document = new Y.Doc();
   const blocks = document.getMap("blocks");
   const root = new Y.Map();
@@ -24,20 +24,21 @@ function makePage(id, title, targets) {
   blocks.set(id, root);
   const paragraph = new Y.Map();
   paragraph.set("sys:flavour", "affine:paragraph");
-  const text = new Y.Text("Shared body ");
+  const text = new Y.Text("Shared body " + padding);
   paragraph.set("prop:text", text);
   blocks.set(textId, paragraph);
   for (const pageId of targets) text.insert(text.length, " ", { reference: { type: "LinkedPage", pageId } });
+  for (const link of links) text.insert(text.length, " link", { link });
   const update = Y.encodeStateAsUpdate(document);
   document.destroy();
   return update;
 }
 
-function makeInventory() {
+function makeInventory(ids = [nativePageId, duplicatePageId, deniedId, missingId, archivedId]) {
   const document = new Y.Doc();
   const pages = new Y.Array();
   document.getMap("meta").set("pages", pages);
-  for (const docId of [nativePageId, duplicatePageId, deniedId, missingId, archivedId]) {
+  for (const docId of ids) {
     const page = new Y.Map();
     page.set("id", docId);
     if (docId === archivedId) page.set("trashDate", 100);
@@ -58,6 +59,33 @@ assert.deepEqual([...source.references], targets);
 assert.match(source.fingerprint, /^[a-f0-9]{64}$/);
 assert.equal(source.fingerprint, duplicate.fingerprint, "block IDs and page title are not body content");
 assert.notEqual(source.fingerprint, different.fingerprint, "linked content participates in body fingerprints");
+
+const baseUrl = "https://affine.example/prefix";
+const inline = inspectAuditPage(makePage("inline", "Root", [], "", [
+  "/prefix/workspace/audit-workspace/local-page?mode=edgeless",
+  "https://affine.example/prefix/workspace/audit-workspace/same-origin",
+  "https://unrelated.example/prefix/workspace/audit-workspace/other-origin",
+  "/prefix/workspace/other-workspace/other-page",
+  "affine://doc/native-uri",
+]), { docId: "inline" }, { workspaceId, baseUrl });
+assert.deepEqual([...inline.references], ["local-page", "same-origin", "native-uri"]);
+
+function surfacePage(populated) {
+  const document = new Y.Doc();
+  const blocks = document.getMap("blocks");
+  blocks.set("page", new Y.Map([["sys:flavour", "affine:page"], ["sys:children", ["surface"]]]));
+  const elements = new Y.Map();
+  if (populated) elements.set("element", new Y.Map([["type", "shape"]]));
+  blocks.set("surface", new Y.Map([
+    ["sys:flavour", "affine:surface"],
+    ["prop:elements", new Y.Map([["type", "$blocksuite:internal:native$"], ["value", elements]])],
+  ]));
+  const update = Y.encodeStateAsUpdate(document);
+  document.destroy();
+  return update;
+}
+assert.equal(inspectAuditPage(surfacePage(false), { docId: "empty" }).fingerprint, null);
+assert.match(inspectAuditPage(surfacePage(true), { docId: "canvas" }).fingerprint, /^[a-f0-9]{64}$/);
 
 const snapshots = new Map([
   [nativePageId, sourceUpdate],
@@ -135,6 +163,50 @@ try {
   const inventory = await auditWorkspace(gql, { workspaceId });
   assert.deepEqual(inventory.referenceIssues.find(row => row.sourceDocId === nativePageId)?.trashedTargetDocIds, [archivedId]);
   assert.equal(inventory.coverage.nextOffset, null);
+
+  const budgetIds = Array.from({ length: 8 }, (_, index) => `budget-${index}`);
+  snapshots.set(workspaceId, makeInventory(budgetIds));
+  const padding = "a".repeat(3_500_000);
+  for (const docId of budgetIds.slice(1, 6)) snapshots.set(docId, makePage(docId, "Budget", [], padding));
+  snapshots.set(budgetIds[6], Buffer.alloc(4 * 1024 * 1024 + 1));
+  snapshots.set(budgetIds[7], makePage(budgetIds[7], "Last", []));
+  const budgetPage = await auditWorkspace(gql, { workspaceId, offset: 1 });
+  assert.equal(budgetPage.coverage.truncated, true);
+  assert.equal(budgetPage.coverage.scannedDocuments, 4);
+  assert.equal(budgetPage.coverage.nextOffset, 5, "resume on the first page that did not fit");
+  assert.equal(observedLoads.at(-1), budgetIds[5]);
+  observedLoads.length = 0;
+  const remainder = await auditWorkspace(gql, { workspaceId, offset: budgetPage.coverage.nextOffset });
+  assert.deepEqual(observedLoads, [workspaceId, ...budgetIds.slice(5)]);
+  assert.equal(remainder.coverage.scannedDocuments, 2);
+  assert.equal(remainder.coverage.skippedDocuments, 1, "advance past a single oversized unreadable page");
+  assert.equal(remainder.coverage.nextOffset, null);
+
+  const controller = new AbortController();
+  let startedPermission;
+  const permissionStarted = new Promise(resolve => { startedPermission = resolve; });
+  let observedPermissionAbort = false;
+  observedLoads.length = 0;
+  const slowPermissionAudit = auditWorkspace({
+    ...gql,
+    async request(query, variables, signal) {
+      if (variables.docId !== nativePageId) return gql.request(query, variables);
+      assert.ok(signal);
+      startedPermission();
+      return new Promise(resolve => {
+        signal.addEventListener("abort", () => {
+          observedPermissionAbort = true;
+          resolve({ workspace: { id: workspaceId, pageMeta: null } });
+        }, { once: true });
+      });
+    },
+  }, { workspaceId, docIds: [nativePageId] }, controller.signal);
+  await permissionStarted;
+  const cancellation = new Error("audit cancellation fixture");
+  controller.abort(cancellation);
+  await assert.rejects(slowPermissionAudit, error => error === cancellation);
+  assert.equal(observedPermissionAbort, true);
+  assert.deepEqual(observedLoads, []);
   await assert.rejects(
     auditWorkspace(gql, { workspaceId, docIds: [nativePageId], offset: 1 }),
     error => error?.code === "invalid_arguments",

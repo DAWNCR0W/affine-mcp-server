@@ -15,6 +15,7 @@ const MAX_BLOB_REQUEST_MS = 25_000;
 const MIME_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const HEX_SHA256 = /^[a-f0-9]{64}$/;
 const BLOB_URI_PREFIX = "affine://blob/";
+const NATIVE_URL_FIELDS = new Set(["url", "href", "link", "src", "prop:url", "prop:iframeUrl", "iframeUrl"]);
 
 export type BackupBlob = {
   key: string;
@@ -98,15 +99,26 @@ function arrayValues(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-function collectDatabaseBlobs(block: Y.Map<unknown>, add: (value: unknown) => void): void {
-  const columns = new Set(arrayValues(block.get("prop:columns"))
-    .filter(column => recordValue(column, "type") === "attachment")
-    .map(column => recordValue(column, "id"))
-    .filter((id): id is string => typeof id === "string"));
+function collectDatabaseBlobs(
+  block: Y.Map<unknown>,
+  add: (value: unknown) => void,
+  inspectLink: (value: unknown) => void,
+): void {
+  const columns = new Map<string, "attachment" | "link">();
+  for (const column of arrayValues(block.get("prop:columns"))) {
+    const id = recordValue(column, "id");
+    const type = recordValue(column, "type");
+    if (typeof id === "string" && (type === "attachment" || type === "link")) columns.set(id, type);
+  }
   if (!columns.size) return;
   for (const [, row] of recordEntries(block.get("prop:cells"))) {
     for (const [column, cell] of recordEntries(row)) {
-      if (!columns.has(column)) continue;
+      const type = columns.get(column);
+      if (type === "link") {
+        inspectLink(recordValue(cell, "value"));
+        continue;
+      }
+      if (type !== "attachment") continue;
       const attachments = recordValue(cell, "value");
       if (attachments == null) continue;
       if (attachments instanceof Y.Array || Array.isArray(attachments)) {
@@ -129,21 +141,31 @@ export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
     keys.add(keyFrom(value));
     if (keys.size > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
   }
-  function inspect(value: unknown, depth: number): void {
+  function inspectLink(value: unknown) {
+    if (typeof value === "string" && /^affine:\/\/blob(?:[/.]|$)/i.test(value.trim())) {
+      add(backupBlobKeyFromUri(value));
+    }
+  }
+  function inspect(value: unknown, depth: number, field?: string): void {
     if (--valuesRemaining < 0 || depth > 64) invalidBlob("Document exceeds the supported blob reference scan limits.");
     if (typeof value === "string") {
-      if (/^affine:\/\/blob(?:[/.]|$)/i.test(value.trim())) add(backupBlobKeyFromUri(value));
+      if (field !== undefined && NATIVE_URL_FIELDS.has(field)) inspectLink(value);
       return;
     }
     if (value instanceof Y.Text) {
-      for (const item of value.toDelta()) inspect(item.attributes, depth + 1);
+      for (const item of value.toDelta()) {
+        for (const [key, attribute] of recordEntries(item.attributes)) {
+          if (!key.startsWith("comment-")) inspect(attribute, depth + 1, key);
+        }
+      }
       return;
     }
     if (value instanceof Y.Array || Array.isArray(value)) {
-      for (const child of arrayValues(value)) inspect(child, depth + 1);
+      const elementField = Array.isArray(value) ? field : undefined;
+      for (const child of arrayValues(value)) inspect(child, depth + 1, elementField);
       return;
     }
-    for (const [, child] of recordEntries(value)) inspect(child, depth + 1);
+    for (const [key, child] of recordEntries(value)) inspect(child, depth + 1, key);
   }
   for (const block of doc.getMap("blocks").values()) {
     if (!(block instanceof Y.Map)) invalidBlob("Backup contains unsupported native block data.");
@@ -152,7 +174,7 @@ export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
       const source = block.get("prop:sourceId");
       if (source != null && source !== "") add(source);
     } else if (flavour === "affine:database") {
-      collectDatabaseBlobs(block, add);
+      collectDatabaseBlobs(block, add, inspectLink);
     }
     inspect(block, 0);
   }
@@ -294,6 +316,9 @@ export async function captureBackupBlobs(
 function assertMatchingBlob(result: Awaited<ReturnType<typeof readBackupBlob>>, blob: BackupBlob): void {
   if (!result || result.bytes.length !== blob.sizeBytes || digest(result.bytes) !== blob.sha256) {
     throw new ToolFailure("Destination blob failed byte integrity verification.", "backup_blob_integrity_failed");
+  }
+  if (result.mimeType !== blob.mimeType) {
+    throw new ToolFailure("Destination blob media type differs from the backup.", "backup_blob_media_type_mismatch");
   }
 }
 

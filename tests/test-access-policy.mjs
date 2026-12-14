@@ -94,6 +94,32 @@ for (const name of [
   rejected(workspace, name, { workspaceId: "alpha", docId: "draft" });
 }
 
+// Archive titles and Markdown describe the source workspace. Only the actual
+// restore destination and its confirmation authorize AFFiNE access.
+const migration = createAccessPolicy({ AFFINE_ALLOWED_WORKSPACES: "alpha" }, "alpha");
+const crossWorkspaceBackup = {
+  sourceWorkspaceId: "beta",
+  documents: [
+    { sourceDocId: "start", markdown: "[Other](/workspace/beta/other)" },
+    { sourceDocId: "other", markdown: "Included page." },
+  ],
+};
+for (const dryRun of [undefined, true, false]) {
+  const confirmation = dryRun === false ? { confirmWorkspaceId: "alpha" } : {};
+  migration.assertAllowed("restore_workspace_backup", {
+    bundle: crossWorkspaceBackup, dryRun, ...confirmation,
+  });
+  migration.assertAllowed("restore_workspace_backup", {
+    workspaceId: "alpha", bundle: crossWorkspaceBackup, dryRun, ...confirmation,
+  });
+  rejected(migration, "restore_workspace_backup", {
+    workspaceId: "beta", bundle: crossWorkspaceBackup, dryRun, confirmWorkspaceId: "beta",
+  });
+}
+rejected(migration, "restore_workspace_backup", {
+  workspaceId: "alpha", bundle: crossWorkspaceBackup, dryRun: false, confirmWorkspaceId: "beta",
+});
+
 const restricted = createAccessPolicy({
   AFFINE_ALLOWED_WORKSPACES: "alpha,beta",
   AFFINE_ALLOWED_DOCUMENTS: "alpha/draft,alpha/reference,beta/other",

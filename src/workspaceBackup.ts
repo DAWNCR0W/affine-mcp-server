@@ -110,11 +110,14 @@ function nativePageTitle(doc: Y.Doc) {
 function exportPortableMarkdown(doc: Y.Doc) {
   const blocksById = new Map<string, MarkdownRenderableBlock>();
   let pageId = "";
+  let omittedCodeCaption = false;
   const title = nativePageTitle(doc);
   for (const [id, block] of doc.getMap("blocks")) {
     if (!(block instanceof Y.Map)) continue;
     const flavour = stringOrNull(block.get("sys:flavour"));
     if (flavour === "affine:page") pageId = id;
+    // Fenced Markdown exports the program, but has no field for a native caption.
+    if (flavour === "affine:code" && richTextValueToString(block.get("prop:caption"))) omittedCodeCaption = true;
     const rawText = block.get("prop:text");
     const checked = block.get("prop:checked");
     blocksById.set(id, {
@@ -152,7 +155,7 @@ function exportPortableMarkdown(doc: Y.Doc) {
   return {
     title,
     markdown: result.markdown,
-    markdownLossy: result.lossy || result.stats.unsupportedInlineAttributeCount > 0
+    markdownLossy: omittedCodeCaption || result.lossy || result.stats.unsupportedInlineAttributeCount > 0
       || result.stats.blockCount !== blocksById.size,
   };
 }

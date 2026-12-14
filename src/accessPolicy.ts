@@ -177,7 +177,11 @@ function assertReferences(
     }
   };
 
-  const pending: Array<readonly [string, unknown]> = Object.entries(args);
+  // A restore bundle describes the source workspace. The restore handler
+  // validates its contents and remaps native references into the destination.
+  const pending: Array<readonly [string, unknown]> = Object.entries(args).filter(([field]) =>
+    name !== "restore_workspace_backup" || field !== "bundle",
+  );
   while (pending.length) {
     const [field, value] = pending.pop()!;
     if (value == null) continue;

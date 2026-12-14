@@ -239,7 +239,7 @@ function cloneSnapshot(update: Uint8Array, context: RenameReferences): { update:
       invalid("Native backup contains too many or deeply nested values.");
     }
     if (typeof value === "string") {
-      if (field === INLINE_LINK || (typeof field === "string" && URL_FIELDS.has(field)) || /^(?:affine:\/\/(?:blob|doc)\/|LinkedPage:)/i.test(value)) {
+      if (field === INLINE_LINK || (typeof field === "string" && URL_FIELDS.has(field))) {
         return remapUrl(value, context, undefined, field === INLINE_LINK);
       }
       return value;
