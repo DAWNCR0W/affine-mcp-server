@@ -61,8 +61,19 @@ export function extractRuntimeConfigVariables(sourceTexts) {
 export function extractRelativeMarkdownTargets(markdown) {
   const targets = [];
   const linkPattern = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-  for (const match of markdown.matchAll(linkPattern)) {
-    let target = match[1].replace(/^<|>$/g, "");
+  // README uses a <picture> for its light and dark canvas examples.
+  const imagePattern = /<(?:img|source)\b[^>]*?\s(src|srcset)=["']([^"']+)["']/gi;
+  const links = Array.from(markdown.matchAll(linkPattern), match => match[1]);
+  for (const [, attribute, value] of markdown.matchAll(imagePattern)) {
+    if (value.startsWith("data:")) continue;
+    if (attribute.toLowerCase() === "srcset") {
+      links.push(...value.split(",").map(item => item.trim().split(/\s+/, 1)[0]));
+    } else {
+      links.push(value);
+    }
+  }
+  for (const link of links) {
+    let target = link.replace(/^<|>$/g, "");
     if (/^(?:[a-z]+:|#)/i.test(target)) continue;
     target = target.split("#", 1)[0].split("?", 1)[0];
     if (!target) continue;

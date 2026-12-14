@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Verify the requested public sharing state, workspace initialization, profile changes and document revisions before reporting success. Reject incomplete snapshots during patching, template cloning and export.
 - Isolate operation receipts by upstream headers, validate write confirmations, honor saved login settings and skip expired cookies. Propagate cancellation through the local HTTP bridge and semantic search.
 - Reject ambiguous or lossy database keys and keep literal apostrophes in third-party CSV. Use `spreadsheetEscaped: true` to reverse formula protection when reimporting this server's CSV exports.
-- Preserve native attachment data and connector label positions. Check download lengths before committing file output and reject inconsistent pagination or history data.
+- Preserve native attachment data and connector label positions. Check download lengths before committing file output. Report unconfirmed blob deletions or cleanup when AFFiNE might have applied the change before an error. Reject inconsistent pagination or history data.
 - Verify official MCP scoped hits against the selected documents' Markdown when the search provider is unavailable. Report incomplete coverage and keep native credentials separate.
 - Prevent writes from incomplete Yjs snapshots, destructive edits to shared block trees, ambiguous table layouts and accidental removal of database rows with stored cells.
 - Preserve template row values, document links, page-visible notes, connector bindings and label bounds. Reject truncated file downloads and verify attachments before snapshot recovery.

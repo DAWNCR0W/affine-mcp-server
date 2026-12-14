@@ -720,17 +720,23 @@ async function testBlobReceipts() {
   const failedDelete = assertStableFailure(
     await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }),
     "blob_delete_failed",
+    "unconfirmed",
   );
+  assert.equal("deleted" in failedDelete, false);
+  assert.match(failedDelete.recoveryGuidance, /may have applied/);
   assert.match(failedDelete.error, /blob service unavailable/);
   const failedCleanup = assertStableFailure(
     await cleanupBlobs({ workspaceId: "workspace-1", confirmWorkspaceId: "workspace-1" }),
     "blob_cleanup_failed",
+    "unconfirmed",
   );
+  assert.equal("blobsReleased" in failedCleanup, false);
+  assert.match(failedCleanup.recoveryGuidance, /may have applied/);
   assert.match(failedCleanup.error, /blob service unavailable/);
 
   behavior = "false";
-  assertStableFailure(await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }), "blob_delete_failed");
-  assertStableFailure(await cleanupBlobs({ workspaceId: "workspace-1", confirmWorkspaceId: "workspace-1" }), "blob_cleanup_failed");
+  assertStableFailure(await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }), "blob_delete_failed", "unconfirmed");
+  assertStableFailure(await cleanupBlobs({ workspaceId: "workspace-1", confirmWorkspaceId: "workspace-1" }), "blob_cleanup_failed", "unconfirmed");
 
   behavior = true;
   const deleted = parseToolResult(await deleteBlob({ workspaceId: "workspace-1", key: "blob-1" }));

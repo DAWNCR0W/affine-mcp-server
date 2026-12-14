@@ -35,7 +35,7 @@ export function registerUserCRUDTools(server: McpServer, gql: GraphQLClient) {
         || (name !== undefined && updated.name !== name)
         || (avatarUrl !== undefined && updated.avatarUrl !== avatarUrl
           && !(avatarUrl === "" && updated.avatarUrl === null))) {
-        return toolError("AFFiNE did not confirm the requested profile changes.", {
+        return toolError("AFFiNE did not confirm the profile update.", {
           code: "profile_update_failed",
           recoveryGuidance: "Read current_user before retrying because the profile update may have applied.",
         });

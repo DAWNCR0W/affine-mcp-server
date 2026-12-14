@@ -103,6 +103,18 @@ try {
     });
     assert.equal(saved.result.content.length, 1, `${fixture.name} outputPath returns metadata only`);
     assert.deepEqual(await readFile(outputPath), fixture.bytes);
+    // Detach each verified fixture before exercising permanent deletion.
+    // Never issue a second delete after a lost or ambiguous response.
+    const removed = (await call('delete_block', {
+      workspaceId, docId, blockId, expectedRevision: (await call('get_doc_revision', { workspaceId, docId })).receipt.revision,
+    })).receipt;
+    assert.equal(removed.deleted, true);
+    const source = (await call('read_doc', { workspaceId, docId })).receipt;
+    assert.ok(!source.blocks.some(block => block.sourceId === key), 'fixture is still referenced');
+    blobKeys.delete(key);
+    const deletion = (await call('delete_blob', { workspaceId, key, permanently: true, confirmKey: key })).receipt;
+    assert.equal(deletion.deleted, true);
+    assert.equal(deletion.key, key);
     console.log(`PASS blob live ${fixture.name}: read_doc blob reference, upload/download bytes, MIME, size, SHA-256 and outputPath file`);
   }
 } catch (error) {

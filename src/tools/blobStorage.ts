@@ -1290,13 +1290,16 @@ export function registerBlobTools(
       return toolError(signal?.aborted ? blobCancelled("delete", requestStarted) : error, {
         code: signal?.aborted ? "blob_delete_cancelled" : "blob_delete_failed",
         retryable: false,
+        recoveryGuidance: requestStarted
+          ? "The storage change may have applied. Inspect the workspace and storage state before retrying."
+          : undefined,
         data: {
           kind: "blob.delete",
-          status: signal?.aborted && requestStarted ? "unconfirmed" : "failed",
+          status: requestStarted ? "unconfirmed" : "failed",
           key,
           workspaceId,
           permanently,
-          deleted: false,
+          ...(!requestStarted ? { deleted: false } : {}),
         },
       });
     }
@@ -1360,11 +1363,14 @@ export function registerBlobTools(
       return toolError(signal?.aborted ? blobCancelled("cleanup", requestStarted) : error, {
         code: signal?.aborted ? "blob_cleanup_cancelled" : "blob_cleanup_failed",
         retryable: false,
+        recoveryGuidance: requestStarted
+          ? "The storage change may have applied. Inspect the workspace and storage state before retrying."
+          : undefined,
         data: {
           kind: "blob.cleanup",
-          status: signal?.aborted && requestStarted ? "unconfirmed" : "failed",
+          status: requestStarted ? "unconfirmed" : "failed",
           workspaceId,
-          blobsReleased: false,
+          ...(!requestStarted ? { blobsReleased: false } : {}),
         },
       });
     }

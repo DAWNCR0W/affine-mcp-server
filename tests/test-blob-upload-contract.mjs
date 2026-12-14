@@ -441,7 +441,7 @@ async function testToolContract() {
     expectToolFailure(await deleteBlob({ workspaceId: "workspace-1", key: "blob-key" }), {
       code: "blob_delete_failed",
       retryable: false,
-      status: "failed",
+      status: "unconfirmed",
       error: /blob deletion timed out/,
     }, "delete exception");
     mutationBehavior.cleanup = "throw";
@@ -451,7 +451,7 @@ async function testToolContract() {
     }), {
       code: "blob_cleanup_failed",
       retryable: false,
-      status: "failed",
+      status: "unconfirmed",
       error: /blob cleanup timed out/,
     }, "cleanup exception");
 
