@@ -8,7 +8,7 @@ Run `affine-mcp setup` after installing the CLI. Choose which AFFiNE connection 
 | `native` | Workspace MCP capabilities, document reading, and search through AFFiNE's workspace MCP endpoint | A workspace MCP token for the selected workspace |
 | `hybrid` | Extended tools and workspace MCP reads and search in the same client | Both credential types |
 
-Use `extended` when you are unsure. Choose the `essentials` tool profile for common reading and editing, `knowledge` for retrieving and organizing information, `project` for structured project work, `canvas` for visual editing, `migration` for moving content, or `automation` for a broad scripted workflow. Native and hybrid setup default to `knowledge` so the native tools remain visible. Use `--profile full` in hybrid mode when you need the extended writing tools as well.
+Use `extended` when you are unsure. The `essentials` profile has 15 tools for common reading, editing, and looking up write receipts. Connection mode and access policies can reduce the effective tool list. Choose `knowledge` for retrieving and organizing information, `project` for structured project work, `canvas` for visual editing, `migration` for moving content, or `automation` for a broad scripted workflow. Native and hybrid setup default to `knowledge` so the native tools remain visible. Use `--profile full` in hybrid mode when you need the extended writing tools as well.
 
 ```bash
 affine-mcp setup --mode extended --profile project --client codex

@@ -12,7 +12,7 @@ Each operation ID belongs to the current caller and AFFiNE connection. Credentia
 
 1. Check the write tool's input schema for `operationId` and generate a new UUID for the intended write.
 2. Include the UUID with the apply call. Omit it from dry runs and from canvas previews. When changing a request, assign the revised write a fresh ID after reconciling any earlier attempt.
-3. If the reply is lost, call `get_operation_status` with the same ID and caller identity.
+3. If the reply is lost, call `get_operation_status` with the same ID and caller identity. The `essentials` profile includes this lookup. Workspace or document access restrictions can hide it. An identical retry with the original arguments and operation ID then returns the stored receipt when available.
 
 | State | Meaning and next action |
 | --- | --- |

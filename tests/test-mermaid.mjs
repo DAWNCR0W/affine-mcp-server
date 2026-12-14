@@ -108,6 +108,12 @@ test('returns line-specific errors before accepting render directives or unsuppo
     rejects(`flowchart TD\n${line}`, 'UNSUPPORTED_SYNTAX', 2);
   }
   rejects('mindmap\n  root\n    ::icon(fa fa-book)', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    Task:::urgent', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    Task["Do work"]:::urgent', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    "Task":::urgent', 'UNSUPPORTED_SYNTAX', 3);
+  assert.deepEqual(parseMermaid('mindmap\nroot\n  "Task:::literal"\n  Named["Task:::literal"]').nodes.map(node => node.label), [
+    'root', 'Task:::literal', 'Task:::literal',
+  ]);
   rejects('mindmap\n\troot', 'UNSUPPORTED_SYNTAX', 2);
   rejects('mindmap\nroot\nsecond root', 'INVALID_SYNTAX', 3);
   rejects('mindmap\nroot((label))\n  root[duplicate]', 'INVALID_SYNTAX', 3);

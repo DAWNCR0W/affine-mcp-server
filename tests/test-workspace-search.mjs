@@ -6,6 +6,9 @@ import * as Y from "yjs";
 import { z } from "zod/v3";
 import { GraphQLClient } from "../dist/graphqlClient.js";
 import { registerSearchTools } from "../dist/tools/search.js";
+import { collectWorkspaceSearchCorpus, findWorkspaceSearchSnippet } from "../dist/workspaceSearch.js";
+
+process.env.AFFINE_WS_JOIN_MODE = "legacy";
 
 const workspaceId = "test-workspace";
 const visible = "readable-doc";
@@ -22,9 +25,10 @@ function add(id, flavour, children, fields = {}) {
   return block;
 }
 const richText = value => new Y.Text(value);
-add("page", "affine:page", ["note", "surface", "canvas-note"], { "prop:title": richText("Release fixture") });
-add("note", "affine:note", ["sentence", "table", "database"]);
+add("page", "affine:page", ["note", "surface", "canvas-note"], { "prop:title": richText("Release fixture " + "a".repeat(260) + " rare-title-needle") });
+add("note", "affine:note", ["sentence", "greek", "table", "database"]);
 add("sentence", "affine:paragraph", [], { "prop:text": richText("앞부분. 첫 회의록  릴리스 일정은 월요일.".normalize("NFD")) });
+add("greek", "affine:paragraph", [], { "prop:text": richText("ΟΣΑ literal [a.] text") });
 add("canvas-note", "affine:note", ["canvas-note-text"], { "prop:displayMode": "edgeless" });
 add("canvas-note-text", "affine:paragraph", [], { "prop:text": richText("캔버스 전용 메모") });
 add("orphan", "affine:paragraph", [], { "prop:text": richText("Hidden orphan-only phrase.") });
@@ -42,12 +46,19 @@ const surface = new Y.Map([
 add("surface", "affine:surface", ["frame"], { "prop:elements": surface });
 add("frame", "affine:frame", [], { "prop:childElementIds": new Y.Map([["shape", true], ["canvas-note", true]]) });
 
-let unavailable = false;
+let unavailable;
 let deniedBySchema = false;
+let useNativeDenialMessage = false;
+let permissionHttpStatus = 200;
+let cancelOnPermission;
+let stallJoin = false;
+let joinCount = 0;
+let saturateIndex = false;
 const requests = [];
 const loads = [];
 const http = createServer(async (request, response) => {
   let data;
+  let status = 200;
   if (request.url === "/info") data = { compatibility: "0.27.4" };
   else {
     let body = "";
@@ -58,23 +69,40 @@ const http = createServer(async (request, response) => {
     if (query.includes("WorkspaceSearchScope")) data = { data: { workspace: { id: workspaceId } } };
     if (query.includes("WorkspaceSearchIndex")) {
       assert.match(query, /searchDocs\(input: \$input\) \{ docId title blockId highlight \}/);
-      assert.deepEqual(variables.input, { keyword: "release", limit: 5 });
-      data = unavailable ? { errors: [{ message: 'Cannot query field "searchDocs" on type "WorkspaceType".' }] } :
-        { data: { workspace: { id: workspaceId, searchDocs: [
-          { docId: inaccessible, title: "Restricted title", blockId: "private", highlight: "Restricted content" },
-          { docId: visible, title: "Release fixture", blockId: "sentence", highlight: "a <b>release</b> hit" },
-          { docId: workspaceId, title: "Root record", blockId: "root", highlight: "Private workspace metadata" },
-        ] } } };
+      assert.equal(variables.input.keyword, "release");
+      assert.equal(variables.input.limit, 20);
+      const searchDocs = [
+        { docId: inaccessible, title: "Restricted title", blockId: "private", highlight: "Restricted content" },
+        { docId: visible, title: "Release fixture", blockId: "sentence", highlight: "a <b>release</b> hit" },
+        { docId: workspaceId, title: "Root record", blockId: "root", highlight: "Private workspace metadata" },
+      ];
+      if (saturateIndex) {
+        while (searchDocs.length < variables.input.limit) {
+          searchDocs.push({ docId: "not-readable-" + searchDocs.length, title: "Hidden", blockId: "hidden", highlight: "Secret" });
+        }
+      }
+      data = unavailable ? { errors: [{ message: unavailable }] } :
+        { data: { workspace: { id: workspaceId, searchDocs } } };
     }
     if (query.includes("WorkspaceSearchDocumentAccess")) {
       assert.match(query, /pageMeta\(pageId: \$docId\)/);
-      if (deniedBySchema) data = { errors: [{ message: "Unknown field pageMeta" }] };
+      cancelOnPermission?.abort();
+      if (permissionHttpStatus !== 200) {
+        status = permissionHttpStatus;
+        data = { errors: [{ message: "Permission service route not found" }] };
+      } else if (deniedBySchema) data = { errors: [{ message: "Unknown field pageMeta" }] };
       else if (variables.docId === visible) data = { data: { workspace: { id: workspaceId, pageMeta: { __typename: "WorkspaceDocMeta" } } } };
-      else if (variables.docId === inaccessible) data = { errors: [{ message: "Forbidden", extensions: { code: "FORBIDDEN" } }] };
-      else data = { errors: [{ message: "Doc not found", extensions: { code: "DOC_NOT_FOUND" } }] };
+      else if (variables.docId === inaccessible) {
+        data = { errors: [useNativeDenialMessage
+          ? { message: "You do not have permission to perform Doc.Read action on doc " + inaccessible + "." }
+          : { message: "Forbidden", extensions: { code: "FORBIDDEN" } }] };
+      } else data = { errors: [{
+        message: "Doc " + variables.docId + " under Space " + workspaceId + " not found.",
+        extensions: { code: "DOC_NOT_FOUND" },
+      }] };
     }
   }
-  response.writeHead(200, { "Content-Type": "application/json" });
+  response.writeHead(status, { "Content-Type": "application/json" });
   response.end(JSON.stringify(data));
 });
 const wss = new WebSocketServer({ server: http });
@@ -88,8 +116,10 @@ wss.on("connection", client => {
     const split = packet.indexOf("[");
     const ack = packet.slice(2, split);
     const [event, payload] = JSON.parse(packet.slice(split));
-    if (event === "space:join") client.send(`43${ack}[{}]`);
-    else if (event === "space:load-doc") {
+    if (event === "space:join") {
+      joinCount++;
+      if (!stallJoin) client.send(`43${ack}[{}]`);
+    } else if (event === "space:load-doc") {
       loads.push(payload.docId);
       assert.equal(payload.docId, visible);
       const result = { data: { missing: Buffer.from(Y.encodeStateAsUpdate(ordinary)).toString("base64") } };
@@ -100,7 +130,7 @@ wss.on("connection", client => {
 http.listen(0, "127.0.0.1");
 await once(http, "listening");
 const baseUrl = `http://127.0.0.1:${http.address().port}`;
-const gql = new GraphQLClient({ endpoint: baseUrl + "/graphql", baseUrl });
+const gql = new GraphQLClient({ endpoint: baseUrl + "/graphql", baseUrl: baseUrl + "/affine" });
 let registration;
 registerSearchTools({
   registerTool(name, options, handler) {
@@ -115,23 +145,36 @@ async function search(args, signal = new AbortController().signal) {
 }
 try {
   const indexed = await search({ query: "release", limit: 5 });
-  assert.deepEqual(indexed.coverage, { scope: "workspace_index", resultLimitReached: false });
+  assert.deepEqual(indexed.coverage, { scope: "workspace_index", resultLimitReached: false, indexCoverageLimited: false });
   assert.deepEqual(indexed.results, [{
     docId: visible,
     title: "Release fixture",
     kind: "indexed",
     snippet: "a release hit",
     locator: { blockId: "sentence" },
-    deepLink: `${baseUrl}/workspace/${workspaceId}/${visible}?blockIds=sentence`,
+    deepLink: `${baseUrl}/affine/workspace/${workspaceId}/${visible}?blockIds=sentence`,
   }]);
   assert.equal(loads.length, 0);
   assert(!JSON.stringify(indexed).includes("Restricted"));
   assert(!JSON.stringify(indexed).includes("Root record"));
 
-  unavailable = true;
-  await assert.rejects(search({ query: "release", limit: 5 }), { code: "workspace_search_index_unavailable" });
+  saturateIndex = true;
+  const narrowed = await search({ query: "release", limit: 1 });
+  assert.deepEqual(narrowed.results.map(result => result.docId), [visible]);
+  assert.deepEqual(narrowed.coverage, { scope: "workspace_index", resultLimitReached: true, indexCoverageLimited: true });
+  assert(!JSON.stringify(narrowed).includes("not-readable-"));
+  saturateIndex = false;
+  for (const message of [
+    'Cannot query field "searchDocs" on type "WorkspaceType".',
+    'Search index for Space test-workspace is not ready yet.',
+    'Search index is temporarily unavailable.',
+  ]) {
+    unavailable = message;
+    await assert.rejects(search({ query: "release", limit: 5 }), error =>
+      error.code === "workspace_search_index_unavailable" && error.recoveryGuidance.includes('explicit'));
+  }
   assert.equal(loads.length, 0, "unavailable index must not silently start a scan");
-  unavailable = false;
+  unavailable = undefined;
 
   const before = requests.length;
   await assert.rejects(search({ query: "release", mode: "indexed", docIds: [visible] }), { code: "invalid_arguments" });
@@ -146,6 +189,28 @@ try {
   await assert.rejects(search({ query: "release", docIds: [visible] }, controller.signal), { name: "AbortError" });
   assert.equal(requests.length, before);
 
+  cancelOnPermission = new AbortController();
+  await assert.rejects(search({ query: "release", docIds: [inaccessible] }, cancelOnPermission.signal), { name: "AbortError" });
+  cancelOnPermission = undefined;
+  for (const [status, code] of [[401, "auth_required"], [429, "rate_limited"], [500, "upstream_unavailable"]]) {
+    permissionHttpStatus = status;
+    await assert.rejects(search({ query: "release", docIds: [visible] }), { code });
+    await assert.rejects(search({ query: "release", limit: 5 }), { code });
+  }
+  permissionHttpStatus = 200;
+  assert.equal(loads.length, 0);
+
+  stallJoin = true;
+  const joinsBefore = joinCount;
+  const expired = await collectWorkspaceSearchCorpus(gql, workspaceId, [visible], { deadlineMs: 350 });
+  assert.equal(joinCount, joinsBefore + 1, "exercise an in-flight join");
+  assert.deepEqual(expired.coverage, {
+    scope: "selected_documents", requestedDocuments: 1, scannedDocuments: 0, skippedDocuments: 1, corpusTruncated: true,
+  });
+  assert.equal(loads.length, 0);
+  stallJoin = false;
+
+  useNativeDenialMessage = true;
   const scanned = await search({ query: "릴리스 일정", docIds: [visible, inaccessible, missing] });
   assert.deepEqual(scanned.coverage, {
     scope: "selected_documents", requestedDocuments: 3, scannedDocuments: 1, skippedDocuments: 2,
@@ -162,16 +227,25 @@ try {
   assert.deepEqual(resultFor("database_cell").locator, { blockId: "database", rowId: "row", columnId: "status" });
   const canvas = resultFor("canvas");
   assert.deepEqual(canvas.locator, { elementId: "shape", frameId: "frame", mode: "edgeless" });
-  assert.equal(canvas.deepLink, `${baseUrl}/workspace/${workspaceId}/${visible}?mode=edgeless&elementIds=shape`);
+  assert.equal(canvas.deepLink, `${baseUrl}/affine/workspace/${workspaceId}/${visible}?mode=edgeless&elementIds=shape`);
   const note = (await search({ query: "캔버스 전용 메모", docIds: [visible], kinds: ["canvas"] })).results[0];
   assert.deepEqual(note.locator, { blockId: "canvas-note-text", canvasBlockId: "canvas-note", mode: "edgeless", frameId: "frame" });
-  assert.equal(note.deepLink, baseUrl + "/workspace/" + workspaceId + "/" + visible + "?mode=edgeless&blockIds=canvas-note");
+  assert.equal(note.deepLink, baseUrl + "/affine/workspace/" + workspaceId + "/" + visible + "?mode=edgeless&blockIds=canvas-note");
   const narrow = await search({ query: "릴리스 일정", docIds: [visible], kinds: ["database_cell"] });
   assert.deepEqual(narrow.results.map(({kind}) => kind), ["database_cell"]);
   const limited = await search({ query: "릴리스 일정", docIds: [visible], limit: 1 });
   assert.equal(limited.results.length, 1);
   assert.equal(limited.coverage.resultLimitReached, true);
   assert.equal((await search({ query: "orphan-only", docIds: [visible] })).results.length, 0);
+
+  const greek = await search({ query: "ΟΣ", docIds: [visible] });
+  assert.equal(greek.results[0]?.snippet, "ΟΣΑ literal [a.] text");
+  assert.equal((await search({ query: "[a.]", docIds: [visible] })).results[0]?.locator.blockId, "greek");
+  assert.equal(findWorkspaceSearchSnippet("Α " + "İ".repeat(81) + "needle" + "x".repeat(300), "needle")?.includes("needle"), true);
+  const title = (await search({ query: "rare-title-needle", docIds: [visible], kinds: ["title"] })).results[0];
+  assert.equal(title.title.length, 240);
+  assert.doesNotMatch(title.title, /rare-title-needle/);
+  assert.match(title.snippet, /rare-title-needle/);
 
   deniedBySchema = true;
   const beforeDenied = loads.length;

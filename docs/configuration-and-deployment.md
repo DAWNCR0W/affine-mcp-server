@@ -149,15 +149,22 @@ cross-origin plain HTTP (except between loopback servers) are rejected.
 | `AFFINE_EMAIL` | Self-hosted email/password sign-in | Recommended for current self-hosted AFFiNE; must be paired with `AFFINE_PASSWORD` |
 | `AFFINE_PASSWORD` | Self-hosted email/password sign-in | Use a dedicated least-privilege account for unattended deployments |
 
+### Official MCP and saved preferences
+
+| Variable | Purpose |
+| --- | --- |
+| `AFFINE_MCP_MODE` | Select extended (default), native, or hybrid. The environment overrides the saved [setup](setup.md) mode. |
+| `AFFINE_NATIVE_MCP_TOKEN` | Separate workspace credential for [official MCP](native-mcp.md) requests in native and hybrid modes. |
+
+When the token variable is absent, the saved key is used only if the normalized AFFiNE base URL and workspace ID both match the saved configuration. Changing either requires a matching credential. Keep explicit `--env` snippets private because they can include credentials.
+
 ### Tool filtering
 
-These controls are environment-only and are not read from the saved config file.
+The profile can be saved by setup. Environment overrides and the remaining controls below are configured at launch.
 
 | Variable | Purpose |
 | --- | --- |
 | `AFFINE_TOOL_PROFILE` | Override the [setup](setup.md) profile. Choose full, compact, read_only, core, authoring, essentials, knowledge, project, canvas, automation, or migration. |
-| `AFFINE_MCP_MODE` | Select extended (default), native, or hybrid. See [official MCP integration](native-mcp.md). |
-| `AFFINE_NATIVE_MCP_TOKEN` | Separate workspace credential used only with the official endpoint. |
 | `AFFINE_ALLOWED_WORKSPACES` | Optional comma-separated workspace IDs. See [access policy](access-policy.md). |
 | `AFFINE_ALLOWED_DOCUMENTS` | Comma-separated workspaceId/docId pairs. Hides unscoped operations. |
 | `AFFINE_ALLOWED_TOOLS` | Comma-separated tool names, further restricted by profile and denied groups. |
@@ -221,7 +228,7 @@ These controls are environment-only and are not read from the saved config file.
 
 Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Decisions expire after 60 seconds (5 seconds for unavailable metadata); at most 100 decisions are cached per process. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period. Discovery responses over 64 KiB follow the same unavailable-metadata fallback.
 
-Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
+Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. On a batch document read that returns `NOT_IN_SPACE`, the client renews the subscription and retries the read once within the original timeout. It never replays a write for this error. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
 
 A join timeout names the event, client version, and protocol. Check `/info` visibility and `AFFINE_WS_JOIN_MODE` before increasing the timeout. `sync_version_rejected` means the join was not accepted (check the client-version requirement); `sync_version_unsupported` means the server advertises an unverified pre-beta.3 batch generation; beta.2 is not supported. `sync_protocol_mismatch` means the server omitted or echoed another protocol. The batch override explicitly assumes the beta.3 contract and does not enable beta.2 support. `WORKSPACE_SYNC_UNAVAILABLE` means the selected protocol does not match workspace lifecycle activation. Confirm the server state before changing `AFFINE_WS_PROTOCOL_VERSION`.
 

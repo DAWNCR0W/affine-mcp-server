@@ -7,8 +7,12 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import * as Y from "yjs";
 import { z } from "zod/v3";
 import { createOperationRegistry } from "../src/operations.ts";
+import { coordinateTool } from "../src/toolCoordination.ts";
+import { activeDocumentMutation } from "../src/util/documentMutation.ts";
+import { documentRevision } from "../src/util/documentRevision.ts";
 import { text } from "../src/util/mcp.ts";
 
 const fixtureScope = "server-and-actor-a";
@@ -116,6 +120,44 @@ if (process.argv[2] === "--child") {
     assert.equal((await operations.status(previewId)).state, "unknown");
     await assert.rejects(registry("").status(previewId), rejected("operation_store_disabled"));
     assert.ok(!(await Promise.all((await readdir(directory)).map(file => readFile(path.join(directory, file), "utf8")))).join("").includes(secret));
+
+    // Invalid apply requests never reserve an ID. A corrected request can
+    // reuse that ID, and the reservation already exists on handler dispatch.
+    const revisionDoc = new Y.Doc();
+    const expectedRevision = documentRevision(revisionDoc);
+    const snapshot = Buffer.from(Y.encodeStateAsUpdate(revisionDoc)).toString("base64");
+    revisionDoc.destroy();
+    for (const [tool, apply] of [
+      ["upsert_database_rows", { dryRun: false }],
+      ["import_database_csv", { dryRun: false }],
+      ["mermaid_to_canvas", { mode: "apply" }],
+      ["auto_layout_canvas", { mode: "apply" }],
+    ]) {
+      const operationId = `revision-required-${tool}`;
+      const docId = `doc-${tool}`;
+      const workspaceId = "test-workspace";
+      let dispatched = 0;
+      const inputSchema = "dryRun" in apply
+        ? { docId: z.string(), dryRun: z.boolean().optional() }
+        : { docId: z.string(), mode: z.enum(["preview", "apply"]).default("preview") };
+      const coordinated = coordinateTool(tool, inputSchema, async () => {
+        dispatched += 1;
+        assert.equal((await reopened.status(operationId)).state, "in_progress");
+        activeDocumentMutation(workspaceId)?.observeSnapshot(snapshot);
+        return text({ ok: true, docId });
+      }, { endpoint: "https://affine.example/graphql", workspaceId });
+      const tracked = operations.wrap(tool, coordinated.inputSchema, coordinated.handler);
+      const { structuredContent: rejectedApply } = await tracked.handler({ ...apply, docId, operationId }, {});
+      assert.equal(rejectedApply.code, "invalid_arguments");
+      assert.equal(rejectedApply.operation, undefined);
+      assert.match(rejectedApply.error, /expectedRevision/);
+      assert.equal((await reopened.status(operationId)).state, "unknown");
+      assert.equal(dispatched, 0);
+      const { structuredContent: corrected } = await tracked.handler({ ...apply, docId, operationId, expectedRevision }, {});
+      assert.equal(corrected.operation.state, "applied");
+      assert.equal(corrected.operation.receipt.docId, docId);
+      assert.equal(dispatched, 1);
+    }
 
     // A running operation is visible to the owning process and cannot be repeated.
     let started;

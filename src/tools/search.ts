@@ -42,11 +42,11 @@ export function registerSearchTools(server: McpServer, gql: GraphQLClient, defau
           'Use mode "scan" with explicit docIds to apply the narrower scope.',
         );
       }
-      const { hits, resultLimitReached } = await searchWorkspaceIndex(gql, workspaceId, args.query, limit, extra?.signal);
+      const { hits, resultLimitReached, indexCoverageLimited } = await searchWorkspaceIndex(gql, workspaceId, args.query, limit, extra?.signal);
       return text({
         workspaceId,
         mode,
-        coverage: { scope: "workspace_index", resultLimitReached },
+        coverage: { scope: "workspace_index", resultLimitReached, indexCoverageLimited },
         results: hits.map(hit => ({
           ...hit,
           kind: "indexed",
@@ -60,7 +60,7 @@ export function registerSearchTools(server: McpServer, gql: GraphQLClient, defau
       kinds: args.kinds,
       signal: extra?.signal,
     });
-    const needle = normalizeWorkspaceSearchText(args.query).toLowerCase();
+    const needle = normalizeWorkspaceSearchText(args.query);
     const results = [];
     let resultLimitReached = false;
     for (const { text: content, ...hit } of entries) {

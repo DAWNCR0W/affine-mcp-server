@@ -11,10 +11,10 @@ const write = async (name, inputs, preview) => {
   assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
   return result.structuredContent;
 };
-const source = `flowchart LR
-  A["작업 계획"] -->|"검토 결과"| B{"승인"}
+const source = String.raw`flowchart LR
+  A["작업 계획"] -->|"검토\n결과"| B{"승인\n확인"}
   B --- C("발행")
-  C --> C
+  C -->|"재검토"| C
 `;
 const origin = { x: 2000, y: 2000 };
 try {
@@ -25,6 +25,8 @@ try {
   assert.equal(preview.revision, beforeRevision);
   assert.equal(preview.nodes.length, 3);
   assert.equal(preview.edges.length, 3);
+  assert.equal(preview.edges[0].label, "검토\n결과");
+  assert.equal(preview.nodes.find(node => node.id === "B").label, "승인\n확인");
   assert(preview.nodes.every(node => node.elementId === undefined && node.width > 0 && node.height > 0));
   assert.equal(fixture.pushes, 0);
   const missingRevision = await fixture.raw("mermaid_to_canvas", { ...input, mode: "apply" });
@@ -47,6 +49,8 @@ try {
   assert.notEqual(created.revision, current.revision);
   assert.equal(created.revision, (await fixture.call("get_doc_revision")).revision);
   assert.deepEqual(created.nodes.map(box), current.nodes.map(box));
+  assert.deepEqual(created.nodes.map(node => node.label), current.nodes.map(node => node.label));
+  assert.deepEqual(created.edges.map(edge => edge.label), current.edges.map(edge => edge.label));
   assert(created.nodes.every(node => typeof node.elementId === "string"));
   const a = idOf(created, "A");
   const b = idOf(created, "B");
@@ -62,14 +66,18 @@ try {
   assert(A.get("text") instanceof Y.Text);
   assert.equal(A.get("text").toString(), "작업 계획");
   assert.equal(B.get("shapeType"), "diamond");
+  assert.equal(B.get("text").toString(), "승인\n확인");
   assert.equal(C.get("radius"), 0.2);
-  assert.equal(ab.get("text").toString(), "검토 결과");
+  assert.equal(ab.get("text").toString(), "검토\n결과");
   assert.equal(ab.get("source").id, a);
   assert.equal(ab.get("target").id, b);
   assert.equal(bc.get("rearEndpointStyle"), "None");
   assert.equal(cc.get("source").id, c);
   assert.equal(cc.get("target").id, c);
   assert.notDeepEqual(cc.get("source").position, cc.get("target").position);
+  const [cx, cy, cw] = JSON.parse(C.get("xywh"));
+  const [loopLabelX, loopLabelY, , loopLabelHeight] = cc.get("labelXYWH");
+  assert(loopLabelX > cx + cw && loopLabelY + loopLabelHeight < cy);
   const label = ab.get("labelXYWH");
   const connectorPorts = [ab.get("source"), ab.get("target")];
   C.set("lockedBySelf", true);
@@ -81,6 +89,8 @@ try {
     elementIds: [a, b, c], fixedElementIds: [a], direction: "TB",
     origin: { x: 3000, y: 3500 },
   };
+  const far = await fixture.call("add_surface_element", { type: "shape", x: 10_000_001, y: 10_000_001 });
+  const farBefore = values.get(far.elementId).get("xywh");
   const beforeLayout = fixture.pushes;
   const layout = await fixture.call("auto_layout_canvas", options);
   assert.equal(layout.mode, "preview");
@@ -95,7 +105,17 @@ try {
   assert.equal(C.get("xywh"), cBefore);
   assert.deepEqual([ab.get("source"), ab.get("target")], connectorPorts);
   assert.notDeepEqual(ab.get("labelXYWH"), label);
-  assert.equal(ab.get("text").toString(), "검토 결과");
+  assert.equal(ab.get("text").toString(), "검토\n결과");
+
+  assert.equal(values.get(far.elementId).get("xywh"), farBefore);
+  ab.set("frontEndpointStyle", "Arrow");
+  ab.set("rearEndpointStyle", "None");
+  const reversed = await fixture.call("auto_layout_canvas", { elementIds: [a, b], direction: "LR", origin });
+  assert(reversed.nodes.find(node => node.id === b).x < reversed.nodes.find(node => node.id === a).x);
+  assert.deepEqual(reversed.edges.map(({ source, target, directed }) => ({ source, target, directed })), [
+    { source: a, target: b, directed: true },
+  ]);
+  assert.deepEqual([ab.get("source"), ab.get("target")], connectorPorts);
 
   // A member of a native group stays put even when explicitly selected.
   await fixture.call("add_surface_element", { type: "group", children: [b] });

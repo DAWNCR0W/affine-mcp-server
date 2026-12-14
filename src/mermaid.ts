@@ -217,7 +217,18 @@ function parseMindmap(lines: SourceLine[], nodes: Map<string, MermaidNode>, edge
       if (reader.rest && !reader.comment()) reader.unsupported("Mindmap nodes support only one plain or shaped label per line.");
       if (nodes.has(explicitId)) reader.invalid("Mindmap node IDs must be unique.");
     }
-    node ??= { id: `mindmap-node:${number}`, label: reader.plainLabel(reader.rest), shape: "rectangle" };
+    if (!node) {
+      let label: string;
+      if (reader.rest.startsWith('"')) {
+        label = reader.quoted();
+        reader.spaces();
+        if (reader.rest && !reader.comment()) reader.unsupported("Mindmap nodes support only one plain or shaped label per line.");
+      } else {
+        if (reader.rest.includes(":::")) reader.unsupported("Mindmap class directives are unsupported.");
+        label = reader.rest;
+      }
+      node = { id: `mindmap-node:${number}`, label: reader.plainLabel(label), shape: "rectangle" };
+    }
 
     while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
     const parent = stack[stack.length - 1];

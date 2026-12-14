@@ -4,7 +4,7 @@ import type { GraphQLClient } from "./graphqlClient.js";
 import { toolAnnotationsFor, type ToolName } from "./toolSurface.js";
 import { documentRevision, isDocumentRegistered } from "./util/documentRevision.js";
 import { DocumentMutation, documentRevisionUnavailable, runDocumentMutation } from "./util/documentMutation.js";
-import { text, toolError } from "./util/mcp.js";
+import { text, toolError, ToolFailure } from "./util/mcp.js";
 import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
 import { assertToolSyncWritable, connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
@@ -24,6 +24,23 @@ const DOCUMENT_CONTENT_MUTATIONS = new Set<ToolName>([
   "add_table_rows", "update_table_cell", "update_table_column_widths",
   "delete_table_column", "delete_table_row", "insert_table_column",
 ]);
+const ROW_SYNC_TOOLS = new Set(["upsert_database_rows", "import_database_csv"]);
+const CANVAS_PLAN_TOOLS = new Set(["auto_layout_canvas", "mermaid_to_canvas"]);
+
+/** Check revision inputs before reserving a durable operation or dispatching a write. */
+export function requiredApplyRevision(name: string, args: Record<string, unknown>): ToolFailure | undefined {
+  if (args.expectedRevision) return;
+  if (ROW_SYNC_TOOLS.has(name) && args.dryRun === false) {
+    return new ToolFailure("Run a dry run first and supply its expectedRevision before synchronizing rows.", "invalid_arguments");
+  }
+  if (CANVAS_PLAN_TOOLS.has(name) && args.mode === "apply") {
+    return new ToolFailure(
+      "A matching expectedRevision is required to apply a diagram plan.",
+      "invalid_arguments",
+      "Preview the operation first and reuse its revision when applying with the same inputs.",
+    );
+  }
+}
 
 export async function currentDocumentRevision(gql: GraphQLClient, workspaceId: string, docId: string) {
   const { endpoint, cookie, bearer } = await gql.getConnectionAuth();
@@ -79,15 +96,11 @@ export function coordinateTool(
   return {
     inputSchema: schema,
     handler: async (args: Record<string, any>, extra: any) => {
-      const syncRows = name === "upsert_database_rows" || name === "import_database_csv";
-      const preview = (syncRows || name === "revert_doc_snapshot" || name === "restore_workspace_backup") ? args.dryRun !== false
-        : (name === "auto_layout_canvas" || name === "mermaid_to_canvas") && args.mode !== "apply";
+      const preflightFailure = requiredApplyRevision(name, args);
+      if (preflightFailure) return toolError(preflightFailure);
+      const preview = (ROW_SYNC_TOOLS.has(name) || name === "revert_doc_snapshot" || name === "restore_workspace_backup") ? args.dryRun !== false
+        : CANVAS_PLAN_TOOLS.has(name) && args.mode !== "apply";
       if (write && !preview) assertToolSyncWritable(name);
-      if (syncRows && !preview && !args.expectedRevision) {
-        return toolError("Run a dry run first and supply its expectedRevision before synchronizing rows.", {
-          code: "invalid_arguments",
-        });
-      }
       // Workspace administrative tools use id, not workspaceId.
       const workspaceId = name === "update_workspace" || name === "delete_workspace"
         ? args.id

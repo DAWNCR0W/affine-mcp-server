@@ -8,6 +8,7 @@ export const SEARCH_KINDS = ["title", "block", "table_cell", "database_cell", "c
 export type SearchKind = typeof SEARCH_KINDS[number];
 export const MAX_SCAN_DOCUMENTS = 20;
 export const MAX_SEARCH_LIMIT = 50;
+const MAX_INDEX_CANDIDATES = 100;
 const MAX_CORPUS_ENTRIES = 5000;
 const MAX_CORPUS_CHARS = 1_000_000;
 const MAX_ENTRY_CHARS = 12_000;
@@ -58,8 +59,26 @@ const ACCESS_QUERY = `query WorkspaceSearchDocumentAccess($workspaceId: String!,
   workspace(id: $workspaceId) { id pageMeta(pageId: $docId) { __typename } }
 }`;
 
-function knownAccessError(error: unknown): boolean {
-  return error instanceof ToolFailure && error.code === "access_denied";
+function isDocumentUnavailable(error: unknown, workspaceId: string, docId: string): boolean {
+  if (error instanceof ToolFailure) return error.code === "access_denied";
+  if (!(error instanceof Error)) return false;
+  const message = error.message.replace(/^GraphQL error: /, "").trim();
+  if (message === "Doc " + docId + " under Space " + workspaceId + " not found." ||
+    message === "Doc " + docId + " not found.") return true;
+  const deniedDoc = /^You do not have permission to perform [\w.:-]{1,64} action on doc ([\w-]{1,128})\.$/i.exec(message);
+  if (deniedDoc?.[1] === docId) return true;
+  return /^(?:forbidden|permission denied|access denied|(?:you are )?not allowed to perform this action|(?:doc(?:ument)?|page) (?:not found|does not exist))[.!]?$/i.test(message);
+}
+
+/** Stop waiting promptly while existing transport deadlines clean up in-flight requests. */
+function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 /** Distinguish missing/denied docs from a broken upstream auth or permission API. */
@@ -70,15 +89,14 @@ export async function hasDocumentAccess(gql: SearchGraphQL, workspaceId: string,
     );
     return data?.workspace?.id === workspaceId && data.workspace.pageMeta?.__typename === "WorkspaceDocMeta";
   } catch (error) {
-    if (knownAccessError(error) || (error instanceof Error &&
-      /\b(?:forbidden|permission denied|access denied|not allowed|not found|does not exist)\b/i.test(error.message))) {
-      return false;
-    }
-    if (error instanceof ToolFailure && (error.code === "auth_required" || error.code === "rate_limited")) throw error;
+    if (isDocumentUnavailable(error, workspaceId, docId)) return false;
+    const knownFailure = error instanceof ToolFailure &&
+      ["auth_required", "rate_limited", "upstream_unavailable"].includes(error.code);
     throw new ToolFailure(
       "AFFiNE did not complete the document permission check.",
-      "workspace_search_permission_unavailable",
-      "Check the selected AFFiNE server and credentials. Search returns no unverified document excerpts.",
+      knownFailure ? error.code : "workspace_search_permission_unavailable",
+      knownFailure && error.recoveryGuidance ? error.recoveryGuidance :
+        "Check the selected AFFiNE server and credentials. Search returns no unverified document excerpts.",
     );
   }
 }
@@ -101,11 +119,15 @@ function boundedText(text: string, limit: number): string {
 
 export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: string, query: string, limit: number, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  const candidateLimit = Math.min(MAX_INDEX_CANDIDATES, Math.max(20, limit * 3));
   let data: { workspace?: { id?: string; searchDocs?: unknown } };
   try {
-    data = await gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit } });
+    data = await waitForSearch(gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit: candidateLimit } }), signal);
   } catch (error) {
-    if (error instanceof Error && /search provider|Cannot query field ["\x27]searchDocs["\x27]|searchDocs.*(?:not|disabled|unavailable)|indexer|indexing.*(?:disabled|unavailable)/i.test(error.message)) {
+    signal?.throwIfAborted();
+    if (error instanceof ToolFailure && ["auth_required", "access_denied", "rate_limited"].includes(error.code)) throw error;
+    if (error instanceof Error &&
+      /search provider|search index.*(?:not ready|failed|disabled|unavailable)|Cannot query field ["']searchDocs["']|searchDocs.*(?:not|disabled|unavailable)|indexer|indexing.*(?:disabled|unavailable)/i.test(error.message)) {
       throw new ToolFailure(
         "AFFiNE's workspace search index is unavailable.",
         "workspace_search_index_unavailable",
@@ -119,11 +141,11 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
     throw new ToolFailure("AFFiNE did not return the requested workspace search index.", "workspace_search_index_unavailable",
       'Try mode "scan" with explicitly selected docIds, or check workspace search settings and permissions.');
   }
-  const candidates = data.workspace.searchDocs.slice(0, limit);
+  const candidates = data.workspace.searchDocs.slice(0, candidateLimit);
   // Do not return an index title or highlight without rechecking Doc.Read.
   const hits: IndexedHit[] = [];
   const examined = new Set<string>();
-  for (let start = 0; start < candidates.length; start += 4) {
+  for (let start = 0; start < candidates.length && hits.length < limit; start += 4) {
     signal?.throwIfAborted();
     const batch: { docId: string; title: string; highlight: string; blockId?: string }[] = [];
     for (const item of candidates.slice(start, start + 4)) {
@@ -132,7 +154,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
       examined.add(item.docId);
       batch.push(item);
     }
-    const allowed = await Promise.all(batch.map(item => hasDocumentAccess(gql, workspaceId, item.docId)));
+    const allowed = await waitForSearch(Promise.all(batch.map(item => hasDocumentAccess(gql, workspaceId, item.docId))), signal);
     for (const [index, item] of batch.entries()) {
       if (!allowed[index]) continue;
       const locator = item.blockId && validSearchId(item.blockId) ? { blockId: item.blockId } : {};
@@ -141,7 +163,11 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
     }
   }
   signal?.throwIfAborted();
-  return { hits, resultLimitReached: hits.length >= limit };
+  return {
+    hits: hits.slice(0, limit),
+    resultLimitReached: hits.length >= limit,
+    indexCoverageLimited: data.workspace.searchDocs.length >= candidateLimit,
+  };
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -246,7 +272,8 @@ function* extractDocumentText(doc: Y.Doc, docId: string, kinds: Set<SearchKind>)
   const page = [...blocks.entries()].find(([, block]) => field(block, "sys:flavour") === "affine:page");
   if (!page) return;
   const [pageId, pageBlock] = page;
-  const title = boundedText(humanText(field(pageBlock, "prop:title")), 240);
+  const fullTitle = humanText(field(pageBlock, "prop:title"));
+  const title = boundedText(fullTitle, 240);
   const visited = new Set<string>();
   type BlockLocation = { blockId: string; onSurface: boolean; canvasBlockId?: string };
   const reachable: (BlockLocation & { block: Y.Map<unknown> })[] = [];
@@ -273,7 +300,7 @@ function* extractDocumentText(doc: Y.Doc, docId: string, kinds: Set<SearchKind>)
       pending.push({ blockId: childId, onSurface: onSurface || flavour === "affine:surface", canvasBlockId: canvasTarget });
     }
   }
-  if (kinds.has("title")) yield { docId, title, kind: "title" as const, text: title, locator: {} };
+  if (kinds.has("title")) yield { docId, title, kind: "title" as const, text: fullTitle, locator: {} };
   for (const { blockId, block, onSurface, canvasBlockId } of reachable) {
     const flavour = block.get("sys:flavour");
     const frameId = frames.get(canvasBlockId ?? blockId);
@@ -310,42 +337,49 @@ export async function collectWorkspaceSearchCorpus(
   gql: ScanGraphQL,
   workspaceId: string,
   docIds: readonly string[],
-  options: { signal?: AbortSignal; kinds?: readonly SearchKind[] } = {},
+  options: { signal?: AbortSignal; kinds?: readonly SearchKind[]; deadlineMs?: number } = {},
 ): Promise<{ entries: WorkspaceSearchCorpusEntry[]; coverage: WorkspaceSearchCoverage }> {
   if (!docIds.length || docIds.length > MAX_SCAN_DOCUMENTS || !validSearchId(workspaceId) ||
     docIds.some(id => !validSearchId(id) || id === workspaceId) || new Set(docIds).size !== docIds.length) {
     throw new ToolFailure("A scan requires distinct document IDs in the selected workspace.", "invalid_arguments");
   }
   options.signal?.throwIfAborted();
-  const scoped = await gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId });
+  const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }), options.signal);
+  options.signal?.throwIfAborted();
   if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
-  const deadline = performance.now() + SCAN_DEADLINE_MS;
-  const permitted: string[] = [];
-  for (let start = 0; start < docIds.length && performance.now() < deadline; start += 4) {
-    options.signal?.throwIfAborted();
-    const batch = docIds.slice(start, start + 4);
-    const access = await Promise.all(batch.map(docId => hasDocumentAccess(gql, workspaceId, docId)));
-    permitted.push(...batch.filter((_, index) => access[index]));
-  }
+  const duration = Math.max(1, Math.min(SCAN_DEADLINE_MS, options.deadlineMs ?? SCAN_DEADLINE_MS));
+  const deadline = performance.now() + duration;
+  const deadlineSignal = AbortSignal.timeout(duration);
+  const budget = options.signal ? AbortSignal.any([options.signal, deadlineSignal]) : deadlineSignal;
   const entries: WorkspaceSearchCorpusEntry[] = [];
   const coverage: WorkspaceSearchCoverage = {
     scope: "selected_documents",
     requestedDocuments: docIds.length,
     scannedDocuments: 0,
     skippedDocuments: docIds.length,
-    corpusTruncated: performance.now() >= deadline,
+    corpusTruncated: false,
   };
-  if (!permitted.length || coverage.corpusTruncated) return { entries, coverage };
-
-  options.signal?.throwIfAborted();
-  const { endpoint, cookie, bearer } = await gql.getConnectionAuth();
-  const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
-  const stop = () => { socket.disconnect(); };
-  const timer = setTimeout(stop, Math.max(0, deadline - performance.now()));
-  options.signal?.addEventListener("abort", stop, { once: true });
+  let socket: Awaited<ReturnType<typeof connectWorkspaceSocket>> | undefined;
   try {
-    options.signal?.throwIfAborted();
-    await joinWorkspace(socket, workspaceId);
+    const permitted: string[] = [];
+    for (let start = 0; start < docIds.length; start += 4) {
+      budget.throwIfAborted();
+      const batch = docIds.slice(start, start + 4);
+      const access = await waitForSearch(Promise.all(batch.map(docId => hasDocumentAccess(gql, workspaceId, docId))), budget);
+      budget.throwIfAborted();
+      permitted.push(...batch.filter((_, index) => access[index]));
+    }
+    if (!permitted.length) return { entries, coverage };
+    const { endpoint, cookie, bearer } = await waitForSearch(gql.getConnectionAuth(), budget);
+    budget.throwIfAborted();
+    const connecting = connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer).then(connected => {
+      if (budget.aborted) connected.disconnect();
+      return connected;
+    });
+    socket = await waitForSearch(connecting, budget);
+    budget.throwIfAborted();
+    await waitForSearch(joinWorkspace(socket, workspaceId), budget);
+    budget.throwIfAborted();
     const kinds = new Set(options.kinds ?? SEARCH_KINDS);
     let bytes = 0;
     let chars = 0;
@@ -355,16 +389,12 @@ export async function collectWorkspaceSearchCorpus(
         coverage.corpusTruncated = true;
         break;
       }
-      const snapshot = await loadDoc(socket, workspaceId, docId).catch(error => {
-        options.signal?.throwIfAborted();
-        if (performance.now() >= deadline) return undefined;
-        if (knownAccessError(error) || (error instanceof Error && /forbidden|permission|not allowed|does not exist/i.test(error.message))) return undefined;
+      const snapshot = await waitForSearch(loadDoc(socket, workspaceId, docId), budget).catch(error => {
+        budget.throwIfAborted();
+        if (isDocumentUnavailable(error, workspaceId, docId)) return undefined;
         throw error;
       });
-      if (!snapshot?.missing) {
-        if (performance.now() >= deadline) coverage.corpusTruncated = true;
-        continue;
-      }
+      if (!snapshot?.missing) continue;
       // This check precedes decoding. The realtime call may already have
       // received the payload, but it cannot grow the Yjs decoding budget.
       const size = Buffer.byteLength(snapshot.missing, "base64");
@@ -394,19 +424,25 @@ export async function collectWorkspaceSearchCorpus(
         doc.destroy();
       }
     }
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    if (!deadlineSignal.aborted) throw error;
+    coverage.corpusTruncated = true;
   } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", stop);
-    stop();
+    socket?.disconnect();
   }
+  options.signal?.throwIfAborted();
   coverage.skippedDocuments -= coverage.scannedDocuments;
   return { entries, coverage };
 }
 
 export function workspaceSearchDeepLink(baseUrl: string, workspaceId: string, docId: string, locator: WorkspaceSearchLocator): string {
-  const url = new URL(`/workspace/${encodeURIComponent(workspaceId)}/${encodeURIComponent(docId)}`, baseUrl);
+  const url = new URL(baseUrl);
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/workspace/" + encodeURIComponent(workspaceId) + "/" + encodeURIComponent(docId);
   url.username = "";
   url.password = "";
+  url.search = "";
+  url.hash = "";
   if (locator.mode) url.searchParams.set("mode", locator.mode);
   if (locator.elementId) url.searchParams.set("elementIds", locator.elementId);
   else if (locator.blockId) url.searchParams.set("blockIds", locator.canvasBlockId ?? locator.blockId);
@@ -419,10 +455,14 @@ export function normalizeWorkspaceSearchText(value: string): string {
 
 export function findWorkspaceSearchSnippet(value: string, needle: string): string | undefined {
   const display = normalizeWorkspaceSearchText(value);
-  const index = display.toLowerCase().indexOf(needle);
-  if (index < 0) return;
-  const start = Math.max(0, index - 80);
-  const end = Math.min(display.length, Math.max(index + needle.length + 100, start + 220));
+  const query = normalizeWorkspaceSearchText(needle);
+  if (!query) return;
+  // Unicode case-insensitive regex matching uses simple folding (including
+  // sigma variants) and returns offsets directly in the display string.
+  const match = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu").exec(display);
+  if (!match) return;
+  const start = Math.max(0, match.index - 80);
+  const end = Math.min(display.length, Math.max(match.index + match[0].length + 100, start + 220));
   const snippet = display.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
   return (start > 0 ? "…" : "") + snippet + (end < display.length ? "…" : "");
 }

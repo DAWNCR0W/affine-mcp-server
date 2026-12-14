@@ -35,7 +35,7 @@ export const DIAGRAM_LAYOUT_LIMITS = {
   obstacles: 3_000,
 } as const;
 
-const MAX_COORDINATE = 10_000_000;
+export const MAX_DIAGRAM_COORDINATE = 10_000_000;
 const MAX_SPAN = 10_000_000;
 const MAX_GAP = 10_000;
 
@@ -57,8 +57,8 @@ interface Axis {
 type AxisName = "x" | "y";
 
 function coordinate(value: number, label: string): number {
-  if (!Number.isFinite(value) || Math.abs(value) > MAX_COORDINATE) {
-    throw new RangeError(`${label} must be finite and within ±${MAX_COORDINATE}`);
+  if (!Number.isFinite(value) || Math.abs(value) > MAX_DIAGRAM_COORDINATE) {
+    throw new RangeError(`${label} must be finite and within ±${MAX_DIAGRAM_COORDINATE}`);
   }
   return value;
 }
@@ -68,6 +68,21 @@ function dimension(value: number, label: string): number {
     throw new RangeError(`${label} must be positive and at most ${MAX_SPAN}`);
   }
   return value;
+}
+
+/** Clip an obstacle to the area a generated node can touch, including its overhang. */
+export function clipLayoutObstacle(
+  { x, y, width, height }: DiagramLayoutBounds,
+  overhang: Pick<DiagramLayoutBounds, "width" | "height"> = { width: 0, height: 0 },
+): DiagramLayoutBounds | null {
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+    throw new RangeError("Diagram obstacles must have finite coordinates and positive finite dimensions");
+  }
+  const left = Math.max(x, -MAX_DIAGRAM_COORDINATE);
+  const top = Math.max(y, -MAX_DIAGRAM_COORDINATE);
+  const right = Math.min(x + width, MAX_DIAGRAM_COORDINATE + overhang.width);
+  const bottom = Math.min(y + height, MAX_DIAGRAM_COORDINATE + overhang.height);
+  return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
 }
 
 function gap(value: number, label: string): number {
@@ -224,8 +239,7 @@ export function layoutDiagram(
 ): PositionedDiagramNode[] {
   const obstacles = options.obstacles ?? [];
   if (nodes.length > DIAGRAM_LAYOUT_LIMITS.nodes ||
-      edges.length > DIAGRAM_LAYOUT_LIMITS.edges ||
-      obstacles.length > DIAGRAM_LAYOUT_LIMITS.obstacles) {
+      edges.length > DIAGRAM_LAYOUT_LIMITS.edges) {
     throw new RangeError("Diagram layout exceeds the node, edge, or obstacle limit");
   }
 
@@ -248,12 +262,19 @@ export function layoutDiagram(
   const ranks = getRanks(getAdjacency(normalized, edges));
   const groups: NormalizedNode[][] = [];
   const output = new Map<string, PositionedDiagramNode>();
-  const occupied = obstacles.map((bounds) => ({
-    x: coordinate(bounds.x, "Obstacle x"),
-    y: coordinate(bounds.y, "Obstacle y"),
-    width: dimension(bounds.width, "Obstacle width"),
-    height: dimension(bounds.height, "Obstacle height"),
-  }));
+  const overhang = {
+    width: Math.max(0, ...normalized.map(node => node.width)),
+    height: Math.max(0, ...normalized.map(node => node.height)),
+  };
+  const occupied: DiagramLayoutBounds[] = [];
+  for (const bounds of obstacles) {
+    const clipped = clipLayoutObstacle(bounds, overhang);
+    if (!clipped) continue;
+    if (occupied.length >= DIAGRAM_LAYOUT_LIMITS.obstacles) {
+      throw new RangeError("Diagram layout exceeds the obstacle limit");
+    }
+    occupied.push(clipped);
+  }
   for (const [index, node] of normalized.entries()) {
     const rank = ranks[index];
     (groups[rank] ??= []).push(node);

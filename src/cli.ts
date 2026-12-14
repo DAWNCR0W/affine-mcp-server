@@ -8,6 +8,7 @@ import {
   CONFIG_FILE,
   loadConfig,
   loadConfigFile,
+  sameAffineBaseUrl,
   type BaseUrlValidationOptions,
   type ServerConfig,
   validateBaseUrl,
@@ -31,7 +32,7 @@ import {
 } from "./util/configuredAuth.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
-import { createNativeMcpClient } from "./nativeMcp.js";
+import { createNativeMcpClient, nativeMode } from "./nativeMcp.js";
 
 const CLI_FETCH_TIMEOUT_MS = 30_000;
 
@@ -1073,7 +1074,7 @@ async function login(args: string[], setupSettings?: LoginSetupSettings): Promis
   const setupConfig = await setupSettings?.(baseUrl, result.workspaceId);
   writeConfigFile(stripAuthenticationHeadersFromConfig({
     ...existing,
-    AFFINE_NATIVE_MCP_TOKEN: existing.AFFINE_BASE_URL === baseUrl
+    AFFINE_NATIVE_MCP_TOKEN: sameAffineBaseUrl(existing.AFFINE_BASE_URL, baseUrl, baseUrlOptions)
       && existing.AFFINE_WORKSPACE_ID === result.workspaceId ? existing.AFFINE_NATIVE_MCP_TOKEN : "",
     AFFINE_BASE_URL: baseUrl,
     AFFINE_GRAPHQL_PATH: graphqlPath === "/graphql" ? "" : graphqlPath,
@@ -1167,8 +1168,12 @@ async function setup(args: string[]) {
   if (parsed.length) throw new CliError("Unrecognized setup option. See 'affine-mcp setup --help'.");
 
   const stored = loadConfigFile();
+  const envMode = process.env.AFFINE_MCP_MODE ? nativeMode() : undefined;
   const mode = await setupChoice("Connection mode", ["extended", "native", "hybrid"],
-    selectedMode ?? process.env.AFFINE_MCP_MODE, useEnv);
+    selectedMode ?? envMode, useEnv);
+  if (envMode !== undefined && envMode !== mode) {
+    throw new CliError("AFFINE_MCP_MODE overrides the chosen mode. Update the environment and run setup again.");
+  }
   const requestedProfile = selectedProfile ?? process.env.AFFINE_TOOL_PROFILE;
   const profile = mode === "extended"
     ? await setupChoice("Tool profile", ["essentials", "knowledge", "project", "canvas", "migration", "automation"],
@@ -1176,9 +1181,6 @@ async function setup(args: string[]) {
     : await setupChoice("Tool profile", ["knowledge", "read_only", "full"], requestedProfile, true);
   const client = await setupChoice("MCP client", ["codex", "claude", "cursor"],
     selectedClient, useEnv);
-  if (process.env.AFFINE_MCP_MODE && process.env.AFFINE_MCP_MODE.trim().toLowerCase() !== mode) {
-    throw new CliError("AFFINE_MCP_MODE overrides the chosen mode. Update the environment and run setup again.");
-  }
   if (process.env.AFFINE_TOOL_PROFILE && process.env.AFFINE_TOOL_PROFILE.trim().toLowerCase() !== profile) {
     throw new CliError("AFFINE_TOOL_PROFILE overrides the chosen profile. Update the environment and run setup again.");
   }
@@ -1208,10 +1210,9 @@ async function setup(args: string[]) {
   } else if (mode === "native") {
     const defaultUrl = process.env.AFFINE_BASE_URL || stored.AFFINE_BASE_URL || "https://app.affine.pro";
     const rawUrl = providedUrl || await ask(`AFFiNE URL [${defaultUrl}]: `) || defaultUrl;
-    const baseUrl = validateBaseUrl(rawUrl, {
-      allowInsecureHttp: parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
-        process.env.AFFINE_ALLOW_INSECURE_HTTP || stored.AFFINE_ALLOW_INSECURE_HTTP),
-    });
+    const allowInsecureHttp = parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
+      process.env.AFFINE_ALLOW_INSECURE_HTTP || stored.AFFINE_ALLOW_INSECURE_HTTP);
+    const baseUrl = validateBaseUrl(rawUrl, { allowInsecureHttp });
     const defaultWorkspace = process.env.AFFINE_WORKSPACE_ID || stored.AFFINE_WORKSPACE_ID || "";
     const workspaceId = (providedWorkspace || await ask(`Workspace ID [${defaultWorkspace}]: `) || defaultWorkspace).trim();
     ensureSetupTarget(baseUrl, workspaceId, stored);
@@ -1221,7 +1222,7 @@ async function setup(args: string[]) {
     if (fs.existsSync(CONFIG_FILE) && !force && !/^y$/i.test(await ask("Update saved setup? [y/N] "))) return;
     const token = await ask("Workspace MCP token: ", true);
     await verifyNativeSetup(baseUrl, workspaceId, token);
-    const next = stored.AFFINE_BASE_URL === baseUrl ? stored : {
+    const next = sameAffineBaseUrl(stored.AFFINE_BASE_URL, baseUrl, { allowInsecureHttp }) ? stored : {
       ...stored, AFFINE_API_TOKEN: "", AFFINE_COOKIE: "", AFFINE_EMAIL: "", AFFINE_PASSWORD: "",
       AFFINE_HEADERS_JSON: "", AFFINE_GRAPHQL_PATH: "",
     };
@@ -1901,21 +1902,39 @@ function getSnippetEnv(): Record<string, string> {
   const stored = loadConfigFile();
   const env: Record<string, string> = {};
   if (effective.baseUrl) env.AFFINE_BASE_URL = effective.baseUrl;
-  if (effective.graphqlPath !== "/graphql") env.AFFINE_GRAPHQL_PATH = effective.graphqlPath;
-  const headers = withoutAuthenticationHeaders(
-    parseConfiguredHeaders(process.env.AFFINE_HEADERS_JSON || stored.AFFINE_HEADERS_JSON),
-  );
-  if (headers) env.AFFINE_HEADERS_JSON = JSON.stringify(headers);
-  if (effective.apiToken) {
-    env.AFFINE_API_TOKEN = effective.apiToken;
-  } else if (effective.cookie) {
-    env.AFFINE_COOKIE = effective.cookie;
-  } else if (effective.email && effective.password) {
-    env.AFFINE_EMAIL = effective.email;
-    env.AFFINE_PASSWORD = effective.password;
-    if (effective.loginAtStart !== "async") env.AFFINE_LOGIN_AT_START = effective.loginAtStart;
+  const filter = createEffectiveToolFilter(effective);
+  env.AFFINE_MCP_MODE = filter.mode;
+  env.AFFINE_TOOL_PROFILE = filter.profile;
+  // Moving a snapshot to another client must preserve local access limits.
+  for (const key of [
+    "AFFINE_ALLOWED_WORKSPACES",
+    "AFFINE_ALLOWED_DOCUMENTS",
+    "AFFINE_ALLOWED_TOOLS",
+    "AFFINE_DISABLED_GROUPS",
+    "AFFINE_DISABLED_TOOLS",
+  ]) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
   }
+  if (effective.allowInsecureHttp) env.AFFINE_ALLOW_INSECURE_HTTP = "true";
   if (effective.defaultWorkspaceId) env.AFFINE_WORKSPACE_ID = effective.defaultWorkspaceId;
+  if (effective.nativeMcpToken !== undefined) env.AFFINE_NATIVE_MCP_TOKEN = effective.nativeMcpToken;
+  if (filter.mode !== "native") {
+    if (effective.graphqlPath !== "/graphql") env.AFFINE_GRAPHQL_PATH = effective.graphqlPath;
+    const headers = withoutAuthenticationHeaders(
+      parseConfiguredHeaders(process.env.AFFINE_HEADERS_JSON || stored.AFFINE_HEADERS_JSON),
+    );
+    if (headers) env.AFFINE_HEADERS_JSON = JSON.stringify(headers);
+    if (effective.apiToken) {
+      env.AFFINE_API_TOKEN = effective.apiToken;
+    } else if (effective.cookie) {
+      env.AFFINE_COOKIE = effective.cookie;
+    } else if (effective.email && effective.password) {
+      env.AFFINE_EMAIL = effective.email;
+      env.AFFINE_PASSWORD = effective.password;
+      if (effective.loginAtStart !== "async") env.AFFINE_LOGIN_AT_START = effective.loginAtStart;
+    }
+  }
   if (effective.authMode === "oauth") {
     env.AFFINE_MCP_AUTH_MODE = "oauth";
     if (effective.publicBaseUrl) env.AFFINE_MCP_PUBLIC_BASE_URL = effective.publicBaseUrl;

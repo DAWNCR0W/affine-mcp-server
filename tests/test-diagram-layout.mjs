@@ -88,6 +88,22 @@ test("leaves supplied positions untouched and packs around existing canvas obsta
   assertNoOverlaps([...positions, ...obstacles]);
 });
 
+test("skips far obstacles and keeps the intersecting portion of boundary obstacles", () => {
+  const bounds = { x: -10_000_012, y: 0, width: 20, height: 30 };
+  const options = { direction: "LR", origin: { x: -10_000_000, y: 0 }, nodeGap: 20 };
+  const obstacles = [
+    bounds,
+    { x: 10_001_000, y: 0, width: 30, height: 30 },
+    { x: -10_001_000, y: 0, width: 30, height: 30 },
+  ];
+  const [result] = layoutDiagram([node("a", { width: 30, height: 20 })], [], { ...options, obstacles });
+  assert.equal(result.y, 50);
+  assert.ok(!overlaps(result, bounds));
+  assert.equal(layoutDiagram([node("a")], [], {
+    obstacles: Array(DIAGRAM_LAYOUT_LIMITS.obstacles + 1).fill({ x: 10_001_000, y: 0, width: 1, height: 1 }),
+  }).length, 1);
+});
+
 test("validates bounds and references and admits exact zero-gap contact", () => {
   assert.deepEqual(layoutDiagram([], []), []);
   const touching = layoutDiagram([node("a"), node("b")], [], { nodeGap: 0 });

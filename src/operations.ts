@@ -4,6 +4,7 @@ import { link, lstat, mkdir, open, realpath, rename, unlink } from "node:fs/prom
 import path from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod/v3";
+import { requiredApplyRevision } from "./toolCoordination.js";
 import { text, toolError, ToolFailure } from "./util/mcp.js";
 
 export const OPERATION_TOOLS = new Set([
@@ -340,6 +341,8 @@ export function createOperationRegistry(options: {
             throw failure("invalid_arguments", "Preview calls cannot reserve a write operation ID.",
               "Omit operationId for the preview. Include it when submitting the write.");
           }
+          const preflightFailure = requiredApplyRevision(name, inputs);
+          if (preflightFailure) return toolError(preflightFailure);
           const scope = await scopeFor(extra);
           const key = keyFor(scope, operationId);
           const reservation: OperationRecord = {

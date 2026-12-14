@@ -30,6 +30,7 @@ async function listToolEntries(env = {}) {
     env: {
       ...process.env,
       ...env,
+      AFFINE_MCP_MODE: "extended",
       AFFINE_BASE_URL: "http://localhost:3000", // dummy
       AFFINE_API_TOKEN: "example-dummy_token",
       XDG_CONFIG_HOME: "/tmp/affine-test-" + Date.now(),
@@ -53,6 +54,7 @@ async function inspectAdvertisedSurface(env = {}) {
     env: {
       ...process.env,
       ...env,
+      AFFINE_MCP_MODE: "extended",
       AFFINE_BASE_URL: "http://localhost:3000",
       AFFINE_API_TOKEN: "example-dummy_token",
       XDG_CONFIG_HOME: "/tmp/affine-capabilities-" + Date.now(),

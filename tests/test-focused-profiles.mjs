@@ -17,6 +17,11 @@ for (const [profile, min, max] of [
   assert.ok(filter.enabledTools.length >= min && filter.enabledTools.length <= max, profile);
   for (const name of ["get_capabilities", "read_doc", "search_workspace"]) assert.ok(filter.isEnabled(name));
   assert.equal(filter.isEnabled("delete_workspace"), false);
+  if (profile === "essentials") {
+    assert.equal(filter.enabledTools.length, 15);
+    assert.ok(filter.isEnabled("patch_doc_markdown"));
+    assert.ok(filter.isEnabled("get_operation_status"));
+  }
   if (profile === "knowledge") {
     assert.ok(filter.enabledTools.every(name => toolAnnotationsFor(name).readOnlyHint));
   }
@@ -68,6 +73,19 @@ try {
   await inspect({
     AFFINE_MCP_MODE: "hybrid", AFFINE_TOOL_PROFILE: "full", AFFINE_API_TOKEN: "fixture",
   }, names => assert.deepEqual(names, ALL_TOOLS));
+  await inspect({
+    AFFINE_MCP_MODE: "extended", AFFINE_TOOL_PROFILE: "essentials", AFFINE_API_TOKEN: "fixture",
+    AFFINE_OPERATION_DIR: join(configHome, "operations"),
+  }, async (names, client) => {
+    assert.equal(names.length, 15);
+    assert.ok(names.includes("patch_doc_markdown"));
+    assert.ok(names.includes("get_operation_status"));
+    const lookup = await client.callTool({
+      name: "get_operation_status", arguments: { operationId: "lost-reply" },
+    });
+    assert.ok(!lookup.isError, lookup.content[0].text);
+    assert.deepEqual(lookup.structuredContent, { operationId: "lost-reply", state: "unknown" });
+  });
   await inspect({
     AFFINE_MCP_MODE: "extended", AFFINE_API_TOKEN: "fixture",
     AFFINE_ALLOWED_DOCUMENTS: "fixture/allowed", AFFINE_ALLOWED_TOOLS: "read_doc,search_workspace,delete_doc",

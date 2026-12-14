@@ -119,6 +119,7 @@ export type BaseUrlValidationOptions = {
   allowInsecureHttp?: boolean;
   insecureHttpOptInName?: string;
   label?: string;
+  warnOnInsecureHttp?: boolean;
 };
 
 /** Validate and sanitize a base URL. Throws on invalid or dangerous URLs. */
@@ -148,13 +149,29 @@ export function validateBaseUrl(
         : "";
       throw new Error(`${label} must use HTTPS for non-loopback destinations.${optIn}`);
     }
-    console.warn(
-      `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
-        "Credentials and content are not protected in transit.",
-    );
+    if (options.warnOnInsecureHttp !== false) {
+      console.warn(
+        `[affine-mcp] WARNING: ${label} uses plain HTTP for a non-loopback destination. ` +
+          "Credentials and content are not protected in transit.",
+      );
+    }
   }
   // Return normalized URL without trailing slash
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+
+/** Compare a saved endpoint with the effective URL without logging stale settings. */
+export function sameAffineBaseUrl(
+  savedUrl: string | undefined,
+  baseUrl: string,
+  options: BaseUrlValidationOptions = {},
+): boolean {
+  if (!savedUrl) return false;
+  try {
+    return validateBaseUrl(savedUrl, { ...options, warnOnInsecureHttp: false }) === baseUrl;
+  } catch {
+    return false;
+  }
 }
 
 /** Validate a same-origin GraphQL path and normalize its leading slash. */
@@ -400,8 +417,8 @@ export function loadConfig(overrides: { mcpMode?: NativeMcpMode } = {}): ServerC
   const mcpMode = nativeMode({ AFFINE_MCP_MODE: overrides.mcpMode ?? env("AFFINE_MCP_MODE", file) });
   const defaultWorkspaceId = env("AFFINE_WORKSPACE_ID", file);
   // A workspace key saved by setup must never follow an endpoint or workspace override.
-  const savedNativeToken = file.AFFINE_BASE_URL?.replace(/\/+$/, "") === baseUrl &&
-    defaultWorkspaceId && file.AFFINE_WORKSPACE_ID === defaultWorkspaceId
+  const savedNativeToken = defaultWorkspaceId && file.AFFINE_WORKSPACE_ID === defaultWorkspaceId
+    && sameAffineBaseUrl(file.AFFINE_BASE_URL, baseUrl, { allowInsecureHttp })
     ? file.AFFINE_NATIVE_MCP_TOKEN : undefined;
   const nativeMcpToken = mcpMode === "extended" ? undefined :
     process.env.AFFINE_NATIVE_MCP_TOKEN ?? savedNativeToken;

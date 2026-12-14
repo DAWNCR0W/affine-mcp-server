@@ -3,7 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as Y from "yjs";
 import { z } from "zod/v3";
-import { DIAGRAM_LAYOUT_LIMITS } from "../diagramLayout.js";
+import { DIAGRAM_LAYOUT_LIMITS, MAX_DIAGRAM_COORDINATE } from "../diagramLayout.js";
 import type { GraphQLClient } from "../graphqlClient.js";
 import { MermaidParseError, parseMermaid } from "../mermaid.js";
 import {
@@ -24,7 +24,7 @@ export type DiagramHelpers = {
   addSurfaceElementTo: (surface: Surface, blocks: Y.Map<unknown>, item: DiagramBatchItem) => { elementId: string };
 };
 
-const Coordinate = z.number().finite().min(-10_000_000).max(10_000_000);
+const Coordinate = z.number().finite().min(-MAX_DIAGRAM_COORDINATE).max(MAX_DIAGRAM_COORDINATE);
 const Id = z.string().trim().min(1).max(128);
 const IdArray = z.array(Id).min(1).max(DIAGRAM_LAYOUT_LIMITS.nodes);
 const common = {
@@ -81,14 +81,21 @@ function addMermaidToCanvas(
     const el = surface.value.get(elementId);
     if (!(el instanceof Y.Map)) throw new Error("Could not construct a native diagram element.");
     if (i < plan.nodes.length) {
-      plan.nodes[i].elementId = elementId;
-      expectation.set(elementId, availableFields(el, ["type", "xywh", "text", "shapeType", "radius"]));
+      const node = plan.nodes[i];
+      node.elementId = elementId;
+      expectation.set(elementId, {
+        ...availableFields(el, ["type", "xywh", "shapeType", "radius"]),
+        ...(node.label === undefined ? {} : { text: node.label }),
+      });
       continue;
     }
     const edge = plan.edges[i - plan.nodes.length];
     edge.elementId = elementId;
     if (edge.label) sizeNewConnectorLabel(el, positions.get(edge.source)!, positions.get(edge.target)!, edge.label);
-    expectation.set(elementId, availableFields(el, ["type", "source", "target", "text", "labelXYWH", "rearEndpointStyle"]));
+    expectation.set(elementId, {
+      ...availableFields(el, ["type", "source", "target", "labelXYWH", "rearEndpointStyle"]),
+      ...(edge.label === undefined ? {} : { text: edge.label }),
+    });
   }
 }
 

@@ -69,7 +69,7 @@ test("native mode is explicit and invalid configuration keeps secrets out of err
     "https://affine.example/?credential=" + token,
     "http://affine.example",
   ]) {
-    assert.throws(() => resolveNativeMcpConfig({ baseUrl: invalid, workspaceId, token }),
+    assert.throws(() => resolveNativeMcpConfig({ baseUrl: invalid, workspaceId, token, allowInsecureHttp: false }),
       failure("native_mcp_configuration_invalid"));
   }
 });

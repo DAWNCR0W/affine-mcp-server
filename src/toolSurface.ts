@@ -433,7 +433,7 @@ const FOCUSED_PROFILES = {
     "get_capabilities", "list_docs", "search_workspace", "search_docs",
     "read_doc", "get_doc_revision", "create_doc_from_markdown", "append_markdown",
     "find_blocks", "update_blocks", "export_doc_markdown", "preview_doc_changes",
-    "patch_doc_markdown", "verify_doc_changes",
+    "patch_doc_markdown", "verify_doc_changes", "get_operation_status",
   ],
   knowledge: [
     "get_capabilities", "list_docs", "search_workspace", "search_docs",

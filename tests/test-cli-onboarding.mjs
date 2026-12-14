@@ -306,6 +306,55 @@ try {
   expect(!readConfig(setupHome).includes(nativeToken), "setup copied the environment token into saved config");
   expect(!nativeSetup.stdout.includes(nativeToken) && !nativeSetup.stderr.includes(nativeToken), "setup exposed the native token");
 
+  const nativeSetupConfig = readConfig(setupHome);
+  for (const override of ["NATIVE", "hybrid"]) {
+    const incompatible = await runCli(["setup", "--mode", "native", "--client", "codex", "--use-env"], {
+      ...setupEnv, AFFINE_MCP_MODE: override,
+    });
+    expect(incompatible.code !== 0, "setup accepted an incompatible environment mode");
+    expect(incompatible.stderr.includes("AFFINE_MCP_MODE"), "setup omitted mode override guidance");
+    expect(readConfig(setupHome) === nativeSetupConfig, "an incompatible mode changed saved setup");
+  }
+  const snapshotRestrictions = {
+    AFFINE_ALLOWED_WORKSPACES: "workspace-two",
+    AFFINE_ALLOWED_DOCUMENTS: "workspace-two/fixture-doc",
+    AFFINE_ALLOWED_TOOLS: "native_search,native_read_document",
+    AFFINE_DISABLED_GROUPS: "write,destructive",
+    AFFINE_DISABLED_TOOLS: "native_read_document",
+  };
+  const nativeManualSnippet = await runCli(["snippet", "claude"], { ...setupEnv, ...snapshotRestrictions });
+  expect(nativeManualSnippet.code === 0 && !nativeManualSnippet.stdout.includes(nativeToken), "default snippet exposed native credentials");
+  assert.equal(JSON.parse(nativeManualSnippet.stdout).mcpServers.affine.env, undefined);
+
+  const snapshot = await runCli(["snippet", "claude", "--env"], {
+    ...setupEnv,
+    ...snapshotRestrictions,
+    AFFINE_COOKIE: "unrelated-synthetic-session-cookie",
+    AFFINE_HEADERS_JSON: JSON.stringify({ "X-Tenant": "unrelated-synthetic-tenant" }),
+  });
+  expect(snapshot.code === 0, "native snippet --env failed");
+  const snapshotEnv = JSON.parse(snapshot.stdout).mcpServers.affine.env;
+  assert.deepEqual(snapshotEnv, {
+    AFFINE_BASE_URL: baseUrl,
+    AFFINE_MCP_MODE: "native",
+    AFFINE_TOOL_PROFILE: "knowledge",
+    ...snapshotRestrictions,
+    AFFINE_ALLOW_INSECURE_HTTP: "true",
+    AFFINE_WORKSPACE_ID: "workspace-two",
+    AFFINE_NATIVE_MCP_TOKEN: nativeToken,
+  });
+  expect(!snapshot.stderr.includes(nativeToken), "native snippet leaked the token outside its requested snapshot");
+  const hybridSnapshot = await runCli(["snippet", "cursor", "--env"], {
+    ...setupEnv, AFFINE_MCP_MODE: "hybrid", AFFINE_TOOL_PROFILE: "read_only",
+    AFFINE_COOKIE: "synthetic-hybrid-cookie",
+  });
+  expect(hybridSnapshot.code === 0, "hybrid snippet --env failed");
+  const hybridEnv = JSON.parse(hybridSnapshot.stdout).mcpServers.affine.env;
+  assert.equal(hybridEnv.AFFINE_MCP_MODE, "hybrid");
+  assert.equal(hybridEnv.AFFINE_TOOL_PROFILE, "read_only");
+  assert.equal(hybridEnv.AFFINE_NATIVE_MCP_TOKEN, nativeToken);
+  assert.equal(hybridEnv.AFFINE_COOKIE, "synthetic-hybrid-cookie");
+
   const nativeDoctor = await runCli(["doctor", "--json"], setupEnv);
   expect(nativeDoctor.code === 0, `native doctor failed: ${nativeDoctor.stdout}`);
   const nativeDoctorJson = JSON.parse(nativeDoctor.stdout);
@@ -317,6 +366,13 @@ try {
     "initialize", "notifications/initialized", "tools/list",
     "initialize", "notifications/initialized", "tools/list",
   ]);
+
+  const snapshotDoctor = await runCli(["doctor", "--json"],
+    cleanEnvironment(path.join(tempRoot, "independent-native-client"), snapshotEnv));
+  expect(snapshotDoctor.code === 0, "the explicit native snapshot did not work without the original environment and config");
+  const snapshotStatus = JSON.parse(snapshotDoctor.stdout);
+  assert.equal(snapshotStatus.mode, "native");
+  assert.equal(snapshotStatus.filter.enabledToolCount, 1, "the snapshot widened the original client's tool surface");
 
   nativeAuthorized = false;
   const expiredNative = await runCli(["doctor", "--json"], setupEnv);
@@ -456,6 +512,7 @@ try {
       "native and extended credential expiry diagnostics",
       "noninteractive native setup without credential persistence",
       "snippet snapshot warning",
+      "isolated native and hybrid snapshots with resolved mode and profile",
       "strict auth-method retry",
       "piped login EOF recovery",
     ],

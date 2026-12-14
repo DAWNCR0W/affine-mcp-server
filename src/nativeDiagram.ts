@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import {
-  layoutDiagram, DIAGRAM_LAYOUT_LIMITS, type DiagramLayoutBounds, type DiagramLayoutDirection,
+  clipLayoutObstacle, layoutDiagram, DIAGRAM_LAYOUT_LIMITS, MAX_DIAGRAM_COORDINATE,
+  type DiagramLayoutBounds, type DiagramLayoutDirection, type DiagramLayoutEdge,
 } from "./diagramLayout.js";
 import { parseXywhString, formatXywhString } from "./edgeless/layout.js";
 import type { MermaidDiagram, MermaidNode } from "./mermaid.js";
@@ -70,7 +71,7 @@ function positiveBounds(raw: unknown): DiagramLayoutBounds | null {
 
 function rotatedBounds(bounds: DiagramLayoutBounds, rotate: unknown): DiagramLayoutBounds {
   if (typeof rotate !== "number" || !Number.isFinite(rotate) || rotate % 360 === 0) return bounds;
-  const angle = rotate * Math.PI / 180;
+  const angle = (rotate % 360) * Math.PI / 180;
   const width = Math.abs(Math.cos(angle)) * bounds.width + Math.abs(Math.sin(angle)) * bounds.height;
   const height = Math.abs(Math.sin(angle)) * bounds.width + Math.abs(Math.cos(angle)) * bounds.height;
   return { x: bounds.x + (bounds.width - width) / 2, y: bounds.y + (bounds.height - height) / 2, width, height };
@@ -108,11 +109,7 @@ function surfaceChildren(blocks: Values): Set<string> {
 function canvasObstacles(values: Values | undefined, blocks: Values, excluded: ReadonlySet<string>): DiagramLayoutBounds[] {
   const result: DiagramLayoutBounds[] = [];
   const add = (bounds: DiagramLayoutBounds | null) => {
-    if (!bounds) return;
-    if (result.length >= DIAGRAM_LAYOUT_LIMITS.obstacles) {
-      throw new ToolFailure("This canvas has too many obstacles for automatic layout.", "canvas_layout_limit");
-    }
-    result.push(bounds);
+    if (bounds) result.push(bounds);
   };
   for (const [id, value] of values?.entries() ?? []) {
     if (!(value instanceof Y.Map) || excluded.has(id) || value.get("type") === "connector") continue;
@@ -127,23 +124,33 @@ function canvasObstacles(values: Values | undefined, blocks: Values, excluded: R
 }
 
 export function planMermaidDiagram(diagram: MermaidDiagram, blocks: Values, values: Values | undefined, origin?: Point): DiagramPlan {
+  // Match the surface tools' existing newline convention before measuring or
+  // displaying a preview. The normalization is idempotent in the native writer.
+  const normalize = (label: string) => label.replace(/\\n/g, "\n");
+  const diagramNodes = diagram.nodes.map(node => ({ ...node, label: normalize(node.label) }));
+  const edges = diagram.edges.map(edge => edge.label === undefined ? edge : { ...edge, label: normalize(edge.label) });
   const obstacles = canvasObstacles(values, blocks, new Set());
-  const layoutOrigin = origin ?? (obstacles.length ? {
-    x: Math.min(...obstacles.map(b => b.x)),
-    y: Math.max(...obstacles.map(b => b.y + b.height)) + 100,
+  const displayArea = obstacles.flatMap(bounds => {
+    const clipped = clipLayoutObstacle(bounds);
+    return clipped ? [clipped] : [];
+  });
+  const bottom = displayArea.reduce((max, bounds) => Math.max(max, bounds.y + bounds.height), -Infinity);
+  const layoutOrigin = origin ?? (bottom + 100 < MAX_DIAGRAM_COORDINATE && displayArea.length ? {
+    x: displayArea.reduce((min, bounds) => Math.min(min, bounds.x), Infinity),
+    y: bottom + 100,
   } : undefined);
   const horizontal = diagram.direction === "LR" || diagram.direction === "RL";
   const rankDimension = horizontal ? "width" : "height";
-  const maxEdgeSize = Math.max(0, ...diagram.edges.map(({ label }) =>
+  const maxEdgeSize = Math.max(0, ...edges.map(({ label }) =>
     label ? labelSize(label, 16, 280, { x: 4, y: 2 })[rankDimension] : 0));
-  const positions = layoutDiagram(diagram.nodes.map(node => ({ id: node.id, ...nodeSize(node) })), diagram.edges, {
+  const positions = layoutDiagram(diagramNodes.map(node => ({ id: node.id, ...nodeSize(node) })), edges, {
     direction: diagram.direction, origin: layoutOrigin, obstacles,
     rankGap: Math.max(112, maxEdgeSize + 32),
   });
   const nodes = positions.map((position, index) => ({
-    ...position, label: diagram.nodes[index].label, shape: diagram.nodes[index].shape, fixed: false,
+    ...position, label: diagramNodes[index].label, shape: diagramNodes[index].shape, fixed: false,
   }));
-  return { direction: diagram.direction, nodes, edges: diagram.edges, warnings: [] };
+  return { direction: diagram.direction, nodes, edges, warnings: [] };
 }
 
 export function mermaidBatch(plan: DiagramPlan): DiagramBatchItem[] {
@@ -267,15 +274,20 @@ export function planCanvasLayout(
     });
   }
 
-  const edges: DiagramEdge[] = connectors.flatMap(({ id, value, source, target }) => {
-    if (!source.id || !target.id || !selected.has(source.id) || !selected.has(target.id)) return [];
+  const edges: DiagramEdge[] = [];
+  const rankEdges: DiagramLayoutEdge[] = [];
+  const isArrow = (style: unknown) => style === "Arrow" || style === "Triangle";
+  for (const { id, value, source, target } of connectors) {
+    if (!source.id || !target.id || !selected.has(source.id) || !selected.has(target.id)) continue;
     const label = labelOf(value);
-    return [{
-      source: source.id, target: target.id, elementId: id, ...(label ? { label } : {}),
-      directed: (value.get("rearEndpointStyle") ?? "Arrow") !== "None" ||
-        (value.get("frontEndpointStyle") ?? "None") !== "None",
-    }];
-  });
+    const front = value.get("frontEndpointStyle") ?? "None";
+    const rear = value.get("rearEndpointStyle") ?? "Arrow";
+    const ends = { source: source.id, target: target.id };
+    edges.push({ ...ends, elementId: id, ...(label ? { label } : {}), directed: front !== "None" || rear !== "None" });
+    // A front-only arrow points toward the native source. Reverse the
+    // ranking edge without changing the stored endpoint IDs or anchor positions.
+    rankEdges.push(isArrow(front) && !isArrow(rear) ? { source: target.id, target: source.id } : ends);
+  }
   const warnings = ids.length ? [] : ["No connected surface shapes or text elements were selected."];
   if (!ids.length) return { direction, nodes: [], edges, warnings, patches: [] };
 
@@ -283,7 +295,7 @@ export function planCanvasLayout(
   const origin = options.origin ?? { x: Math.min(...prior.map(node => node.x)), y: Math.min(...prior.map(node => node.y)) };
   const positions = layoutDiagram(prior.map(node => ({
     id: node.id, ...rotatedBounds(node, rotations.get(node.id)), locked: node.fixed,
-  })), edges, {
+  })), rankEdges, {
     direction, origin, obstacles: canvasObstacles(values, blocks, selected),
   });
   const patches: CanvasPatch[] = [];
@@ -338,7 +350,14 @@ export function sizeNewConnectorLabel(element: Values, source: DiagramNode, targ
   const start = connectorAnchor(endpoint(element.get("source")), source);
   const end = connectorAnchor(endpoint(element.get("target")), target);
   if (!start || !end) return;
-  element.set("labelXYWH", connectorLabelBounds(label, 16, 280, {
+  const bounds = connectorLabelBounds(label, 16, 280, {
     x: (start.x + end.x) / 2, y: (start.y + end.y) / 2,
-  }));
+  });
+  // Mermaid self-loops connect the right and top ports. Their midpoint
+  // falls inside the shape, so place the label by the exterior corner.
+  if (source.id === target.id) {
+    bounds[0] = Math.ceil(source.x + source.width + 8);
+    bounds[1] = Math.floor(source.y - bounds[3] - 8);
+  }
+  element.set("labelXYWH", bounds);
 }
