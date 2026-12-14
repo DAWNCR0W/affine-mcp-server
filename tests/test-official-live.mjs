@@ -121,10 +121,11 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
   });
   assert.ok(decoyId && decoyId !== docId, 'The workspace must contain multiple distinct pages');
 
+  await verifyScan(client, workspaceId, decoyId, '배포 도구');
   if (providerless) {
     const indexed = await call(client, 'search_workspace', { workspaceId, query, mode: 'indexed' }, { allowError: true });
     assert.equal(indexed.isError, true, 'The isolated test must run without a search provider');
-    assert.equal(indexed.value.code, 'workspace_search_index_unavailable');
+    assert.equal(indexed.value.code, 'workspace_search_index_unavailable', indexed.value.message);
   }
 
   for (const mode of [undefined, 'local', 'hybrid']) {
@@ -150,7 +151,8 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
   }
 
   const korean = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
-  assert.deepEqual(korean.results.map(hit => hit.docId), [decoyId]);
+  assert.deepEqual(korean.results.map(hit => hit.docId), [decoyId], JSON.stringify(korean.coverage));
+  assert.equal(korean.results[0].match, 'spacing');
   assert.match(korean.results[0].snippet, /배포 도구/);
 
   for (const mode of providerless ? [undefined, 'local', 'hybrid'] : ['local', 'hybrid']) {

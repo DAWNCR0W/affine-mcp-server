@@ -50,6 +50,7 @@ add("frame", "affine:frame", [], { "prop:childElementIds": new Y.Map([["shape", 
 
 let unavailable;
 let errorName;
+let features = ["Indexer"];
 let emptyIndex = false;
 let mismatchedIndex = false;
 let revoked = false;
@@ -83,6 +84,9 @@ const http = createServer(async (request, response) => {
     const { query, variables } = JSON.parse(body);
     requests.push({ query, variables });
     assert.equal(variables.workspaceId, workspaceId);
+    if (query.includes("WorkspaceSearchCapabilities")) {
+      data = { data: { workspace: { id: workspaceId }, serverConfig: { features } } };
+    }
     if (query.includes("WorkspaceSearchScope")) data = { data: { workspace: { id: workspaceId } } };
     if (query.includes("WorkspaceSearchIndex")) {
       assert.match(query, /searchDocs\(input: \$input\) \{ docId title blockId highlight \}/);
@@ -217,6 +221,11 @@ try {
   assert.equal(loads.length, 0, "a denial, malformed response or valid empty index must not trigger a wider search");
   unavailable = undefined;
 
+  features = ["Copilot"];
+  const beforeProbe = requests.length;
+  await assert.rejects(search({ query: "release", mode: "indexed", limit: 5 }), { code: "workspace_search_index_unavailable" });
+  assert.equal(requests.length, beforeProbe + 1, "disabled indexer must not reach searchDocs");
+  features = ["indexer"];
   const before = requests.length;
   await assert.rejects(search({ query: "release", mode: "indexed", docIds: [visible] }), { code: "invalid_arguments" });
   await assert.rejects(search({ query: "release", mode: "indexed", kinds: ["canvas"] }), { code: "invalid_arguments" });
@@ -316,6 +325,11 @@ try {
   assert.ok(!JSON.stringify(auto).includes(missing));
   errorName = undefined;
   unavailable = "Search provider not found.";
+  features = [];
+  const disabled = await search({ query: "릴리스일정", limit: 5 });
+  assert.equal(disabled.indexStatus, "unavailable");
+  assert.deepEqual(disabled.results, auto.results);
+  features = ["Indexer"];
   const partialMiss = await search({ query: "absent-phrase", limit: 5 });
   assert.equal(partialMiss.status, "partial");
   assert.deepEqual(partialMiss.results, []);

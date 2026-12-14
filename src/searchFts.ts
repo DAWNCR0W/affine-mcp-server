@@ -66,10 +66,13 @@ export function createSearchFts() {
     }
 
     const needle = gramsText(query);
+    // For three Hangul syllables there is only one token and no second
+    // trigram to narrow the substring. Verify these short phrases directly.
+    const useLiteral = needle.length < 3 || /^[가-힣]{3}$/u.test(needle);
     try {
       if (db && (workspace !== workspaceId || performance.now() >= expiresAt)) clear();
       if (!db) {
-        if (!entries.length || needle.length < 3) return literal(entries.length);
+        if (!entries.length || useLiteral) return literal(entries.length);
         // If opening or creating the virtual table fails, retain the portable matcher.
         available = false;
         const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
@@ -102,6 +105,11 @@ export function createSearchFts() {
       const rows = new Array<number>(entries.length);
       const insert = db.prepare("INSERT INTO search_fts (rowid, body) VALUES (?, ?)");
       const remove = db.prepare("DELETE FROM search_fts WHERE rowid = ?");
+      // A contentless FTS5 delete may report the previous internal segment
+      // rowid in run().lastInsertRowid. It can exceed Number.MAX_SAFE_INTEGER
+      // even though every rowid we supply is small.
+      insert.setReadBigInts(true);
+      remove.setReadBigInts(true);
       let reusedDocuments = 0;
       let updatedDocuments = 0;
 
@@ -137,7 +145,7 @@ export function createSearchFts() {
       documents = current;
 
       signal?.throwIfAborted();
-      if (needle.length < 3) return { ...literal(entries.length), reusedDocuments, updatedDocuments };
+      if (useLiteral) return { ...literal(entries.length), reusedDocuments, updatedDocuments };
       const hits = db.prepare("SELECT rowid FROM search_fts WHERE search_fts MATCH ?").all('"' + needle + '"');
       const matching = new Set(hits.map(hit => hit.rowid));
       const candidates: number[] = [];

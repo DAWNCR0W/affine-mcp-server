@@ -51,6 +51,7 @@ for (const query of queryFixtures) {
   }
 }
 assert.deepEqual(search("workspace", fixtures, "일정").candidates, allIndices);
+assert.deepEqual(search("workspace", fixtures, "스일정").candidates, allIndices);
 
 if (backend === "sqlite_fts5") {
   const hit = search("workspace", fixtures, "릴리스일정");

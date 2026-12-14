@@ -46,6 +46,10 @@ export type WorkspaceSearchCoverage = {
 type SearchGraphQL = Pick<GraphQLClient, "request">;
 type ScanGraphQL = Pick<GraphQLClient, "request" | "getConnectionAuth">;
 
+const CAPABILITIES_QUERY = `query WorkspaceSearchCapabilities($workspaceId: String!) {
+  workspace(id: $workspaceId) { id }
+  serverConfig { features }
+}`;
 const INDEX_QUERY = `query WorkspaceSearchIndex($workspaceId: String!, $input: SearchDocsInput!) {
   workspace(id: $workspaceId) {
     id
@@ -127,6 +131,34 @@ function boundedText(text: string, limit: number): string {
   return trimmed.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
+function indexUnavailable() {
+  return new ToolFailure(
+    "AFFiNE's workspace search index is unavailable.",
+    "workspace_search_index_unavailable",
+    'Try mode "local" for a workspace search, or mode "scan" with explicit docIds.',
+  );
+}
+
+async function checkIndexCapability(gql: SearchGraphQL, workspaceId: string, signal: AbortSignal) {
+  // Some backend versions return a generic resolver error when the indexer
+  // is disabled. Read the deployment feature list before invoking searchDocs.
+  type Capabilities = { workspace?: { id?: string }; serverConfig?: { features?: unknown } };
+  let data: Capabilities;
+  try {
+    data = await waitForSearch(gql.request<Capabilities>(CAPABILITIES_QUERY, { workspaceId }, signal), signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    // Older servers without feature discovery can still implement searchDocs.
+    if (!(error instanceof ToolFailure) && error instanceof Error &&
+      /Cannot query field ["'](?:serverConfig|features)["'] on type ["'](?:Query|ServerConfigType)["']/i.test(error.message)) return;
+    throw error;
+  }
+  if (data?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
+  const features = data.serverConfig?.features;
+  if (Array.isArray(features) && features.every(feature => typeof feature === "string") &&
+      !features.some(feature => feature.toLowerCase() === "indexer")) throw indexUnavailable();
+}
+
 export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: string, query: string, limit: number, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const deadline = AbortSignal.timeout(INDEX_DEADLINE_MS);
@@ -134,6 +166,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
   const candidateLimit = Math.min(MAX_INDEX_CANDIDATES, Math.max(20, limit * 3));
   let data: { workspace?: { id?: string; searchDocs?: unknown } };
   try {
+    await checkIndexCapability(gql, workspaceId, budget);
     data = await waitForSearch(gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit: candidateLimit } }, budget), budget);
   } catch (error) {
     signal?.throwIfAborted();
@@ -150,11 +183,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
     if (error instanceof GraphQLResponseError
       ? provider.test(error.identifier) || (error.identifier === "GRAPHQL_VALIDATION_FAILED" && missingField.test(message))
       : provider.test(message) || unavailable.test(message) || notReady.test(message) || missingField.test(message)) {
-      throw new ToolFailure(
-        "AFFiNE's workspace search index is unavailable.",
-        "workspace_search_index_unavailable",
-        'Try mode "local" for a workspace search, or mode "scan" with explicit docIds.',
-      );
+      throw indexUnavailable();
     }
     throw error;
   }

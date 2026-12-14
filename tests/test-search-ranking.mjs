@@ -5,6 +5,9 @@ const row = (text, blockId, docId = "fixture-doc") => ({
   docId, title: "Fixture", text, kind: "block", locator: { blockId },
 });
 const rank = createWorkspaceRanker();
+const shortKorean = rank("ws", [row("배포 도구는 야간에 준비됩니다.", "paragraph")], "포도구", [0], false);
+assert.equal(shortKorean.hits[0].match, "spacing");
+assert.match(shortKorean.hits[0].snippet, /배포 도구/);
 const spacing = [
   row("사용자가 배포　계획을 확인했다.", "loose"),
   row("배포계획에 의견을 남겼다.", "exact"),

@@ -16,7 +16,7 @@ Use `search_workspace` to find text in AFFiNE when you do not know which documen
 | `hybrid` | Combines local text matching with offline topic ranking. Exact matches come first, then Hangul spacing matches, then related passages. |
 | `scan` | Searches 1–20 explicit `docIds` for a literal substring without an index or workspace discovery. |
 
-The default changed from `indexed` to `auto`. Set `mode` to `indexed` to keep the previous network behavior. A successful empty index response stays empty. Authentication failures, permission errors, rate limiting, invalid responses and connection errors do not trigger automatic local search.
+Before querying the index, the server checks the workspace and the indexer feature in AFFiNE’s server configuration. The default changed from `indexed` to `auto`. Set `mode` to `indexed` to keep the previous network behavior. A successful empty index response stays empty. Authentication failures, permission errors, rate limiting, invalid responses and connection errors do not trigger automatic local search.
 
 Both `local` and `hybrid` accept an optional explicit set of up to 20 document IDs. Supplying IDs never broadens the search. A [document allowlist](access-policy.md) requires explicit permitted IDs on every page. The hybrid **search** mode is independent of the server's [official MCP integration](native-mcp.md) and never uses an official MCP token or sends passages to an embedding service.
 
