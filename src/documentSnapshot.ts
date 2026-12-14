@@ -112,6 +112,42 @@ export function decodeDocumentSnapshotBase64(snapshot: string): Buffer {
   return bytes;
 }
 
+function assertNativeBlockGraph(blocks: Y.Map<unknown>): void {
+  const childrenById = new Map<string, string[]>();
+  const owned = new Set<string>();
+  let pageId: string | undefined;
+  for (const [id, block] of blocks) {
+    if (!(block instanceof Y.Map) || block.get("sys:id") !== id || typeof block.get("sys:flavour") !== "string") {
+      throw unsupported();
+    }
+    if (block.get("sys:flavour") === "affine:page") {
+      if (pageId !== undefined) throw unsupported();
+      pageId = id;
+    }
+    const value = block.get("sys:children");
+    const children = value instanceof Y.Array ? value.toArray() : value ?? [];
+    if (!Array.isArray(children)) throw unsupported();
+    const ids = children.flat();
+    for (const child of ids) {
+      if (typeof child !== "string" || !blocks.has(child) || owned.has(child)) throw unsupported();
+      owned.add(child);
+    }
+    childrenById.set(id, ids);
+  }
+  if (pageId === undefined || owned.has(pageId)) throw unsupported();
+
+  // Disconnected blocks are possible in existing pages. Every component must
+  // still have a root; otherwise a snapshot could restore a child cycle.
+  const pending = [...childrenById.keys()].filter(id => !owned.has(id));
+  let visited = 0;
+  while (pending.length) {
+    const id = pending.pop()!;
+    visited++;
+    for (const child of childrenById.get(id)!) pending.push(child);
+  }
+  if (visited !== childrenById.size) throw unsupported();
+}
+
 export function loadSnapshotDocument(update: Uint8Array): Y.Doc {
   assertSize(update.length);
   const doc = new Y.Doc();
@@ -122,14 +158,7 @@ export function loadSnapshotDocument(update: Uint8Array): Y.Doc {
     }
     const blocks = doc.getMap("blocks");
     if (blocks._start !== null) throw unsupported();
-    let pageCount = 0;
-    for (const [key, block] of blocks) {
-      if (!(block instanceof Y.Map) || block.get("sys:id") !== key || typeof block.get("sys:flavour") !== "string") {
-        throw unsupported();
-      }
-      if (block.get("sys:flavour") === "affine:page") pageCount++;
-    }
-    if (pageCount !== 1) throw unsupported();
+    assertNativeBlockGraph(blocks);
     documentContent(doc);
     return doc;
   } catch {

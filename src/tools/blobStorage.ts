@@ -4,7 +4,7 @@ import { GraphQLClient } from "../graphqlClient.js";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import FormData from "form-data";
-import fetch, { type Response } from "node-fetch";
+import fetch, { Headers, type Response } from "node-fetch";
 import { constants as fsConstants, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -70,6 +70,19 @@ type BlobUploadGraphQLResponse = {
     message?: unknown;
   }>;
 };
+
+type BlobHandlerContext = { signal?: AbortSignal };
+type BlobOperation = "read" | "upload" | "delete" | "cleanup";
+
+function blobCancelled(operation: BlobOperation, mayHaveApplied = false) {
+  return new ToolFailure(
+    `Blob ${operation} was cancelled.`,
+    `blob_${operation}_cancelled`,
+    mayHaveApplied
+      ? "AFFiNE may have received the request. Inspect the workspace before retrying."
+      : undefined,
+  );
+}
 
 const DEFAULT_GET_BLOB_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_GET_BLOB_MAX_BYTES = 25 * 1024 * 1024;
@@ -582,6 +595,7 @@ export async function writeBlobOutput(
   target: BlobOutputTarget,
   options: BlobOutputOptions,
 ): Promise<{ path: string; size: number; sha256: string }> {
+  options.signal?.throwIfAborted();
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null) {
     const declaredLength = Number(contentLength);
@@ -633,6 +647,7 @@ async function streamBlobOutput(
     let size = 0;
     if (response.body) {
       for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+        options.signal?.throwIfAborted();
         const buffer = Buffer.from(chunk);
         size += buffer.length;
         if (size > options.maxBytes) {
@@ -642,6 +657,7 @@ async function streamBlobOutput(
         let offset = 0;
         while (offset < buffer.length) {
           const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset);
+          if (bytesWritten === 0) throw new Error("Local blob output write made no progress.");
           offset += bytesWritten;
         }
       }
@@ -749,7 +765,20 @@ export async function openWorkspaceBlob(
   }
   const workspacePath = `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs`;
   let url = new URL(`${workspacePath}/${encodeURIComponent(key)}`);
-  let response = await fetch(url, { headers, redirect: "manual", signal });
+  // Request the original bytes on every hop. Automatic decompression may
+  // accept a truncated gzip stream and cannot verify its decoded byte count.
+  const fetchBlob = async (target: URL, redirect: "manual" | "error") => {
+    const requestHeaders = new Headers(target.origin === url.origin ? headers : {});
+    requestHeaders.set("accept-encoding", "identity");
+    const result = await fetch(target, { headers: requestHeaders, compress: false, redirect, signal });
+    const encoding = result.headers.get("content-encoding");
+    if (result.ok && encoding !== null && encoding.trim().toLowerCase() !== "identity") {
+      cancelResponseBody(result);
+      throw new Error("Storage returned an encoded response despite Accept-Encoding: identity. Cannot verify blob bytes.");
+    }
+    return result;
+  };
+  let response = await fetchBlob(url, "manual");
   if (await requiresBlobSource(response)) {
     cancelResponseBody(response);
     if (!docId) {
@@ -762,7 +791,7 @@ export async function openWorkspaceBlob(
     url = new URL(`${workspacePath}/v1/${encodeURIComponent(key)}`);
     url.searchParams.set("sourceType", "currentDoc");
     url.searchParams.set("docId", docId);
-    response = await fetch(url, { headers, redirect: "manual", signal });
+    response = await fetchBlob(url, "manual");
   }
   const location = response.status >= 300 && response.status < 400
     ? response.headers.get("location")
@@ -776,26 +805,25 @@ export async function openWorkspaceBlob(
     throw new Error("Blob download returned an invalid storage redirect.");
   }
   validateBlobRedirect(target, url);
-  return fetch(target, {
-    headers: target.origin === url.origin ? headers : {},
-    redirect: "error",
-    signal,
-  });
+  return fetchBlob(target, "error");
 }
 
 async function getBlobConnectionAuth(gql: GraphQLClient, signal: AbortSignal) {
   signal.throwIfAborted();
-  let abort!: () => void;
+  let abort: (() => void) | undefined;
   try {
-    return await Promise.race([
+    const connection = await Promise.race([
       gql.getConnectionAuth(),
       new Promise<never>((_resolve, reject) => {
         abort = () => reject(signal.reason);
         signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) abort();
       }),
     ]);
+    signal.throwIfAborted();
+    return connection;
   } finally {
-    signal.removeEventListener("abort", abort);
+    if (abort) signal.removeEventListener("abort", abort);
   }
 }
 
@@ -911,9 +939,10 @@ export function registerBlobTools(
     metadataOnly?: boolean;
     outputPath?: string;
     overwrite?: boolean;
-  }) => {
+  }, { signal: callerSignal }: BlobHandlerContext = {}) => {
     const workspaceId = requestedWorkspaceId || defaults.workspaceId;
     try {
+      callerSignal?.throwIfAborted();
       if (!workspaceId) throw new Error("workspaceId required (or set AFFINE_WORKSPACE_ID)");
       // Like the key, a dot segment would be collapsed by URL resolution into another API route.
       if (workspaceId === "." || workspaceId === "..") {
@@ -935,15 +964,17 @@ export function registerBlobTools(
         : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), GET_BLOB_TIMEOUT_MS);
+      const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
       let response: Response | undefined;
       try {
         if (target?.exists && !overwrite) {
           // Recheck under the write queue: an unfinished exclusive write may still be removed.
           await serializeOutputWrite(blobOutputQueueKey(target.path), async () => {
             if (await lstat(target.path).catch(() => null)) throw blobOutputExists(target.path);
-          }, controller.signal);
+          }, signal);
         }
-        response = await openWorkspaceBlob(gql, workspaceId, key, docId, controller.signal);
+        response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal);
+        signal.throwIfAborted();
         if (response.status === 404) {
           cancelResponseBody(response);
           throw new ToolFailure(
@@ -952,9 +983,12 @@ export function registerBlobTools(
             "Check the key from the image or attachment block (affine://blob/<key>) and the workspaceId.",
           );
         }
-        if (!response.ok) {
+        if (response.status !== 200 || response.headers.has("content-range")) {
           cancelResponseBody(response);
-          throw new Error(`Blob download failed with HTTP ${response.status}.`);
+          const unexpectedSuccess = response.ok
+            ? " instead of a complete HTTP 200 blob"
+            : "";
+          throw new Error(`Blob download failed with HTTP ${response.status}${unexpectedSuccess}.`);
         }
 
         const contentType = (response.headers.get("content-type") || "application/octet-stream")
@@ -965,16 +999,18 @@ export function registerBlobTools(
             maxBytes,
             overwrite,
             fileRoots: downloadConfig.fileRoots,
-            signal: controller.signal,
+            signal,
           });
           return text({ ...metadata, ...written });
         }
         if (metadataOnly) {
           const hash = createHash("sha256");
           const size = await consumeLimitedResponseBody(response, maxBytes, "Blob", (chunk) => hash.update(chunk));
+          signal.throwIfAborted();
           return text({ ...metadata, size, sha256: hash.digest("hex") });
         }
         const payload = await readLimitedResponseBuffer(response, maxBytes, "Blob");
+        signal.throwIfAborted();
         const result = text({
           ...metadata,
           size: payload.length,
@@ -1003,6 +1039,7 @@ export function registerBlobTools(
         if (response) cancelResponseBody(response);
       }
     } catch (error: any) {
+      if (callerSignal?.aborted) error = blobCancelled("read");
       return toolError(error, {
         code: error instanceof ToolFailure ? error.code : "blob_read_failed",
         data: {
@@ -1054,11 +1091,14 @@ export function registerBlobTools(
     encoding?: BlobContentEncoding;
     filename?: string;
     contentType?: string;
-  }) => {
+  }, { signal: callerSignal }: BlobHandlerContext = {}) => {
     let file: Awaited<ReturnType<typeof openUploadFile>> | undefined;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), uploadConfig.timeoutMs);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
+    let requestStarted = false;
     try {
+      signal.throwIfAborted();
       if ((content === undefined) === (filePath === undefined)) {
         throw new Error("Provide exactly one of content or filePath.");
       }
@@ -1076,19 +1116,21 @@ export function registerBlobTools(
         contentType ?? (file ? guessContentType(file.resolvedPath) : "application/octet-stream"),
         "contentType",
       );
-      controller.signal.throwIfAborted();
-      const connection = await getBlobConnectionAuth(gql, controller.signal);
+      signal.throwIfAborted();
+      const connection = await getBlobConnectionAuth(gql, signal);
 
       const upload = async (filename: string, firstFileHash?: Hash): Promise<string | null> => {
+        signal.throwIfAborted();
         // Bound file reads to the length checked on the open descriptor.
         const fileBody = file?.size ? createUploadFileStream(file, firstFileHash) : undefined;
         try {
+          requestStarted = true;
           return await postBlobUpload(connection, workspaceId, {
             body: fileBody ?? payload ?? Buffer.alloc(0),
             filename,
             contentType: mime,
             size: file?.size,
-          }, uploadConfig.maxResponseBytes, controller.signal);
+          }, uploadConfig.maxResponseBytes, signal);
         } finally {
           fileBody?.destroy();
         }
@@ -1118,15 +1160,18 @@ export function registerBlobTools(
         uploadedAt: new Date().toISOString(),
       });
     } catch (error: any) {
-      if (controller.signal.aborted) error = new BlobUploadTimeoutError(uploadConfig.timeoutMs);
+      if (callerSignal?.aborted) error = blobCancelled("upload", requestStarted);
+      else if (controller.signal.aborted) error = new BlobUploadTimeoutError(uploadConfig.timeoutMs);
       return toolError(error, {
         code: error instanceof BlobUploadTimeoutError
           ? "blob_upload_timeout"
-          : "blob_upload_failed",
+          : error instanceof ToolFailure && error.code === "blob_upload_cancelled"
+            ? error.code
+            : "blob_upload_failed",
         retryable: false,
         data: {
           kind: "blob.upload",
-          status: "failed",
+          status: callerSignal?.aborted && requestStarted ? "unconfirmed" : "failed",
           workspaceId,
           ...(filePath === undefined ? { encoding } : { filePath }),
         },
@@ -1154,8 +1199,13 @@ export function registerBlobTools(
   );
 
   // DELETE BLOB
-  const deleteBlobHandler = async ({ workspaceId, key, permanently = false, confirmKey }: { workspaceId: string; key: string; permanently?: boolean; confirmKey?: string }) => {
+  const deleteBlobHandler = async (
+    { workspaceId, key, permanently = false, confirmKey }: { workspaceId: string; key: string; permanently?: boolean; confirmKey?: string },
+    { signal }: BlobHandlerContext = {},
+  ) => {
+    let requestStarted = false;
     try {
+      signal?.throwIfAborted();
       if (permanently) {
         requireMatchingConfirmation("permanent delete_blob", key, confirmKey);
       }
@@ -1165,11 +1215,12 @@ export function registerBlobTools(
         }
       `;
       
+      requestStarted = true;
       const data = await gql.request<{ deleteBlob: boolean }>(mutation, {
         workspaceId,
         key,
         permanently
-      });
+      }, signal);
 
       if (typeof data?.deleteBlob !== "boolean") {
         throw new Error("AFFiNE returned an invalid deleteBlob acknowledgment.");
@@ -1198,12 +1249,12 @@ export function registerBlobTools(
         success: true,
       });
     } catch (error: any) {
-      return toolError(error, {
-        code: "blob_delete_failed",
+      return toolError(signal?.aborted ? blobCancelled("delete", requestStarted) : error, {
+        code: signal?.aborted ? "blob_delete_cancelled" : "blob_delete_failed",
         retryable: false,
         data: {
           kind: "blob.delete",
-          status: "failed",
+          status: signal?.aborted && requestStarted ? "unconfirmed" : "failed",
           key,
           workspaceId,
           permanently,
@@ -1228,8 +1279,13 @@ export function registerBlobTools(
   );
 
   // RELEASE DELETED BLOBS
-  const cleanupBlobsHandler = async ({ workspaceId, confirmWorkspaceId }: { workspaceId: string; confirmWorkspaceId?: string }) => {
+  const cleanupBlobsHandler = async (
+    { workspaceId, confirmWorkspaceId }: { workspaceId: string; confirmWorkspaceId?: string },
+    { signal }: BlobHandlerContext = {},
+  ) => {
+    let requestStarted = false;
     try {
+      signal?.throwIfAborted();
       requireMatchingConfirmation("cleanup_blobs", workspaceId, confirmWorkspaceId);
       const mutation = `
         mutation ReleaseDeletedBlobs($workspaceId: String!) {
@@ -1237,9 +1293,8 @@ export function registerBlobTools(
         }
       `;
       
-      const data = await gql.request<{ releaseDeletedBlobs: boolean }>(mutation, {
-        workspaceId
-      });
+      requestStarted = true;
+      const data = await gql.request<{ releaseDeletedBlobs: boolean }>(mutation, { workspaceId }, signal);
 
       if (typeof data?.releaseDeletedBlobs !== "boolean") {
         throw new Error("AFFiNE returned an invalid releaseDeletedBlobs acknowledgment.");
@@ -1264,12 +1319,12 @@ export function registerBlobTools(
         success: true,
       });
     } catch (error: any) {
-      return toolError(error, {
-        code: "blob_cleanup_failed",
+      return toolError(signal?.aborted ? blobCancelled("cleanup", requestStarted) : error, {
+        code: signal?.aborted ? "blob_cleanup_cancelled" : "blob_cleanup_failed",
         retryable: false,
         data: {
           kind: "blob.cleanup",
-          status: "failed",
+          status: signal?.aborted && requestStarted ? "unconfirmed" : "failed",
           workspaceId,
           blobsReleased: false,
         },

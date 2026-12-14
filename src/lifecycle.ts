@@ -12,6 +12,13 @@ import {
 import { receipt, toolError, ToolFailure } from "./util/mcp.js";
 import { DocumentCreationError } from "./util/mutationSafety.js";
 
+export function snapshotContainsInitialDocumentUpdate(snapshot: string, initialUpdate: Uint8Array): boolean {
+  const expected = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(initialUpdate));
+  const actual = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Buffer.from(snapshot, "base64")));
+  return expected.size > 0 &&
+    [...expected].every(([clientId, clock]) => (actual.get(clientId) ?? 0) >= clock);
+}
+
 export async function createLifecycleDocument(
   socket: WorkspaceSocket,
   workspaceId: string,
@@ -39,10 +46,7 @@ export async function createLifecycleDocument(
       const snapshot = await loadDoc(socket, workspaceId, docId);
       if (snapshot.notFound) contentPersisted = false;
       if (typeof snapshot.missing === "string") {
-        const expected = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(update));
-        const actual = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Buffer.from(snapshot.missing, "base64")));
-        contentPersisted = expected.size > 0 &&
-          [...expected].every(([clientId, clock]) => (actual.get(clientId) ?? 0) >= clock);
+        contentPersisted = snapshotContainsInitialDocumentUpdate(snapshot.missing, update);
       }
     }
   } catch (error) {
@@ -71,10 +75,18 @@ export async function setLifecycleDocumentTrashState(
   const changed = previouslyInTrash !== inTrash;
   let after = before;
   if (changed) {
-    await applyWorkspaceDocLifecycle(socket, workspaceId, docId, inTrash ? "trash" : "restore");
-    const observed = await getWorkspaceLifecycleDoc(socket, workspaceId, docId);
+    let uncertain: ToolFailure | undefined;
+    try {
+      await applyWorkspaceDocLifecycle(socket, workspaceId, docId, inTrash ? "trash" : "restore");
+    } catch (error) {
+      if (!(error instanceof ToolFailure) || error.code !== "write_ack_uncertain") throw error;
+      uncertain = error;
+    }
+    const observed = await getWorkspaceLifecycleDoc(socket, workspaceId, docId).catch(error => {
+      throw uncertain ?? error;
+    });
     if (!observed || observed.lifecycle !== (inTrash ? "trashed" : null)) {
-      throw new ToolFailure("AFFiNE did not confirm the requested trash state.", "doc_lifecycle_unconfirmed");
+      throw uncertain ?? new ToolFailure("AFFiNE did not confirm the requested trash state.", "doc_lifecycle_unconfirmed");
     }
     after = observed;
   }

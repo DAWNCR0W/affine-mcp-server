@@ -3,9 +3,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import * as Y from "yjs";
 import { generateKeyBetween } from "fractional-indexing";
+import { isDeepStrictEqual } from "node:util";
 
 import { GraphQLClient } from "../graphqlClient.js";
-import { text, toolError } from "../util/mcp.js";
+import { text, toolError, ToolFailure } from "../util/mcp.js";
 import { secureRandomString } from "../util/random.js";
 import {
   connectWorkspaceSocket,
@@ -13,6 +14,7 @@ import {
   loadDoc,
   pushDocUpdate,
   wsUrlFromGraphQLEndpoint,
+  type WorkspaceSocket,
 } from "../ws.js";
 
 const WorkspaceId = z.string().min(1, "workspaceId required").describe("AFFiNE workspace id. Omit only when AFFINE_WORKSPACE_ID is configured.");
@@ -48,6 +50,7 @@ type CollectionInfo = {
 
 type CollectionLookup = {
   index: number;
+  native: Y.Map<unknown> | null;
   raw: Record<string, unknown>;
   collection: CollectionInfo;
 };
@@ -237,14 +240,17 @@ function readCollections(array: Y.Array<any>): CollectionInfo[] {
 }
 
 function findCollection(array: Y.Array<any>, id: string): CollectionLookup | null {
+  let found: CollectionLookup | null = null;
   for (let i = 0; i < array.length; i += 1) {
-    const raw = asRecord(array.get(i));
+    const stored = array.get(i);
+    const raw = asRecord(stored);
     const collection = normalizeCollection(raw);
     if (collection?.id === id && raw) {
-      return { index: i, raw, collection };
+      if (found) throw new ToolFailure(`Collection '${id}' has conflicting records.`, "collection_identity_conflict");
+      found = { index: i, native: stored instanceof Y.Map ? stored : null, raw, collection };
     }
   }
-  return null;
+  return found;
 }
 
 function readOrganizeNodes(doc: Y.Doc): OrganizeNodeRecord[] {
@@ -629,23 +635,94 @@ type OrganizeLinkResult = {
   storageDocId: string;
 };
 
-async function loadFoldersDoc(socket: any, workspaceId: string) {
-  const docId = specialWorkspaceDbDocId(workspaceId, "folders");
-  const snapshot = await loadDoc(socket, workspaceId, docId);
+function applyOrganizeSnapshot(snapshot: string | undefined) {
   const doc = new Y.Doc();
-  if (snapshot.missing) {
-    Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+  try {
+    if (snapshot !== undefined) Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+    if (doc.store.pendingStructs || doc.store.pendingDs) {
+      throw new ToolFailure("AFFiNE returned an incomplete organizer snapshot.", "organize_snapshot_unconfirmed");
+    }
+    return doc;
+  } catch (error) {
+    doc.destroy();
+    throw error;
   }
-  return { docId, doc, snapshot, pendingUpdate: captureDocUpdate(doc) };
 }
 
-async function saveFoldersDoc(socket: any, workspaceId: string, docId: string, pendingUpdate: DocUpdateCapture) {
+async function loadWorkspaceRootDoc(socket: WorkspaceSocket, workspaceId: string) {
+  const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+  if (typeof snapshot.missing !== "string") {
+    throw new ToolFailure(`Workspace root document is unavailable for workspace ${workspaceId}.`, "workspace_root_unavailable");
+  }
+  const doc = applyOrganizeSnapshot(snapshot.missing);
+  return { doc, pendingUpdate: captureDocUpdate(doc) };
+}
+
+function collectionArray(doc: Y.Doc): Y.Array<unknown> | undefined {
+  const current = doc.getMap("setting").get("collections");
+  if (current == null) return undefined;
+  if (current instanceof Y.Array) return current;
+  throw new ToolFailure("The stored workspace collections have an invalid format.", "collection_storage_invalid");
+}
+
+function assertOrganizeTarget(doc: Y.Doc, type: OrganizeLinkType, targetId: string) {
+  const meta = doc.getMap("meta");
+  const collections = type === "collection" ? collectionArray(doc) : undefined;
+  const exists = type === "doc"
+    ? getWorkspacePageEntries(meta, new Map()).some(entry => entry.id === targetId)
+    : type === "tag"
+      ? getWorkspaceTagOptions(meta).some(option => option.id === targetId)
+      : Boolean(collections && findCollection(collections, targetId));
+  if (!exists) throw new ToolFailure(`Organize ${type} target '${targetId}' was not found in the workspace.`, "organize_target_not_found");
+}
+
+async function loadFoldersDoc(socket: WorkspaceSocket, workspaceId: string) {
+  const docId = specialWorkspaceDbDocId(workspaceId, "folders");
+  const snapshot = await loadDoc(socket, workspaceId, docId);
+  const doc = applyOrganizeSnapshot(snapshot.missing);
+  return { docId, doc, pendingUpdate: captureDocUpdate(doc) };
+}
+
+export async function requireOrganizeFolder(socket: WorkspaceSocket, workspaceId: string, folderId: string): Promise<void> {
+  const { doc } = await loadFoldersDoc(socket, workspaceId);
+  try {
+    ensureNodeIsFolder(organizeNodeMap(readOrganizeNodes(doc)), folderId);
+  } finally {
+    doc.destroy();
+  }
+}
+
+async function saveFoldersDoc(
+  socket: WorkspaceSocket, workspaceId: string, docId: string, pendingUpdate: DocUpdateCapture,
+  affectedId: string, confirm: (doc: Y.Doc) => boolean,
+) {
   const update = pendingUpdate.finish();
-  await pushDocUpdate(socket, workspaceId, docId, Buffer.from(update).toString("base64"));
+  try {
+    await pushDocUpdate(socket, workspaceId, docId, Buffer.from(update).toString("base64"));
+    const snapshot = await loadDoc(socket, workspaceId, docId);
+    if (typeof snapshot.missing === "string") {
+      const observed = applyOrganizeSnapshot(snapshot.missing);
+      try {
+        if (confirm(observed)) return;
+      } finally {
+        observed.destroy();
+      }
+    }
+  } catch {
+    // Preserve the affected ID even when AFFiNE does not confirm the write.
+  }
+  throw new ToolFailure(`Organize node '${affectedId}' could not be verified after writing.`, "organize_write_unconfirmed",
+    `Use list_organize_nodes to check node '${affectedId}' before retrying.`);
+}
+
+function matchingOrganizeNode(doc: Y.Doc, expected: OrganizeNodeRecord): boolean {
+  if (!doc.share.has(expected.id)) return false;
+  const record = doc.getMap(expected.id);
+  return !isDeletedRecord(record) && isDeepStrictEqual(normalizeOrganizeNode(record.toJSON()), expected);
 }
 
 export async function addOrganizeLinkToFolder(
-  socket: any,
+  socket: WorkspaceSocket,
   workspaceId: string,
   {
     folderId,
@@ -659,28 +736,31 @@ export async function addOrganizeLinkToFolder(
     index?: string;
   }
 ): Promise<OrganizeLinkResult> {
+  const { doc: workspaceDoc } = await loadWorkspaceRootDoc(socket, workspaceId);
+  try {
+    assertOrganizeTarget(workspaceDoc, type, targetId);
+  } finally {
+    workspaceDoc.destroy();
+  }
   const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, workspaceId);
-  const nodes = readOrganizeNodes(doc);
-  const nodeMap = organizeNodeMap(nodes);
-  ensureNodeIsFolder(nodeMap, folderId);
-  const linkId = generateId();
-  const nextIndex = resolveOrganizeIndex(nodes, folderId, index);
-  const record = ensureRecord(doc, linkId);
-  record.set("id", linkId);
-  record.set("type", type);
-  record.set("data", targetId);
-  record.set("parentId", folderId);
-  record.set("index", nextIndex);
-  record.delete("$$DELETED");
-  await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate);
-  return {
-    id: linkId,
-    parentId: folderId,
-    type,
-    data: targetId,
-    index: nextIndex,
-    storageDocId: docId,
-  };
+  try {
+    const nodes = readOrganizeNodes(doc);
+    ensureNodeIsFolder(organizeNodeMap(nodes), folderId);
+    const linkId = generateId();
+    const nextIndex = resolveOrganizeIndex(nodes, folderId, index);
+    const record = ensureRecord(doc, linkId);
+    record.set("id", linkId);
+    record.set("type", type);
+    record.set("data", targetId);
+    record.set("parentId", folderId);
+    record.set("index", nextIndex);
+    record.delete("$$DELETED");
+    const link = { id: linkId, parentId: folderId, type, data: targetId, index: nextIndex };
+    await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate, linkId, observed => matchingOrganizeNode(observed, link));
+    return { ...link, storageDocId: docId };
+  } finally {
+    doc.destroy();
+  }
 }
 
 export function registerOrganizeTools(
@@ -695,18 +775,29 @@ export function registerOrganizeTools(
     return { socket };
   }
 
-  async function loadWorkspaceRootDoc(socket: any, workspaceId: string) {
-    const snapshot = await loadDoc(socket, workspaceId, workspaceId);
-    const doc = new Y.Doc();
-    if (snapshot.missing) {
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-    }
-    return { doc, snapshot, pendingUpdate: captureDocUpdate(doc) };
-  }
-
-  async function saveWorkspaceRootDoc(socket: any, workspaceId: string, pendingUpdate: DocUpdateCapture) {
+  async function saveWorkspaceRootDoc(
+    socket: WorkspaceSocket, workspaceId: string, pendingUpdate: DocUpdateCapture,
+    collectionId: string, expected: CollectionInfo | null,
+  ) {
     const update = pendingUpdate.finish();
-    await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(update).toString("base64"));
+    try {
+      await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(update).toString("base64"));
+    } catch {
+      // Check the authoritative collection after an uncertain ACK.
+    }
+    let observed: Y.Doc | undefined;
+    try {
+      ({ doc: observed } = await loadWorkspaceRootDoc(socket, workspaceId));
+      const collections = collectionArray(observed);
+      const found = collections ? findCollection(collections, collectionId)?.collection : undefined;
+      if (isDeepStrictEqual(found ?? null, expected)) return;
+    } catch {
+      // A read failure cannot confirm the organizer action.
+    } finally {
+      observed?.destroy();
+    }
+    throw new ToolFailure(`Collection '${collectionId}' could not be verified after writing.`, "collection_write_unconfirmed",
+      `Use get_collection to check '${collectionId}' before retrying.`);
   }
 
   async function mutateCollectionEntry({
@@ -723,12 +814,13 @@ export function registerOrganizeTools(
     }) => CollectionMutationPatch | Promise<CollectionMutationPatch>;
   }): Promise<CollectionInfo> {
     const { socket } = await getSocketContext();
+    let rootDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       const { doc, pendingUpdate } = await loadWorkspaceRootDoc(socket, workspaceId);
-      const setting = doc.getMap("setting");
-      const current = setting.get("collections");
-      if (!(current instanceof Y.Array)) {
+      rootDoc = doc;
+      const current = collectionArray(doc);
+      if (!current) {
         throw new Error("Workspace does not contain any collections.");
       }
       const found = findCollection(current, collectionId);
@@ -742,15 +834,21 @@ export function registerOrganizeTools(
         collection: found.collection,
       });
       const next: CollectionInfo = { ...found.collection, ...patch };
+      if (isDeepStrictEqual(found.collection, next)) return next;
       const nextValue = { ...found.raw, ...patch };
 
       doc.transact(() => {
-        current.delete(found.index, 1);
-        current.insert(found.index, [nextValue]);
+        if (found.native) {
+          for (const [key, entry] of Object.entries(patch)) found.native.set(key, entry);
+        } else {
+          current.delete(found.index, 1);
+          current.insert(found.index, [nextValue]);
+        }
       });
-      await saveWorkspaceRootDoc(socket, workspaceId, pendingUpdate);
+      await saveWorkspaceRootDoc(socket, workspaceId, pendingUpdate, collectionId, next);
       return next;
     } finally {
+      rootDoc?.destroy();
       socket.disconnect();
     }
   }
@@ -842,7 +940,7 @@ export function registerOrganizeTools(
       ensureFolderParent(nodeMap, resolvedParentId);
       const folderIndex = resolveOrganizeIndex(nodes, resolvedParentId, index);
       const folder = stageFolderNode(doc, name, resolvedParentId, folderIndex);
-      await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate);
+      await saveFoldersDoc(socket, workspaceId, docId, pendingUpdate, folder.id, observed => matchingOrganizeNode(observed, folder));
       return { ...folder, storageDocId: docId };
     } finally {
       socket.disconnect();
@@ -884,14 +982,16 @@ export function registerOrganizeTools(
   const listCollectionsHandler = async ({ workspaceId }: { workspaceId?: string }) => {
     const resolvedWorkspaceId = requireWorkspaceId(workspaceId);
     const { socket } = await getSocketContext();
+    let rootDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { doc } = await loadWorkspaceRootDoc(socket, resolvedWorkspaceId);
-      const setting = doc.getMap("setting");
-      const current = setting.get("collections");
-      const collections = current instanceof Y.Array ? readCollections(current) : [];
+      rootDoc = doc;
+      const current = collectionArray(doc);
+      const collections = current ? readCollections(current) : [];
       return text([...collections].sort((left, right) => left.name.localeCompare(right.name)));
     } finally {
+      rootDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -911,12 +1011,13 @@ export function registerOrganizeTools(
   const getCollectionHandler = async ({ workspaceId, collectionId }: { workspaceId?: string; collectionId: string }) => {
     const resolvedWorkspaceId = requireWorkspaceId(workspaceId);
     const { socket } = await getSocketContext();
+    let rootDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { doc } = await loadWorkspaceRootDoc(socket, resolvedWorkspaceId);
-      const setting = doc.getMap("setting");
-      const current = setting.get("collections");
-      const collection = current instanceof Y.Array
+      rootDoc = doc;
+      const current = collectionArray(doc);
+      const collection = current
         ? findCollection(current, collectionId)?.collection
         : undefined;
       if (!collection) {
@@ -924,6 +1025,7 @@ export function registerOrganizeTools(
       }
       return text(collection);
     } finally {
+      rootDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -953,27 +1055,32 @@ export function registerOrganizeTools(
     const parsedRules = rules === undefined ? undefined : CollectionRulesSchema.parse(rules);
     const resolvedWorkspaceId = requireWorkspaceId(workspaceId);
     const { socket } = await getSocketContext();
+    let rootDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { doc, pendingUpdate } = await loadWorkspaceRootDoc(socket, resolvedWorkspaceId);
+      rootDoc = doc;
       const setting = doc.getMap("setting");
-      let current = setting.get("collections") as Y.Array<any> | undefined;
-      if (!(current instanceof Y.Array)) {
-        current = new Y.Array<any>();
+      let current = collectionArray(doc);
+      const normalizedRules = normalizeCollectionRules(parsedRules);
+      const allowList = await findCollectionRuleMatches(socket, resolvedWorkspaceId, doc, normalizedRules);
+      if (!current) {
+        current = new Y.Array();
         setting.set("collections", current);
       }
 
       const collection: CollectionInfo = {
         id: generateId(),
         name,
-        rules: parsedRules ? normalizeCollectionRules(parsedRules) : { match: "all", filters: [] },
-        allowList: [],
+        rules: normalizedRules,
+        allowList,
       };
 
       current.push([collection]);
-      await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate);
+      await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate, collection.id, collection);
       return text(collection);
     } finally {
+      rootDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -1076,12 +1183,13 @@ export function registerOrganizeTools(
   }) => {
     const resolvedWorkspaceId = requireWorkspaceId(workspaceId);
     const { socket } = await getSocketContext();
+    let rootDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { doc, pendingUpdate } = await loadWorkspaceRootDoc(socket, resolvedWorkspaceId);
-      const setting = doc.getMap("setting");
-      const current = setting.get("collections");
-      if (!(current instanceof Y.Array)) {
+      rootDoc = doc;
+      const current = collectionArray(doc);
+      if (!current) {
         throw new Error("Workspace does not contain any collections.");
       }
       const found = findCollection(current, collectionId);
@@ -1089,9 +1197,10 @@ export function registerOrganizeTools(
         throw new Error(`Collection '${collectionId}' was not found.`);
       }
       current.delete(found.index, 1);
-      await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate);
+      await saveWorkspaceRootDoc(socket, resolvedWorkspaceId, pendingUpdate, collectionId, null);
       return text({ success: true, collectionId });
     } finally {
+      rootDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -1122,9 +1231,10 @@ export function registerOrganizeTools(
     const collection = await mutateCollectionEntry({
       workspaceId: resolvedWorkspaceId,
       collectionId,
-      update: ({ collection: previous }) => ({
-        allowList: Array.from(new Set([...previous.allowList, docId])),
-      }),
+      update: ({ doc, collection: previous }) => {
+        assertOrganizeTarget(doc, "doc", docId);
+        return { allowList: Array.from(new Set([...previous.allowList, docId])) };
+      },
     });
     return text(collection);
   };
@@ -1262,18 +1372,20 @@ export function registerOrganizeTools(
       const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, resolvedWorkspaceId);
       foldersDoc = doc;
       const rootIndex = resolveOrganizeIndex(readOrganizeNodes(doc), null);
-      const { rootFolderId, childFolders } = doc.transact(() => {
+      const { root, childFolders } = doc.transact(() => {
         const root = stageFolderNode(doc, rootFolderName, null, rootIndex);
         let lastIndex: string | null = null;
         const children = normalizedChildFolderNames.map(name => {
           lastIndex = generateFractionalIndexingKeyBetween(lastIndex, null);
-          return { ...stageFolderNode(doc, name, root.id, lastIndex), storageDocId: docId };
+          return stageFolderNode(doc, name, root.id, lastIndex);
         });
-        return { rootFolderId: root.id, childFolders: children };
+        return { root, childFolders: children };
       });
+      const rootFolderId = root.id;
 
       try {
-        await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+        await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate, rootFolderId, observed =>
+          [root, ...childFolders].every(folder => matchingOrganizeNode(observed, folder)));
       } catch (error) {
         // If the ACK was lost, the entire update may already exist. Keep the
         // generated ID so callers can check it before creating another root.
@@ -1288,7 +1400,7 @@ export function registerOrganizeTools(
         workspaceId: resolvedWorkspaceId,
         rootFolderId,
         rootFolderName,
-        childFolders,
+        childFolders: childFolders.map(folder => ({ ...folder, storageDocId: docId })),
         childFolderCount: childFolders.length,
         storageDocId: docId,
       });
@@ -1327,10 +1439,12 @@ export function registerOrganizeTools(
       await joinWorkspace(socket, resolvedWorkspaceId);
       const { docId, doc, pendingUpdate } = await loadFoldersDoc(socket, resolvedWorkspaceId);
       const nodeMap = organizeNodeMap(readOrganizeNodes(doc));
-      ensureNodeIsFolder(nodeMap, folderId);
+      const node = ensureNodeIsFolder(nodeMap, folderId);
+      if (node.data === name) return text({ id: folderId, name });
       const record = ensureRecord(doc, folderId);
       record.set("data", name);
-      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate, folderId, observed =>
+        matchingOrganizeNode(observed, { ...node, data: name }));
       return text({ id: folderId, name });
     } finally {
       socket.disconnect();
@@ -1368,7 +1482,8 @@ export function registerOrganizeTools(
         deleteRecord(ensureRecord(doc, currentId));
       }
 
-      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate, folderId, observed =>
+        deletedIds.every(id => observed.share.has(id) && observed.getMap(id).get("$$DELETED") === true));
       return text({ success: true, deletedIds });
     } finally {
       socket.disconnect();
@@ -1422,7 +1537,8 @@ export function registerOrganizeTools(
       const record = ensureRecord(doc, nodeId);
       record.set("parentId", resolvedParentId);
       record.set("index", nextIndex);
-      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate, nodeId, observed =>
+        matchingOrganizeNode(observed, { ...node, parentId: resolvedParentId, index: nextIndex }));
       return text({ id: nodeId, parentId: resolvedParentId, index: nextIndex });
     } finally {
       socket.disconnect();
@@ -1507,7 +1623,8 @@ export function registerOrganizeTools(
         throw new Error(`Organize link '${nodeId}' was not found.`);
       }
       deleteRecord(ensureRecord(doc, nodeId));
-      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate);
+      await saveFoldersDoc(socket, resolvedWorkspaceId, docId, pendingUpdate, nodeId, observed =>
+        observed.share.has(nodeId) && observed.getMap(nodeId).get("$$DELETED") === true);
       return text({ success: true, nodeId });
     } finally {
       socket.disconnect();

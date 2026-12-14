@@ -26,6 +26,8 @@ let createAck = "normal";
 let retainDeletedBytes = false;
 let failedPostDeleteRead = false;
 let unavailableReadId;
+let trashAckUncertain = false;
+let ignoreTrashWrite = false;
 let protocol1Lists = 0;
 let absentDocError = { name: "DOC_NOT_FOUND", message: "Not found" };
 
@@ -88,9 +90,11 @@ sockets.on("connection", socket => {
         if (failedPostDeleteRead) unavailableReadId = params.docId;
         ack = { data: { timestamp, deletedDocIds: [params.docId] } };
       } else {
-        state.lifecycle = params.lifecycle === "trash" ? "trashed" : null;
-        state.lifecycleChangedAt = timestamp;
-        ack = { data: { timestamp } };
+        if (!ignoreTrashWrite) {
+          state.lifecycle = params.lifecycle === "trash" ? "trashed" : null;
+          state.lifecycleChangedAt = timestamp;
+        }
+        ack = trashAckUncertain ? { data: {} } : { data: { timestamp } };
       }
     } else {
       assert.fail(`Unexpected socket event ${event}`);
@@ -184,6 +188,7 @@ try {
   assert.equal((await call("find_doc_by_title", { title: "Lifecycle title" })).matches[0].id, docId);
   assert.equal(typeof (await call("append_block", { docId, type: "paragraph", text: "Additional content" })).blockId, "string");
 
+  trashAckUncertain = true;
   const trashed = await call("trash_doc", { docId });
   assert.equal(trashed.inTrash, true);
   assert.equal(trashed.readBackVerified, true);
@@ -191,6 +196,7 @@ try {
   assert.equal((await call("trash_doc", { docId })).status, "already_trashed");
   assert.equal(lifetimeChanges(), 1);
   assert.equal((await call("restore_doc", { docId })).status, "restored");
+  trashAckUncertain = false;
   assert.equal((await call("restore_doc", { docId })).status, "already_active");
   assert.equal(lifetimeChanges(), 2);
   await assert.rejects(call("delete_doc", { docId, confirmDocId: "other" }), /confirm/i);
@@ -213,12 +219,21 @@ try {
   const recovered = await call("create_doc", { title: "Recover this creation" });
   assert.equal(recovered.ok, true);
   assert.equal(creates(), 3);
+  const operationsBeforeIgnoredTrash = lifetimeChanges();
+  trashAckUncertain = true;
+  ignoreTrashWrite = true;
+  const ignoredTrash = await call("trash_doc", { docId: recovered.docId });
+  assert.equal(ignoredTrash.ok, false);
+  assert.equal(ignoredTrash.causeCode, "write_ack_uncertain");
+  assert.equal(lifetimeChanges(), operationsBeforeIgnoredTrash + 1);
+  ignoreTrashWrite = false;
+  trashAckUncertain = false;
   retainDeletedBytes = true;
   const partial = await call("delete_doc", { docId: recovered.docId, confirmDocId: recovered.docId });
   assert.equal(partial.status, "partial");
   assert.equal(partial.contentAbsenceVerified, false);
   assert.equal(partial.metadataRemoved, true);
-  assert.equal(lifetimeChanges(), 4);
+  assert.equal(lifetimeChanges(), operationsBeforeIgnoredTrash + 2);
 
   retainDeletedBytes = false;
   createAck = "normal";

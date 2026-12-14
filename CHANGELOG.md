@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add indexed and scoped workspace text search, official MCP discovery and reads, guided setup, focused profiles, deployment and caller restrictions, and opt-in protocol 2 lifecycle operations.
 
 ### Fixed
+- Prevent writes from incomplete Yjs snapshots, destructive edits to shared block trees, ambiguous table layouts and accidental removal of database rows with stored cells.
+- Preserve template row values, document links, page-visible notes, connector bindings and label bounds. Reject truncated file downloads and verify attachments before snapshot recovery.
+- Verify document lifecycle, workspace, icon and property changes against authoritative results. Distinguish rejected operations from uncertain writes and accept minimal operation receipts.
+- Bind saved credentials and headers to their AFFiNE endpoint. Isolate OAuth sessions without a subject and check signing keys and the configured GraphQL endpoint during readiness probes.
+- Require observed successful tool calls from each assigned fixture before granting focused coverage in comprehensive tests.
 - Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
 - Protect attachment cells when removing or detaching the last image or attachment block that keeps a file reachable.
 - Keep columns with duplicate names or conflicting IDs distinct in database reads, filters, sorting and edits. Ambiguous names now return candidate IDs.

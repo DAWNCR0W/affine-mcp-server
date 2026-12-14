@@ -2,6 +2,7 @@
 import { z } from "zod/v4";
 import { toolOutputSchemaFor } from "../dist/toolOutputSchemas.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
+import { ToolFailure } from "../dist/util/mcp.js";
 
 function expect(condition, message) {
   if (!condition) throw new Error(message);
@@ -474,7 +475,7 @@ nextRequestError = new Error("notification mutation timed out");
 const failedReadAll = await readAllTool.handler({});
 const failedReadAllPayload = expectToolFailure(failedReadAll, {
   code: "notification_update_failed",
-  retryable: true,
+  retryable: false,
   status: "failed",
 }, "read-all exception contract");
 expectEqual(failedReadAllPayload.kind, "notification.read_all", "read-all exception kind");
@@ -490,6 +491,14 @@ const failedAuthReadAllPayload = expectToolFailure(failedAuthReadAll, {
   status: "failed",
 }, "read-all authentication failure");
 expectEqual(failedAuthReadAllPayload.kind, "notification.read_all", "read-all auth failure kind");
+
+nextRequestError = new ToolFailure("Session check failed.", "auth_required");
+const structuredAuthFailure = expectToolFailure(await listTool.handler({}), {
+  code: "notification_list_failed",
+  retryable: false,
+  status: "auth_required",
+}, "structured upstream authentication failure");
+expectEqual(structuredAuthFailure.causeCode, "auth_required", "preserve upstream authentication cause");
 
 console.log(JSON.stringify({
   ok: true,

@@ -3,7 +3,7 @@ import * as Y from "yjs";
 import { decodeDocumentSnapshotBase64 } from "./documentSnapshot.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { ToolFailure } from "./util/mcp.js";
-import { hasDocumentAccess, validSearchId } from "./workspaceSearch.js";
+import { hasDocumentAccess, validSearchId, waitForSearch } from "./workspaceSearch.js";
 import {
   connectWorkspaceSocket, joinWorkspace, listWorkspaceLifecycleDocs, loadDoc,
   usesWorkspaceLifecycle, wsUrlFromGraphQLEndpoint, type WorkspaceSocket,
@@ -98,7 +98,7 @@ function localInlineDocId(raw: unknown, context: AuditLinkContext | undefined): 
   }
 }
 
-function collectReferences(blocks: Y.Map<unknown>, context?: AuditLinkContext): Set<string> {
+function collectReferences(blocks: Y.Map<unknown>, rootId: string, context?: AuditLinkContext): Set<string> {
   const references = new Set<string>();
   let values = 0;
   function add(id: unknown) {
@@ -121,12 +121,24 @@ function collectReferences(blocks: Y.Map<unknown>, context?: AuditLinkContext): 
       entries.forEach(([, child]) => visit(child));
     }
   }
-  for (const block of blocks.values()) {
-    const flavour = fieldsValue(block, "sys:flavour");
+  const pending = [rootId];
+  const seen = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const block = blocks.get(id);
+    if (!(block instanceof Y.Map)) continue;
+    const flavour = block.get("sys:flavour");
     if (flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc") {
-      add(fieldsValue(block, "prop:pageId"));
+      add(block.get("prop:pageId"));
     }
     walk(block);
+    const children = block.get("sys:children");
+    const childIds = children instanceof Y.Array ? children.toArray() : children;
+    if (Array.isArray(childIds)) {
+      for (const child of childIds.flat(1)) if (typeof child === "string") pending.push(child);
+    }
   }
   return references;
 }
@@ -218,7 +230,7 @@ export function inspectAuditPage(update: Uint8Array, target: AuditTarget, contex
       ...target,
       title: titleValue(fieldsValue(root, "prop:title")),
       fingerprint: fingerprintBody(blocks, rootId),
-      references: collectReferences(blocks, context),
+      references: collectReferences(blocks, rootId, context),
     };
   } finally {
     doc.destroy();
@@ -355,17 +367,23 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
   if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
   deadline.throwIfAborted();
   callerSignal?.throwIfAborted();
-  const { endpoint, cookie, bearer } = await gql.getConnectionAuth();
+  const { endpoint, cookie, bearer } = await waitForSearch(gql.getConnectionAuth(), requestSignal);
   const baseUrl = gql.baseUrl ?? new URL(endpoint).origin;
-  const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+  requestSignal.throwIfAborted();
+  const connecting = connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer).then(socket => {
+    if (requestSignal.aborted) socket.disconnect();
+    return socket;
+  });
+  const socket = await waitForSearch(connecting, requestSignal);
   const stop = () => { socket.disconnect(); };
   deadline.addEventListener("abort", stop, { once: true });
   callerSignal?.addEventListener("abort", stop, { once: true });
   try {
     deadline.throwIfAborted();
     callerSignal?.throwIfAborted();
-    await joinWorkspace(socket, workspaceId);
-    const inventory = await readInventory(socket, input).catch(() => {
+    await waitForSearch(joinWorkspace(socket, workspaceId), requestSignal);
+    const inventory = await waitForSearch(readInventory(socket, input), requestSignal).catch(() => {
+      requestSignal.throwIfAborted();
       throw new ToolFailure("Could not read a bounded workspace inventory. Retry with explicit docIds.", "workspace_audit_inventory_unavailable");
     });
     const statuses = new Map<string, Status>(inventory.targets.map(target => [target.docId, "unreadable"]));
@@ -380,19 +398,23 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
         truncated = true;
         break;
       }
-      try {
-        const allowed = await hasDocumentAccess(gql, workspaceId, target.docId, requestSignal);
+      const allowed = await hasDocumentAccess(gql, workspaceId, target.docId, requestSignal).catch(error => {
         callerSignal?.throwIfAborted();
-        if (deadline.aborted) {
-          truncated = true;
-          break;
-        }
-        if (!allowed) continue;
+        if (!deadline.aborted) throw error;
+        return false;
+      });
+      callerSignal?.throwIfAborted();
+      if (deadline.aborted) {
+        truncated = true;
+        break;
+      }
+      if (!allowed) continue;
+      try {
         if (target.inTrash === true) {
           statuses.set(target.docId, "trashed");
           continue;
         }
-        const snapshot = await loadDoc(socket, workspaceId, target.docId);
+        const snapshot = await waitForSearch(loadDoc(socket, workspaceId, target.docId), requestSignal);
         if (snapshot.notFound === true) {
           statuses.set(target.docId, "missing");
           continue;

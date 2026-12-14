@@ -1,5 +1,7 @@
+import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink } from "node:fs/promises";
 import path from "node:path";
@@ -7,10 +9,14 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as Y from "yjs";
 import { z } from "zod/v3";
 import { createOperationRegistry } from "../src/operations.ts";
 import { coordinateTool } from "../src/toolCoordination.ts";
+import { toolOutputSchemaFor } from "../src/toolOutputSchemas.ts";
 import { activeDocumentMutation } from "../src/util/documentMutation.ts";
 import { documentRevision } from "../src/util/documentRevision.ts";
 import { text } from "../src/util/mcp.ts";
@@ -110,6 +116,12 @@ if (process.argv[2] === "--child") {
     assert.equal((await reopened.status("partial")).receipt.docId, "partial-doc-id");
     const verified = await wrap(operations, () => text({ ok: true, verified: false }))({ operationId: "unverified" }, {});
     assert.equal(verified.structuredContent.operation.state, "uncertain");
+    const unconfirmed = await wrap(operations, () => text({ status: "unconfirmed" }))({ operationId: "unconfirmed" }, {});
+    assert.equal(unconfirmed.structuredContent.operation.state, "uncertain");
+    const untrustedFailure = await wrap(operations, () => text({
+      ok: false, code: "STALE_DOCUMENT_REVISION", error: "A backend returned a stale revision.",
+    }))({ operationId: "unverified-error-code" }, {});
+    assert.equal(untrustedFailure.structuredContent.operation.state, "uncertain");
     const preview = operations.wrap("upsert_database_rows", { dryRun: z.boolean().optional() }, () => assert.fail());
     const previewId = "reject-preview";
     await assert.rejects(preview.handler({ operationId: previewId }, {}), rejected("invalid_arguments"));
@@ -157,6 +169,72 @@ if (process.argv[2] === "--child") {
       assert.equal(corrected.operation.state, "applied");
       assert.equal(corrected.operation.receipt.docId, docId);
       assert.equal(dispatched, 1);
+    }
+
+    const context = { endpoint: "https://affine.example/graphql", workspaceId: "test-workspace" };
+    const stale = coordinateTool("append_markdown", { docId: z.string() }, async () => {
+      activeDocumentMutation(context.workspaceId).observeSnapshot(snapshot);
+      assert.fail("An outdated revision reached dispatch.");
+    }, context);
+    const staleOperation = "stale-before-dispatch";
+    const staleArgs = { operationId: staleOperation, docId: "stale-doc", expectedRevision: "f".repeat(64) };
+    const staleTracked = operations.wrap("append_markdown", stale.inputSchema, stale.handler);
+    const staleResult = await staleTracked.handler(staleArgs, {});
+    assert.equal(staleResult.structuredContent.code, "STALE_DOCUMENT_REVISION");
+    assert.equal(staleResult.structuredContent.operation.state, "not_applied");
+    assert.equal((await reopened.status(staleOperation)).state, "not_applied");
+    const staleRetry = await staleTracked.handler(staleArgs, {});
+    assert.equal(staleRetry.structuredContent.code, "operation_not_applied");
+
+    const cancelled = coordinateTool(fixtureTool, {}, () => assert.fail("A cancelled write reached dispatch."), context);
+    const cancelledOperation = "queue-cancelled-before-dispatch";
+    const cancelledTracked = operations.wrap(fixtureTool, cancelled.inputSchema, cancelled.handler);
+    const cancelledResult = await cancelledTracked.handler({ operationId: cancelledOperation }, {
+      signal: AbortSignal.abort(),
+    });
+    assert.equal(cancelledResult.structuredContent.code, "WRITE_QUEUE_ABORTED");
+    assert.equal((await reopened.status(cancelledOperation)).state, "not_applied");
+
+    const originalProtocol = process.env.AFFINE_WS_PROTOCOL_VERSION;
+    const originalProtocol2Writes = process.env.AFFINE_WS_PROTOCOL_2_WRITES;
+    process.env.AFFINE_WS_PROTOCOL_VERSION = "2";
+    delete process.env.AFFINE_WS_PROTOCOL_2_WRITES;
+    try {
+      await assert.rejects(cancelled.handler({}, {}), rejected("sync_protocol_unsupported"));
+      const operationId = "read-only-protocol";
+      const blockedByProtocol = await cancelledTracked.handler({ operationId }, {});
+      assert.equal(blockedByProtocol.structuredContent.code, "sync_protocol_unsupported");
+      assert.equal((await reopened.status(operationId)).state, "not_applied");
+    } finally {
+      if (originalProtocol === undefined) delete process.env.AFFINE_WS_PROTOCOL_VERSION;
+      else process.env.AFFINE_WS_PROTOCOL_VERSION = originalProtocol;
+      if (originalProtocol2Writes === undefined) delete process.env.AFFINE_WS_PROTOCOL_2_WRITES;
+      else process.env.AFFINE_WS_PROTOCOL_2_WRITES = originalProtocol2Writes;
+    }
+
+    // The server and SDK client must both accept the actual tracked minimal
+    // receipt. The same schema keeps rejecting undeclared minimal fields.
+    const server = new McpServer({ name: "operation-schema-test", version: "1.0.0" });
+    for (const [tool, id] of [["append_block", { blockId: "one" }], ["append_markdown", { blockIds: ["one"] }]]) {
+      const tracked = operations.wrap(tool, {}, () => text({ ok: true, ...id, revision: expectedRevision }));
+      server.registerTool(tool, {
+        inputSchema: tracked.inputSchema, outputSchema: toolOutputSchemaFor(tool),
+      }, tracked.handler);
+    }
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "operation-test-client", version: "1.0.0" });
+    await Promise.all([client.connect(clientSide), server.connect(serverSide)]);
+    try {
+      for (const tool of ["append_block", "append_markdown"]) {
+        const operationId = `minimal-${tool}`;
+        const result = await client.callTool({ name: tool, arguments: { operationId } });
+        assert.notEqual(result.isError, true);
+        assert.equal(result.structuredContent.operation.state, "applied");
+        assert.equal(result.structuredContent.operation.operationId, operationId);
+        assert.equal(toolOutputSchemaFor(tool).safeParse({ ...result.structuredContent, unwanted: "text" }).success, false);
+      }
+    } finally {
+      await Promise.all([client.close(), server.close()]);
     }
 
     // A running operation is visible to the owning process and cannot be repeated.
@@ -210,6 +288,34 @@ if (process.argv[2] === "--child") {
     assert.equal(interrupted.finishedAt, undefined);
     const blocked = await repeat({ operationId: "interrupted" }, {});
     assert.equal(blocked.structuredContent.code, "operation_outcome_uncertain");
+
+    // Losing one receipt in a restored/partially copied store cannot forget
+    // other existing IDs that occupy later slots in the same bucket.
+    const gaps = path.join(directory, "gapped-store");
+    const gapRegistry = registry(gaps);
+    const bucket = operationId => createHash("sha256").update(
+      JSON.stringify(["affine-mcp-operation", fixtureScope, operationId]),
+    ).digest("hex").slice(0, 2);
+    const idsByBucket = new Map();
+    for (let index = 0; index < 257; index += 1) {
+      const id = `bucket-fixture-${index}`;
+      const key = bucket(id);
+      if (idsByBucket.has(key)) {
+        const earlier = idsByBucket.get(key);
+        const runGap = wrap(gapRegistry, () => text({ ok: true, docId: "fixture-gap-doc" }));
+        await runGap({ operationId: earlier }, {});
+        const [earlierFile] = await readdir(gaps);
+        await runGap({ operationId: id }, {});
+        await rm(path.join(gaps, earlierFile));
+        assert.equal((await gapRegistry.status(id)).state, "applied");
+        const stillBlocked = await wrap(gapRegistry, () => assert.fail("A later record was overlooked."))({
+          operationId: id,
+        }, {});
+        assert.equal(stillBlocked.structuredContent.code, "operation_already_applied");
+        break;
+      }
+      idsByBucket.set(key, id);
+    }
 
     const insecure = path.join(directory, "insecure");
     await mkdir(insecure, { mode: 0o755 });

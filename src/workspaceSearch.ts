@@ -15,6 +15,7 @@ const MAX_ENTRY_CHARS = 12_000;
 const MAX_DOC_BYTES = 4 * 1024 * 1024;
 const MAX_CORPUS_BYTES = 16 * 1024 * 1024;
 const SCAN_DEADLINE_MS = 30_000;
+const INDEX_DEADLINE_MS = 30_000;
 
 export type WorkspaceSearchLocator = {
   blockId?: string;
@@ -71,7 +72,7 @@ function isDocumentUnavailable(error: unknown, workspaceId: string, docId: strin
 }
 
 /** Stop waiting promptly while existing transport deadlines clean up in-flight requests. */
-function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function waitForSearch<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
@@ -127,12 +128,15 @@ function boundedText(text: string, limit: number): string {
 
 export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: string, query: string, limit: number, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  const deadline = AbortSignal.timeout(INDEX_DEADLINE_MS);
+  const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const candidateLimit = Math.min(MAX_INDEX_CANDIDATES, Math.max(20, limit * 3));
   let data: { workspace?: { id?: string; searchDocs?: unknown } };
   try {
-    data = await waitForSearch(gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit: candidateLimit } }), signal);
+    data = await waitForSearch(gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit: candidateLimit } }, budget), budget);
   } catch (error) {
     signal?.throwIfAborted();
+    if (error === deadline.reason && deadline.aborted) throw new ToolFailure("AFFiNE workspace index did not respond before the deadline.", "upstream_unavailable");
     if (error instanceof ToolFailure && ["auth_required", "access_denied", "rate_limited"].includes(error.code)) throw error;
     if (error instanceof Error &&
       /search provider|search index.*(?:not ready|failed|disabled|unavailable)|Cannot query field ["']searchDocs["']|searchDocs.*(?:not|disabled|unavailable)|indexer|indexing.*(?:disabled|unavailable)/i.test(error.message)) {
@@ -153,28 +157,35 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
   // Do not return an index title or highlight without rechecking Doc.Read.
   const hits: IndexedHit[] = [];
   const examined = new Set<string>();
-  for (let start = 0; start < candidates.length && hits.length < limit; start += 4) {
+  let readBudgetExhausted = false;
+  try {
+    for (let start = 0; start < candidates.length && hits.length < limit; start += 4) {
+      signal?.throwIfAborted();
+      const batch: { docId: string; title: string; highlight: string; blockId?: string }[] = [];
+      for (const item of candidates.slice(start, start + 4)) {
+        if (!item || typeof item.docId !== "string" || !validSearchId(item.docId) || item.docId === workspaceId ||
+          examined.has(item.docId) || typeof item.title !== "string" || typeof item.highlight !== "string") continue;
+        examined.add(item.docId);
+        batch.push(item);
+      }
+      const allowed = await waitForSearch(Promise.all(batch.map(item => hasDocumentAccess(gql, workspaceId, item.docId, budget))), budget);
+      for (const [index, item] of batch.entries()) {
+        if (!allowed[index]) continue;
+        const locator = item.blockId && validSearchId(item.blockId) ? { blockId: item.blockId } : {};
+        const highlight = item.highlight.replace(/<\/?b>/gi, "").replace(/\s+/g, " ");
+        hits.push({ docId: item.docId, title: boundedText(item.title, 240), snippet: boundedText(highlight, 360), locator });
+      }
+    }
+  } catch (error) {
     signal?.throwIfAborted();
-    const batch: { docId: string; title: string; highlight: string; blockId?: string }[] = [];
-    for (const item of candidates.slice(start, start + 4)) {
-      if (!item || typeof item.docId !== "string" || !validSearchId(item.docId) || item.docId === workspaceId ||
-        examined.has(item.docId) || typeof item.title !== "string" || typeof item.highlight !== "string") continue;
-      examined.add(item.docId);
-      batch.push(item);
-    }
-    const allowed = await waitForSearch(Promise.all(batch.map(item => hasDocumentAccess(gql, workspaceId, item.docId))), signal);
-    for (const [index, item] of batch.entries()) {
-      if (!allowed[index]) continue;
-      const locator = item.blockId && validSearchId(item.blockId) ? { blockId: item.blockId } : {};
-      const highlight = item.highlight.replace(/<\/?b>/gi, "").replace(/\s+/g, " ");
-      hits.push({ docId: item.docId, title: boundedText(item.title, 240), snippet: boundedText(highlight, 360), locator });
-    }
+    if (!deadline.aborted || error !== deadline.reason) throw error;
+    readBudgetExhausted = true;
   }
   signal?.throwIfAborted();
   return {
     hits: hits.slice(0, limit),
     resultLimitReached: hits.length >= limit,
-    indexCoverageLimited: data.workspace.searchDocs.length >= candidateLimit,
+    indexCoverageLimited: readBudgetExhausted || data.workspace.searchDocs.length >= candidateLimit,
   };
 }
 
@@ -352,7 +363,7 @@ export async function collectWorkspaceSearchCorpus(
     throw new ToolFailure("A scan requires distinct document IDs in the selected workspace.", "invalid_arguments");
   }
   options.signal?.throwIfAborted();
-  const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }), options.signal);
+  const scoped = await waitForSearch(gql.request<{ workspace?: { id?: string } }>(SCOPE_QUERY, { workspaceId }, options.signal), options.signal);
   options.signal?.throwIfAborted();
   if (scoped?.workspace?.id !== workspaceId) throw new ToolFailure("The requested workspace is unavailable.", "access_denied");
   const duration = Math.max(1, Math.min(SCAN_DEADLINE_MS, options.deadlineMs ?? SCAN_DEADLINE_MS));
@@ -373,7 +384,7 @@ export async function collectWorkspaceSearchCorpus(
     for (let start = 0; start < docIds.length; start += 4) {
       budget.throwIfAborted();
       const batch = docIds.slice(start, start + 4);
-      const access = await waitForSearch(Promise.all(batch.map(docId => hasDocumentAccess(gql, workspaceId, docId))), budget);
+      const access = await waitForSearch(Promise.all(batch.map(docId => hasDocumentAccess(gql, workspaceId, docId, budget))), budget);
       budget.throwIfAborted();
       permitted.push(...batch.filter((_, index) => access[index]));
     }
@@ -402,7 +413,7 @@ export async function collectWorkspaceSearchCorpus(
         if (isDocumentUnavailable(error, workspaceId, docId)) return undefined;
         throw error;
       });
-      if (!snapshot?.missing) continue;
+      if (typeof snapshot?.missing !== "string" || !snapshot.missing) continue;
       // This check precedes decoding. The realtime call may already have
       // received the payload, but it cannot grow the Yjs decoding budget.
       const size = Buffer.byteLength(snapshot.missing, "base64");
@@ -413,7 +424,14 @@ export async function collectWorkspaceSearchCorpus(
       bytes += size;
       const doc = new Y.Doc();
       try {
-        Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+        try {
+          Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+          if (doc.store.pendingStructs || doc.store.pendingDs ||
+            ![...doc.getMap("blocks").values()].some(block => field(block, "sys:flavour") === "affine:page")) continue;
+        } catch {
+          // An incomplete or invalid snapshot is not an empty searchable page.
+          continue;
+        }
         for (const entry of extractDocumentText(doc, docId, kinds)) {
           options.signal?.throwIfAborted();
           const remaining = Math.min(MAX_ENTRY_CHARS, MAX_CORPUS_CHARS - chars);
@@ -434,7 +452,7 @@ export async function collectWorkspaceSearchCorpus(
     }
   } catch (error) {
     options.signal?.throwIfAborted();
-    if (!deadlineSignal.aborted) throw error;
+    if (!deadlineSignal.aborted || error !== deadlineSignal.reason) throw error;
     coverage.corpusTruncated = true;
   } finally {
     socket?.disconnect();
@@ -461,13 +479,17 @@ export function normalizeWorkspaceSearchText(value: string): string {
   return value.normalize("NFKC").replace(/\s+/gu, " ").trim();
 }
 
+export function unicodeLiteralPattern(value: string): RegExp {
+  return new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+}
+
 export function findWorkspaceSearchSnippet(value: string, needle: string): string | undefined {
   const display = normalizeWorkspaceSearchText(value);
   const query = normalizeWorkspaceSearchText(needle);
   if (!query) return;
   // Unicode case-insensitive regex matching uses simple folding (including
   // sigma variants) and returns offsets directly in the display string.
-  const match = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu").exec(display);
+  const match = unicodeLiteralPattern(query).exec(display);
   if (!match) return;
   const start = Math.max(0, match.index - 80);
   const end = Math.min(display.length, Math.max(match.index + match[0].length + 100, start + 220));

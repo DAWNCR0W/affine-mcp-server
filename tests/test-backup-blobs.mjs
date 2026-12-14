@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
 import * as Y from "yjs";
 import { GraphQLClient } from "../dist/graphqlClient.js";
 import {
+  assertRevertBlobsAvailable,
   BackupBlobRestoreFailure,
   captureBackupBlobs,
   collectNativeBackupBlobKeys,
@@ -85,11 +87,22 @@ test("strict blob wire validation checks budget, duplicates, canonical encoding,
   assert.throws(() => validateBackupBlobs([canonicalBlob, canonicalBlob], bytes.length * 2), { code: "invalid_backup_blob" });
 });
 
+test("aliases of one content-addressed blob cannot disagree on media type", async t => {
+  const alias = { ...canonicalBlob, key: "alias.bin" };
+  validateBackupBlobs([canonicalBlob, alias], bytes.length * 2);
+  const conflict = { ...alias, mimeType: "text/plain" };
+  assert.throws(() => validateBackupBlobs([canonicalBlob, conflict], bytes.length * 2), { code: "invalid_backup_blob" });
+  const { gql, requests } = await fixture(t, { scoped: true });
+  await assert.rejects(restoreBackupBlobs(gql, "target", [canonicalBlob, conflict]), { code: "invalid_backup_blob" });
+  assert.deepEqual(requests, [], "a contradictory bundle must fail before inspecting or uploading any blob");
+});
+
 async function fixture(t, {
   scoped = false,
   uploadResult = contentKey,
   sourceMediaType = "application/octet-stream",
   targetMediaType = sourceMediaType,
+  sendSourceResponse,
 } = {}) {
   const requests = [];
   const stored = new Map([[`source/${sourceKey}`, bytes]]);
@@ -144,6 +157,10 @@ async function fixture(t, {
       return;
     }
     const mediaType = workspaceId === "source" ? sourceMediaType : targetMediaType;
+    if (workspaceId === "source" && sendSourceResponse) {
+      sendSourceResponse(response, payload, mediaType);
+      return;
+    }
     response.writeHead(200, { "content-type": mediaType, "content-length": payload.length }).end(payload);
   });
   server.listen(0, "127.0.0.1");
@@ -174,6 +191,112 @@ test("backup transfers only authenticated bytes and reuses any verified content-
   assert.equal(second.uploaded[0].status, "reused");
   assert.equal(requests.filter(request => request.method === "POST").length, 1);
   assert.ok(requests.every(request => request.auth === auth));
+});
+
+test("snapshot revert checks newly reintroduced blob references without attempting upload", async t => {
+  const { gql, requests, stored } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  try {
+    block(source, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    stored.delete(`source/${sourceKey}`);
+    await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+      code: "document_snapshot_blob_unavailable",
+    });
+    block(current, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+    const priorRequests = requests.length;
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.equal(requests.length, priorRequests, "keep existing references without fetching unrelated files");
+    assert.ok(requests.every(request => request.method === "GET"));
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
+test("snapshot availability rejects a truncated stream and HTTP 200 with Content-Range", async t => {
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  block(source, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+  try {
+    const truncated = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        response.writeHead(200, { "content-type": mediaType, "content-length": payload.length });
+        response.write(payload.subarray(0, -1));
+        // Send the successful headers and only part of the declared body.
+        setTimeout(() => response.destroy(), 20);
+      },
+    });
+    const ranged = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        response.writeHead(200, {
+          "content-type": mediaType,
+          "content-length": payload.length,
+          "content-range": `bytes 0-${payload.length - 1}/${payload.length + 1}`,
+        }).end(payload);
+      },
+    });
+    const incompleteGzip = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        const encoded = gzipSync(payload).subarray(0, -8);
+        response.writeHead(200, {
+          "content-type": mediaType, "content-encoding": "gzip", "content-length": encoded.length,
+        }).end(encoded);
+      },
+    });
+    for (const { gql, requests } of [truncated, ranged, incompleteGzip]) {
+      await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+        code: "document_snapshot_blob_unavailable",
+      });
+      assert.deepEqual(requests.map(request => request.method), ["GET"]);
+    }
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
+test("snapshot blob checks preserve opaque keys and ignore archive limits for current references", async t => {
+  const { gql, requests, stored } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  const opaque = "Folder/My image (1).png";
+  try {
+    block(source, "attachment", "affine:attachment").set("prop:sourceId", opaque);
+    block(current, "attachment", "affine:attachment").set("prop:sourceId", opaque);
+    for (let index = 1; index <= 256; index++) {
+      block(current, `image-${index}`, "affine:image").set("prop:sourceId", `file-${index}.bin`);
+    }
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.deepEqual(requests, []);
+    assert.throws(() => collectNativeBackupBlobKeys(source), { code: "invalid_backup_blob" });
+    current.getMap("blocks").delete("attachment");
+    stored.set(`source/${opaque}`, bytes);
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.ok(requests.some(({ url }) => decodeURIComponent(url.pathname).endsWith(`/${opaque}`)));
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
+test("snapshot reference verification bounds only newly reintroduced attachment reads", async t => {
+  const { gql, requests } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  try {
+    for (let index = 0; index <= 256; index++) {
+      block(source, `image-${index}`, "affine:image").set("prop:sourceId", `file-${index}.bin`);
+    }
+    await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+      code: "document_snapshot_blob_verification_limit",
+    });
+    assert.deepEqual(requests, []);
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
 });
 
 test("source-scoped backup uses source and restored document IDs and reports pending verification", async t => {

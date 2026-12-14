@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { observeToolInvocation } from "./support/observe-tool-invocations.mjs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
@@ -52,6 +53,8 @@ let useNativeDenialMessage = false;
 let permissionHttpStatus = 200;
 let cancelOnPermission;
 let stallJoin = false;
+let failJoin = false;
+let snapshotOverride;
 let joinCount = 0;
 let saturateIndex = false;
 const requests = [];
@@ -118,11 +121,13 @@ wss.on("connection", client => {
     const [event, payload] = JSON.parse(packet.slice(split));
     if (event === "space:join") {
       joinCount++;
-      if (!stallJoin) client.send(`43${ack}[{}]`);
+      if (failJoin) {
+        client.send("43" + ack + JSON.stringify([{ error: { name: "FORBIDDEN", message: "Workspace join rejected." } }]));
+      } else if (!stallJoin) client.send(`43${ack}[{}]`);
     } else if (event === "space:load-doc") {
       loads.push(payload.docId);
       assert.equal(payload.docId, visible);
-      const result = { data: { missing: Buffer.from(Y.encodeStateAsUpdate(ordinary)).toString("base64") } };
+      const result = { data: { missing: Buffer.from(snapshotOverride ?? Y.encodeStateAsUpdate(ordinary)).toString("base64") } };
       client.send(`43${ack}${JSON.stringify([result])}`);
     } else assert.fail(`Unexpected event: ${event}`);
   });
@@ -141,6 +146,7 @@ registerSearchTools({
 async function search(args, signal = new AbortController().signal) {
   const output = await registration.handler(registration.input.parse(args), { signal });
   assert.deepEqual(JSON.parse(output.content[0].text), output.structuredContent);
+  observeToolInvocation("search_workspace", output);
   return output.structuredContent;
 }
 try {
@@ -209,6 +215,10 @@ try {
   });
   assert.equal(loads.length, 0);
   stallJoin = false;
+  failJoin = true;
+  await assert.rejects(collectWorkspaceSearchCorpus(gql, workspaceId, [visible], { deadlineMs: 6_000 }),
+    /Workspace join rejected/);
+  failJoin = false;
 
   useNativeDenialMessage = true;
   const scanned = await search({ query: "릴리스 일정", docIds: [visible, inaccessible, missing] });
@@ -246,6 +256,15 @@ try {
   assert.equal(title.title.length, 240);
   assert.doesNotMatch(title.title, /rare-title-needle/);
   assert.match(title.snippet, /rare-title-needle/);
+
+  const baseline = Y.encodeStateVector(ordinary);
+  blocks.get("sentence").get("prop:text").insert(0, "later ");
+  snapshotOverride = Y.encodeStateAsUpdate(ordinary, baseline);
+  const partial = await search({ query: "later", docIds: [visible] });
+  assert.deepEqual(partial.results, []);
+  assert.equal(partial.coverage.scannedDocuments, 0, "a pending Yjs update is not a scanned document");
+  assert.equal(partial.coverage.skippedDocuments, 1);
+  snapshotOverride = undefined;
 
   deniedBySchema = true;
   const beforeDenied = loads.length;

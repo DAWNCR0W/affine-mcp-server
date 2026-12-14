@@ -25,7 +25,7 @@ type HttpTransport = StreamableHTTPServerTransport | SSEServerTransport;
 
 type TrackedSession = {
   activeRequests: number;
-  callerSubject?: string;
+  identity?: string;
   kind: "streamable" | "legacy-sse";
   lastActivityAt: number;
   transport: HttpTransport;
@@ -90,7 +90,7 @@ export async function startHttpMcpServer(
   config: ServerConfig,
 ): Promise<HttpMcpServerHandle> {
   const runtimeConfig: HttpRuntimeConfig = loadHttpRuntimeConfig();
-  const callerPolicies = loadCallerPolicies(process.env, config.authMode, config.defaultWorkspaceId);
+  const callerPolicies = loadCallerPolicies(process.env, config.authMode, config.defaultWorkspaceId, config.baseUrl);
   const { host, port, authToken: httpAuthToken, allowedOrigins, allowAllOrigins } = config.http;
 
   // --- Bearer Token guard (AFFINE_MCP_HTTP_TOKEN) ---
@@ -286,11 +286,11 @@ export async function startHttpMcpServer(
     sessionId: string,
     transport: HttpTransport,
     kind: TrackedSession["kind"],
-    callerSubject?: string,
+    identity?: string,
   ) => {
     sessions.set(sessionId, {
       activeRequests: 0,
-      callerSubject,
+      identity,
       kind,
       lastActivityAt: Date.now(),
       transport,
@@ -364,9 +364,10 @@ export async function startHttpMcpServer(
 
       let transport: StreamableHTTPServerTransport;
       const caller = callerForRequest(req, callerPolicies);
+      const identity = authState.sessionIdentity(req);
       const existing = sessionId ? sessions.get(sessionId) : undefined;
 
-      if (existing && existing.callerSubject !== caller?.subject) {
+      if (existing && existing.identity !== identity) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
         return;
       }
@@ -377,6 +378,11 @@ export async function startHttpMcpServer(
       } else if (!sessionId && req.method === "POST") {
         // Parse body only for the initialize POST (lazy — avoids consuming the stream early).
         if (!(await parseJsonBody(req, res))) return;
+        if (res.destroyed) return;
+        if (shutdownPromise) {
+          rejectUnavailable(res, "Server is shutting down");
+          return;
+        }
 
         if (!isInitializeRequest(req.body)) {
           sendJsonRpcError(res, 400, -32000, "Bad Request: Not an initialize request");
@@ -397,7 +403,10 @@ export async function startHttpMcpServer(
             console.error(
               `[affine-mcp] StreamableHTTP session initialized: ${sid}`,
             );
-            registerSession(sid, transport, "streamable", caller?.subject);
+            registerSession(sid, transport, "streamable", identity);
+            res.once("close", () => {
+              if (!res.writableFinished) void closeSession(sid, "initialize response disconnected");
+            });
             endSessionRequest = beginSessionRequest(sid, req.method);
           },
         });
@@ -412,6 +421,11 @@ export async function startHttpMcpServer(
         };
 
         const mcpServer = await createMcpServer(undefined, caller?.policy, caller?.subject);
+        if (res.destroyed || shutdownPromise) {
+          await transport.close();
+          if (!res.destroyed) rejectUnavailable(res, "Server is shutting down");
+          return;
+        }
         await mcpServer.connect(transport);
       } else if (sessionId && !existing) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
@@ -461,12 +475,18 @@ export async function startHttpMcpServer(
   // ===========================================================================
   app.get("/sse", corsMiddleware, authMiddleware, requireCaller, async (req, res) => {
     let transport: SSEServerTransport | undefined;
+    let releaseReservation: (() => void) | undefined;
     try {
       if (shutdownPromise) {
         rejectUnavailable(res, "Server is shutting down");
         return;
       }
-      if (!hasSessionCapacity()) {
+      if (req.method !== "GET") {
+        res.set("Allow", "GET, OPTIONS").status(405).end();
+        return;
+      }
+      releaseReservation = reserveSessionSlot() || undefined;
+      if (!releaseReservation) {
         rejectSessionCapacity(res);
         return;
       }
@@ -475,18 +495,24 @@ export async function startHttpMcpServer(
       transport = new SSEServerTransport("/messages", res);
       const sessionId = transport.sessionId;
       const caller = callerForRequest(req, callerPolicies);
-      registerSession(sessionId, transport, "legacy-sse", caller?.subject);
+      // Legacy SSE acknowledges POSTs before their dispatched tools settle.
+      const mcpServer = await createMcpServer(
+        () => beginSessionRequest(sessionId, "POST"),
+        caller?.policy, caller?.subject,
+      );
+      if (res.destroyed) return;
+      if (shutdownPromise) {
+        rejectUnavailable(res, "Server is shutting down");
+        return;
+      }
+      releaseReservation();
+      registerSession(sessionId, transport, "legacy-sse", authState.sessionIdentity(req));
 
       res.on("close", () => {
         console.error(`[affine-mcp] Legacy SSE session closed: ${sessionId}`);
         removeSession(sessionId, transport!);
       });
 
-      // Legacy SSE acknowledges POSTs before their dispatched tools settle.
-      const mcpServer = await createMcpServer(
-        () => beginSessionRequest(sessionId, "POST"),
-        caller?.policy, caller?.subject,
-      );
       await mcpServer.connect(transport);
       console.error(
         `[affine-mcp] Legacy SSE session established: ${sessionId}`,
@@ -501,6 +527,8 @@ export async function startHttpMcpServer(
       console.error("[affine-mcp] Error establishing legacy SSE stream:", e);
       if (!res.headersSent)
         res.status(500).send("Error establishing SSE stream");
+    } finally {
+      releaseReservation?.();
     }
   });
 
@@ -526,8 +554,7 @@ export async function startHttpMcpServer(
       }
 
       const session = sessions.get(sessionId);
-      const caller = callerForRequest(req, callerPolicies);
-      if ((callerPolicies && !session) || (session && session.callerSubject !== caller?.subject)) {
+      if ((config.authMode === "oauth" && !session) || (session && session.identity !== authState.sessionIdentity(req))) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
         return;
       }

@@ -137,9 +137,20 @@ try {
   assert.equal(noOp.verified, true);
   assert.equal(pushes, 1);
 
+  const linkedEdit = [{ blockId: "body", markdown: "[**Reference**](https://example.test/reference)" }];
+  const linked = await call("patch_doc_markdown", { expectedRevision: result.revision, edits: linkedEdit });
+  assert.equal(linked.verified, true);
+  assert.equal(blocks.get("body").get("sys:flavour"), "affine:paragraph");
+  assert.deepEqual(bodyText.toDelta(), [
+    { insert: "Reference", attributes: { bold: true, link: "https://example.test/reference" } },
+  ]);
+  await assert.rejects(call("preview_doc_changes", {
+    edits: [{ blockId: "body", markdown: "Image ![Caption](https://example.test/picture.png) inline" }],
+  }), /would lose content.*images inside text/i);
+
   dropWrite = true;
   const unverified = await call("patch_doc_markdown", {
-    expectedRevision: result.revision, edits: [{ blockId: "body", markdown: "Not persisted" }],
+    expectedRevision: linked.revision, edits: [{ blockId: "body", markdown: "Not persisted" }],
   });
   assert.equal(unverified.verified, false);
   assert.match(unverified.warnings.join(" "), /acknowledged.*differs/);

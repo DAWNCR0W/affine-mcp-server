@@ -34,12 +34,12 @@ export function normalizeDatabaseSyncValue(type: string, value: unknown, fromCsv
       throw new Error("Expected true or false.");
     case "date": {
       const source = text?.trim() ?? "";
-      const iso = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/;
-      const utcDay = Date.parse(source.slice(0, 10));
-      const normalizedDay = Number.isFinite(utcDay) ? new Date(utcDay).toISOString().slice(0, 10) : "";
+      const day = /^((?:\d{4}|[+-]\d{6})-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/.exec(source)?.[1];
+      const utcDay = day ? Date.parse(day) : NaN;
       const timestamp = typeof value === "number" ? value
-        : iso.test(source) && normalizedDay === source.slice(0, 10) ? Date.parse(source) : NaN;
-      if (Number.isFinite(new Date(timestamp).getTime())) return timestamp;
+        : Number.isFinite(utcDay) && new Date(utcDay).toISOString().startsWith(`${day}T`) ? Date.parse(source) : NaN;
+      const storedTimestamp = new Date(timestamp).getTime();
+      if (Number.isFinite(storedTimestamp)) return storedTimestamp;
       throw new Error("Expected a valid ISO date, timezone-qualified timestamp, or epoch milliseconds.");
     }
     case "multi-select":

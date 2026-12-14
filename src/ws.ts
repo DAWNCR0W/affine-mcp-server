@@ -284,6 +284,10 @@ function subscriptionExpired(ack: any): boolean {
   return ack?.error?.name === 'NOT_IN_SPACE' || ack?.error?.code === 'NOT_IN_SPACE';
 }
 
+function documentNotFound(ack: any): boolean {
+  return ack?.data == null && (ack?.error?.name === 'DOC_NOT_FOUND' || ack?.error?.code === 'DOC_NOT_FOUND');
+}
+
 async function emitWithAck<T>(
   socket: WorkspaceSocket,
   event: string,
@@ -441,7 +445,7 @@ async function loadDocRaw(socket: WorkspaceSocket, workspaceId: string, docId: s
     { spaceType: 'workspace', spaceId: workspaceId, docId },
     (ack) => {
       if (ack?.error) {
-        if (ack.error.name === 'DOC_NOT_FOUND') return { notFound: true };
+        if (documentNotFound(ack)) return { notFound: true };
         if (allowRejoin && subscriptionExpired(ack)) return null;
         throw new Error(ackErrorMessage(ack, "load-doc failed") || "load-doc failed");
       }
@@ -740,7 +744,7 @@ async function workspacePageHasUpdatedDate(
 }
 
 /** Keep permanent acknowledgement identities authoritative over message fallbacks. */
-function isTransientWorkspaceMetadataError(error: unknown): boolean {
+export function isTransientWorkspaceMetadataError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   let transientIdentity = false;
   for (const identity of [error.name, (error as { code?: unknown }).code]) {
@@ -876,6 +880,9 @@ export function deleteDoc(
   options: DeleteDocOptions = {},
 ): Promise<DeleteDocResult> {
   try { assertSyncWritable(socket); } catch (error) { return Promise.reject(error); }
+  if (socket.connected === false) {
+    return Promise.reject(new ToolFailure('space:delete-doc was not sent because the socket is disconnected.', 'upstream_unavailable'));
+  }
   const timeoutMs = options.timeoutMs ?? WS_ACK_TIMEOUT_MS;
   const verificationIntervalMs = options.verificationIntervalMs ?? Math.min(250, timeoutMs);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -892,8 +899,14 @@ export function deleteDoc(
   return new Promise<DeleteDocResult>((resolve, reject) => {
     let settled = false;
     let acknowledged = false;
+    let acknowledgedPresentReads = 0;
     let verificationTimer: NodeJS.Timeout | undefined;
-    const deadline = Date.now() + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
+    const uncertainDeletion = (message: string) => new ToolFailure(
+      message,
+      'write_ack_uncertain',
+      `Read document ${docId} in workspace ${workspaceId} before retrying; AFFiNE may have applied the deletion.`,
+    );
 
     const cleanup = () => {
       clearTimeout(operationTimer);
@@ -917,7 +930,7 @@ export function deleteDoc(
         resolveOnce({ acknowledged: true, verifiedAbsent: false });
         return;
       }
-      rejectOnce(new Error('space:delete-doc failed because the socket disconnected before completion.'));
+      rejectOnce(uncertainDeletion('space:delete-doc failed because the socket disconnected before completion.'));
     };
     const operationTimer = setTimeout(() => {
       if (acknowledged) {
@@ -925,7 +938,7 @@ export function deleteDoc(
         return;
       }
       rejectOnce(
-        new Error(
+        uncertainDeletion(
           `space:delete-doc was not acknowledged and deletion could not be verified within ${timeoutMs}ms`,
         ),
       );
@@ -933,7 +946,7 @@ export function deleteDoc(
 
     const verifyDeletion = async () => {
       if (settled) return;
-      const remainingMs = deadline - Date.now();
+      const remainingMs = deadline - performance.now();
       if (remainingMs <= 0) return;
       const acknowledgedBeforeRead = acknowledged;
 
@@ -944,7 +957,7 @@ export function deleteDoc(
           payload,
           (ack) => {
             if (ack?.error) {
-              if (ack.error.name === 'DOC_NOT_FOUND') return true;
+              if (documentNotFound(ack)) return true;
               throw new Error(ackErrorMessage(ack, 'load-doc verification failed') || 'load-doc verification failed');
             }
             return false;
@@ -955,25 +968,26 @@ export function deleteDoc(
           resolveOnce({ acknowledged, verifiedAbsent: true });
           return;
         }
-        if (acknowledgedBeforeRead) {
+        // A replica can still serve the pre-delete snapshot on the first read.
+        if (acknowledgedBeforeRead && ++acknowledgedPresentReads >= 2) {
           resolveOnce({ acknowledged: true, verifiedAbsent: false });
           return;
         }
       } catch (error) {
         if (settled) return;
         const message = error instanceof Error ? error.message : String(error);
-        if (!message.startsWith('space:load-doc timeout after ')) {
+        if (!(error instanceof SocketAckTimeout)) {
           if (acknowledged) {
             resolveOnce({ acknowledged: true, verifiedAbsent: false });
             return;
           }
-          rejectOnce(error instanceof Error ? error : new Error(message));
+          rejectOnce(uncertainDeletion(`space:delete-doc was not acknowledged and deletion could not be verified: ${message}`));
           return;
         }
       }
 
       if (!settled) {
-        verificationTimer = setTimeout(verifyDeletion, Math.min(verificationIntervalMs, Math.max(1, deadline - Date.now())));
+        verificationTimer = setTimeout(verifyDeletion, Math.min(verificationIntervalMs, Math.max(1, deadline - performance.now())));
       }
     };
 
@@ -985,13 +999,11 @@ export function deleteDoc(
         rejectOnce(new Error(message));
         return;
       }
-      if (deleteAcknowledged(ack)) {
-        acknowledged = true;
-        return;
-      }
       if (deleteRejected(ack)) {
         rejectOnce(new Error('AFFiNE did not confirm document deletion.'));
+        return;
       }
+      if (deleteAcknowledged(ack)) acknowledged = true;
     });
     verificationTimer = setTimeout(verifyDeletion, 0);
   });

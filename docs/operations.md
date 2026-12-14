@@ -18,10 +18,11 @@ Each operation ID belongs to the current caller and AFFiNE connection. Credentia
 | --- | --- |
 | `applied` | The write returned a successful result. Read the receipt for available AFFiNE IDs and the revision, then use the appropriate read tool to see current content. |
 | `in_progress` | The process serving the lookup is still handling the original call. Check again after it finishes. |
+| `not_applied` | The server confirmed that the previous request was rejected before writing. Resolve the rejection and submit the write with a new ID. |
 | `uncertain` | The original write might have run, returned an unverified result, or still be running in another process. Inspect the target in AFFiNE. Reusing the ID cannot restart the write. |
 | `unknown` | This store has no record for the ID in the current scope. Verify the caller and store before drawing any conclusion about the write. |
 
-Repeating a completed write with identical inputs returns `operation_already_applied` and its recorded receipt. An ID with a different payload or tool returns `operation_id_conflict` without calling AFFiNE. The first successful response still contains the usual tool result and adds its operation receipt.
+Repeating a completed write with identical inputs returns `operation_already_applied` and its recorded receipt. An identical request for an ID marked `not_applied` returns `operation_not_applied`. An ID with a different payload or tool returns `operation_id_conflict` without calling AFFiNE. The first successful response still contains the usual tool result and adds its operation receipt, including when the client requests a minimal response.
 
 The local files contain timestamps, a request fingerprint, the tool name, the execution state, and selected AFFiNE identifiers and revision from the result. The store omits the original tool arguments, result body, and credentials. It does not store content snapshots or support restoring content. Use the document snapshot tools for reversible document changes if they are available.
 

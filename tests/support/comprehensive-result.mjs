@@ -1,4 +1,17 @@
-const NON_SUCCESS_STATUSES = new Set(["failed", "partial", "not_applied"]);
+const NON_SUCCESS_STATUSES = new Set(["failed", "partial", "not_applied", "uncertain", "unconfirmed"]);
+
+export function parseToolContent(result) {
+  if (result?.structuredContent != null) return result.structuredContent;
+  const content = result?.content?.find(part => part.type === "text");
+  if (content?.text) {
+    try {
+      return JSON.parse(content.text);
+    } catch {
+      return content.text;
+    }
+  }
+  return null;
+}
 
 export function getToolResultError(result, parsed) {
   if (result?.isError) {
@@ -11,6 +24,8 @@ export function getToolResultError(result, parsed) {
     }
     return "MCP tool returned isError=true";
   }
+
+  if (parsed == null) return "MCP tool returned no result payload";
 
   if (typeof parsed === "string") {
     if (/^GraphQL error:/i.test(parsed) || /^Error:/i.test(parsed)) return parsed;

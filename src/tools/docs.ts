@@ -14,6 +14,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import { GraphQLClient } from "../graphqlClient.js";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
+import { markWriteNotApplied } from "../util/writeOutcome.js";
 import {
   type DocumentMoveOutcome,
   type DocumentCreationErrorInput,
@@ -42,11 +43,13 @@ import { secureAffineId, secureRandomInt31 } from "../util/random.js";
 import { currentDocumentRevision, staleDocumentRevision } from "../toolCoordination.js";
 import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "../util/documentRevision.js";
 import { activeDocumentMutation } from "../util/documentMutation.js";
+import { unicodeLiteralPattern } from "../workspaceSearch.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   assertSyncWritable,
   wsUrlFromGraphQLEndpoint,
   connectWorkspaceSocket,
+  isTransientWorkspaceMetadataError,
   joinWorkspace,
   loadDoc,
   pushDocUpdate,
@@ -56,7 +59,12 @@ import {
   deleteDoc as wsDeleteDoc,
   type WorkspaceSocket,
 } from "../ws.js";
-import { createLifecycleDocument, deleteLifecycleDocument, setLifecycleDocumentTrashState } from "../lifecycle.js";
+import {
+  createLifecycleDocument,
+  deleteLifecycleDocument,
+  setLifecycleDocumentTrashState,
+  snapshotContainsInitialDocumentUpdate,
+} from "../lifecycle.js";
 import * as Y from "yjs";
 import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
@@ -73,7 +81,7 @@ import {
   richTextValueToString,
 } from "../markdown/richText.js";
 import { buildMarkdownFrontmatter } from "../markdown/safety.js";
-import { registerTableMutationTools, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, MAX_TABLE_CELLS } from "./tableMutation.js";
+import { registerTableMutationTools, writableTableLayout, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, MAX_TABLE_CELLS } from "./tableMutation.js";
 import type { MarkdownOperation, MarkdownRenderableBlock, TextDelta } from "../markdown/types.js";
 import { addOrganizeLinkToFolder, generateFractionalIndexingKeyBetween } from "./organize.js";
 import { ALL_TOOLS } from "../toolSurface.js";
@@ -254,7 +262,7 @@ export function filterWorkspaceListDocsConnection(
 export async function requestListDocsWithPublicFallback(
   gql: Pick<GraphQLClient, "request">,
   variables: ListDocsVariables,
-): Promise<ListDocsResponse> {
+): Promise<ListDocsResponse | null> {
   try {
     return await gql.request<ListDocsResponse>(LIST_DOCS_QUERY, variables);
   } catch (error) {
@@ -264,8 +272,8 @@ export async function requestListDocsWithPublicFallback(
     }
   }
 
-  const data = await gql.request<ListDocsResponse>(LIST_DOCS_WITHOUT_PUBLIC_QUERY, variables);
-  const docs = data.workspace?.docs;
+  const data = await gql.request<ListDocsResponse | null>(LIST_DOCS_WITHOUT_PUBLIC_QUERY, variables);
+  const docs = data?.workspace?.docs;
   if (!docs) {
     return data;
   }
@@ -1007,12 +1015,15 @@ export async function deleteDocFromWorkspace(
 
   const workspaceDoc = new Y.Doc();
   Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+  if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs) {
+    throw new Error(`Workspace metadata document ${workspaceId} has an incomplete snapshot.`);
+  }
   const pages = workspaceDoc.getMap("meta").get("pages");
-  if (pages != null && !(pages instanceof Y.Array)) {
+  if (!validPageInventory(pages)) {
     throw new Error(`Workspace metadata document ${workspaceId} has an invalid pages list.`);
   }
   const metadataIndexes: number[] = [];
-  pages?.forEach((page, index) => {
+  pages.forEach((page, index) => {
     if (page instanceof Y.Map && page.get("id") === docId) {
       metadataIndexes.push(index);
     }
@@ -1056,8 +1067,11 @@ export async function deleteDocFromWorkspace(
     const workspaceDelta = pendingUpdate.finish();
     try {
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
+      await verifyWorkspacePageRemoved(socket, workspaceId, docId);
       metadataRemoved = true;
     } catch (error) {
+      const metadataUnconfirmed = error instanceof ToolFailure &&
+        ["doc_metadata_delete_unconfirmed", "write_ack_uncertain"].includes(error.code);
       return toolError(error, {
         code: "doc_metadata_delete_failed",
         data: {
@@ -1068,7 +1082,7 @@ export async function deleteDocFromWorkspace(
           deleted: false,
           alreadyAbsent: false,
           metadataExisted: true,
-          metadataRemoved: false,
+          ...(!metadataUnconfirmed ? { metadataRemoved: false } : {}),
           contentExisted,
           contentDeleted: false,
           contentDeleteAcknowledged: false,
@@ -1162,6 +1176,19 @@ export function isRetryableTrashStateError(error: unknown): boolean {
   );
 }
 
+// Treat an explicit empty list as authoritative. A damaged or incomplete
+// inventory cannot establish absence for a destructive write or orphan scan.
+function validPageInventory(value: unknown, requireUnique = false): value is Y.Array<Y.Map<unknown>> {
+  if (!(value instanceof Y.Array)) return false;
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const id = entry instanceof Y.Map ? entry.get("id") : undefined;
+    if (typeof id !== "string" || !id.trim() || (requireUnique && ids.has(id))) return false;
+    if (requireUnique) ids.add(id);
+  }
+  return true;
+}
+
 function workspacePageById(workspaceDoc: Y.Doc, docId: string): Y.Map<any> | null {
   const pages = workspaceDoc.getMap("meta").get("pages");
   if (!(pages instanceof Y.Array)) return null;
@@ -1186,6 +1213,38 @@ async function loadWorkspaceMetadataDoc(socket: WorkspaceSocket, workspaceId: st
 
 const TRASH_READBACK_ATTEMPTS = 10;
 const TRASH_READBACK_DELAY_MS = 200;
+const DELETE_METADATA_READBACK_ATTEMPTS = 3;
+
+async function verifyWorkspacePageRemoved(
+  socket: WorkspaceSocket,
+  workspaceId: string,
+  docId: string,
+): Promise<void> {
+  const unconfirmed = () => new ToolFailure(
+    `The workspace metadata removal for document ${docId} could not be verified.`,
+    "doc_metadata_delete_unconfirmed",
+    "Check workspace metadata and document content in AFFiNE before requesting deletion again.",
+  );
+  for (let attempt = 0; attempt < DELETE_METADATA_READBACK_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TRASH_READBACK_DELAY_MS));
+    let root: Y.Doc;
+    try {
+      root = await loadWorkspaceMetadataDoc(socket, workspaceId);
+    } catch (error) {
+      if (attempt + 1 < DELETE_METADATA_READBACK_ATTEMPTS && isTransientWorkspaceMetadataError(error)) continue;
+      throw unconfirmed();
+    }
+    try {
+      const pages = root.getMap("meta").get("pages");
+      if (root.store.pendingStructs || root.store.pendingDs || !validPageInventory(pages)) throw unconfirmed();
+      if (!workspacePageById(root, docId)) return;
+    } finally {
+      root.destroy();
+    }
+  }
+  // A stale replica can still list the page after the acknowledged write.
+  throw unconfirmed();
+}
 
 async function waitForWorkspacePageTrashState(
   socket: WorkspaceSocket,
@@ -1696,6 +1755,7 @@ export function registerDocTools(
     if (existing) {
       return existing;
     }
+    if (target.get(key) != null) throw new ToolFailure("The stored document tags have an invalid format.", "tag_storage_invalid");
     const next = new Y.Array<string>();
     target.set(key, next);
     return next;
@@ -1714,6 +1774,7 @@ export function registerDocTools(
     if (current) {
       return current;
     }
+    if (target.get(key) != null) throw new ToolFailure("The stored workspace tag registry has an invalid format.", "tag_storage_invalid");
     const next = new Y.Map<any>();
     target.set(key, next);
     return next;
@@ -1742,6 +1803,7 @@ export function registerDocTools(
     if (existing instanceof Y.Array) {
       return existing;
     }
+    if (existing != null) throw new ToolFailure("The stored workspace tag options have an invalid format.", "tag_storage_invalid");
     const next = new Y.Array<any>();
     tags.set("options", next);
     return next;
@@ -1887,14 +1949,12 @@ export function registerDocTools(
    * Throws when no tag matches, or when a name is shared by several tags so the
    * caller can re-run with a specific id rather than deleting the wrong one.
    */
-  function findTagOptionForDeletion(meta: Y.Map<any>, tag: string): {
+  function findTagOptionForDeletion(options: WorkspaceTagOption[], tag: string): {
     option: WorkspaceTagOption;
     matchedBy: "id" | "value";
   } {
     const normalized = normalizeTag(tag);
-    const { options, byId } = getWorkspaceTagOptionMaps(meta);
-
-    const byIdMatch = byId.get(normalized);
+    const byIdMatch = options.find(option => option.id === normalized);
     if (byIdMatch) {
       return { option: byIdMatch, matchedBy: "id" };
     }
@@ -1959,7 +2019,8 @@ export function registerDocTools(
   function syncTagArrayToOption(
     tags: Y.Array<string>,
     requestedTag: string,
-    option: WorkspaceTagOption
+    option: WorkspaceTagOption,
+    optionsById: ReadonlyMap<string, WorkspaceTagOption>,
   ): {
     existed: boolean;
     changed: boolean;
@@ -1976,13 +2037,15 @@ export function registerDocTools(
       if (typeof entry !== "string") {
         return;
       }
+      // A stored ID that names a different option takes priority over alias matching.
+      if (entry !== option.id && optionsById.has(entry)) return;
       const current = entry.toLocaleLowerCase();
       const matched = current === optionId || current === optionValue || current === requested;
       if (!matched) {
         return;
       }
       existed = true;
-      if (current === optionId) {
+      if (entry === option.id) {
         if (hasCanonicalId) {
           removeIndexes.push(index);
         } else {
@@ -2004,6 +2067,57 @@ export function registerDocTools(
   function hasTag(tagValues: string[], tag: string, ignoreCase: boolean): boolean {
     const normalizedTag = ignoreCase ? tag.toLocaleLowerCase() : tag;
     return tagValues.some((entry) => (ignoreCase ? entry.toLocaleLowerCase() : entry) === normalizedTag);
+  }
+
+  function readNativePageTags(page: Y.Map<unknown>): Y.Array<string> | null {
+    if (!page.has("tags")) return null;
+    const tags = page.get("tags");
+    if (!(tags instanceof Y.Array) || tags.toArray().some(entry => typeof entry !== "string")) {
+      throw new ToolFailure("The stored document tags have an invalid format.", "tag_storage_invalid");
+    }
+    return tags;
+  }
+
+  function readTagDeletionInventory(meta: Y.Map<any>) {
+    const optionsArray = getWorkspaceTagOptionsArray(meta);
+    const pagesArray = meta.get("pages");
+    if (!optionsArray || !(pagesArray instanceof Y.Array)) {
+      throw new ToolFailure("The stored workspace tag options or pages have an invalid format.", "tag_storage_invalid");
+    }
+    const options = optionsArray.toArray().map(raw => {
+      const option = parseWorkspaceTagOption(raw);
+      if (!option) throw new ToolFailure("A stored workspace tag option has an invalid format.", "tag_storage_invalid");
+      return option;
+    });
+    const pages = pagesArray.toArray().map((raw: unknown) => {
+      const id = raw instanceof Y.Map ? raw.get("id") : null;
+      if (!(raw instanceof Y.Map) || typeof id !== "string" || !id.trim()) {
+        throw new ToolFailure("A stored workspace page has an invalid format.", "tag_storage_invalid");
+      }
+      return { id, tags: readNativePageTags(raw) };
+    });
+    return { optionsArray, options, pages };
+  }
+
+  /** Only authoritative native arrays can prove that a tag and its references are absent. */
+  function confirmsDeletedTag(meta: Y.Map<any>, tagId: string): boolean {
+    const { options, pages } = readTagDeletionInventory(meta);
+    return options.every(option => option.id !== tagId)
+      && pages.every(page => !getStringArray(page.tags).includes(tagId));
+  }
+
+  function decodeTagMutationRoot(snapshot: string): Y.Doc {
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+      if (doc.store.pendingStructs || doc.store.pendingDs) {
+        throw new ToolFailure("The workspace tag snapshot is incomplete.", "tag_storage_invalid");
+      }
+      return doc;
+    } catch (error) {
+      doc.destroy();
+      throw error;
+    }
   }
 
   type WorkspacePageEntry = {
@@ -2071,18 +2185,26 @@ export function registerDocTools(
   }
 
   function ensureNoteBlock(blocks: Y.Map<any>): string {
-    const existingNoteId = findBlockIdByFlavour(blocks, "affine:note");
-    if (existingNoteId) {
-      return existingNoteId;
-    }
-
     const pageId = findBlockIdByFlavour(blocks, "affine:page");
     if (!pageId) {
       throw new Error("Document has no page block; unable to insert content.");
     }
 
+    const page = findBlockById(blocks, pageId);
+    if (!page) throw new Error("Document page block was not found.");
+    // BlockSuite defines the main note as the first page-visible child note.
+    // The deprecated hidden flag stores the same distinction on older notes.
+    const pageChildren = ensureChildrenArray(page);
+    const existingNoteId = childIdsFrom(pageChildren).find(id => {
+      const note = findBlockById(blocks, id);
+      const displayMode = note?.get("prop:displayMode");
+      return note?.get("sys:flavour") === "affine:note" &&
+        displayMode !== "edgeless" && (displayMode != null || note.get("prop:hidden") !== true);
+    });
+    if (existingNoteId) return existingNoteId;
+
     // Mirror BlockSuite's createDefaultDoc shape so the editor doesn't re-seed
-     // its own default note alongside ours.
+    // its own default note alongside ours.
     const noteId = generateId();
     const note = new Y.Map<any>();
     setSysFields(note, noteId, "affine:note");
@@ -2106,12 +2228,6 @@ export function registerDocTools(
     blocks.set(paragraphId, paragraph);
     noteChildren.push([paragraphId]);
 
-    const page = blocks.get(pageId) as Y.Map<any>;
-    let pageChildren = page.get("sys:children") as Y.Array<string> | undefined;
-    if (!(pageChildren instanceof Y.Array)) {
-      pageChildren = new Y.Array<string>();
-      page.set("sys:children", pageChildren);
-    }
     pageChildren.push([noteId]);
     return noteId;
   }
@@ -2146,12 +2262,7 @@ export function registerDocTools(
     blocks.set(surfaceId, surface);
 
     const page = blocks.get(pageId) as Y.Map<any>;
-    let pageChildren = page.get("sys:children") as Y.Array<string> | undefined;
-    if (!(pageChildren instanceof Y.Array)) {
-      pageChildren = new Y.Array<string>();
-      page.set("sys:children", pageChildren);
-    }
-    pageChildren.push([surfaceId]);
+    ensureChildrenArray(page).push([surfaceId]);
     return surfaceId;
   }
 
@@ -2566,6 +2677,9 @@ export function registerDocTools(
   function ensureChildrenArray(block: Y.Map<any>): Y.Array<any> {
     const current = block.get("sys:children");
     if (current instanceof Y.Array) return current;
+    if (current != null && !(Array.isArray(current) && current.length === 0)) {
+      throw new Error("Cannot insert into a block with malformed sys:children.");
+    }
     const created = new Y.Array<any>();
     block.set("sys:children", created);
     return created;
@@ -2687,6 +2801,9 @@ export function registerDocTools(
       throw new Error(`Target parent block '${parentId}' was not found.`);
     }
     const parentFlavour = parentBlock.get("sys:flavour");
+    if (parentFlavour === "affine:database" && !["paragraph", "heading", "quote"].includes(normalized.type)) {
+      throw new Error("Database rows must be paragraph blocks. Use add_database_row to create a row with cells.");
+    }
     if (normalized.strict) {
       if (parentFlavour === "affine:page" && normalized.type !== "note") {
         throw new Error(`Cannot append '${normalized.type}' directly under 'affine:page'.`);
@@ -2855,6 +2972,9 @@ export function registerDocTools(
       data.set("decimal", 0);
       data.set("format", "number");
     } else if (type === "select" || type === "multi-select") {
+      if (options.some(option => !option.trim()) || new Set(options).size !== options.length) {
+        throw new Error("Select option labels must be nonblank and unique.");
+      }
       const rawOptions = new Y.Array<any>();
       options.forEach((value, index) => {
         const option = new Y.Map<any>();
@@ -3449,7 +3569,7 @@ export function registerDocTools(
         // 'transparent' matches FrameBlockSchema; any other value renders as a
         // solid fill (the border is separate).
         block.set("prop:background", normalized.background ?? "transparent");
-        block.set("prop:xywh", `[${normalized.x},${normalized.y},${normalized.width},${normalized.height}]`);
+        block.set("prop:xywh", formatXywhString(normalized.x, normalized.y, normalized.width, normalized.height));
         block.set("prop:index", nextIndex());
         const childIds = new Y.Map<boolean>();
         for (const id of normalized._frameOwnedIds ?? []) childIds.set(id, true);
@@ -3462,7 +3582,7 @@ export function registerDocTools(
         setSysFields(block, blockId, "affine:edgeless-text");
         block.set("sys:parent", null);
         const edgelessTextChildren = new Y.Array<string>();
-        block.set("prop:xywh", `[${normalized.x},${normalized.y},${normalized.width},${normalized.height}]`);
+        block.set("prop:xywh", formatXywhString(normalized.x, normalized.y, normalized.width, normalized.height));
         block.set("prop:index", nextIndex());
         block.set("prop:lockedBySelf", false);
         block.set("prop:scale", 1);
@@ -3494,7 +3614,7 @@ export function registerDocTools(
         setSysFields(block, blockId, "affine:note");
         block.set("sys:parent", null);
         const noteChildren = new Y.Array<string>();
-        block.set("prop:xywh", `[${normalized.x},${normalized.y},${normalized.width},${normalized.height}]`);
+        block.set("prop:xywh", formatXywhString(normalized.x, normalized.y, normalized.width, normalized.height));
         // BlockSuite reads the adaptive-bg case as a Y.Map; a plain JS object
         // would serialize to a JSON string and break theme switching.
         const bg = normalized.background;
@@ -3609,7 +3729,7 @@ export function registerDocTools(
     // that's what the editor writes when you drag a note into a frame.
     if (normalized.type === "frame" && normalized.childElementIds && normalized.childElementIds.length > 0) {
       const surfaceCtx = getSurfaceElementsValueMap(blocks, { create: false });
-      const surfaceValueMap = surfaceCtx?.value ?? new Y.Map<any>();
+      const surfaceValueMap = surfaceCtx?.value;
       const ownedIds: string[] = [];
       const missing: string[] = [];
       const kids: Bound[] = [];
@@ -3679,18 +3799,25 @@ export function registerDocTools(
     }
   }
 
-  async function appendBlockInternal(parsed: AppendBlockInput, markdown?: string) {
-    const normalized = normalizeAppendBlockInput(parsed);
-    const workspaceId = normalized.workspaceId || defaults.workspaceId;
-    if (!workspaceId) throw new Error("workspaceId is required");
-
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+  async function appendBlockInternal(
+    parsed: AppendBlockInput,
+    markdown?: string,
+    { standalone = false } = {},
+  ) {
+    let socket: WorkspaceSocket | undefined;
+    let doc: Y.Doc | undefined;
+    let dispatchStarted = false;
     try {
+      const normalized = normalizeAppendBlockInput(parsed);
+      const workspaceId = normalized.workspaceId || defaults.workspaceId;
+      if (!workspaceId) throw new Error("workspaceId is required");
+
+      const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+      const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
+      socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
       await joinWorkspace(socket, workspaceId);
 
-      const doc = new Y.Doc();
+      doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, normalized.docId);
       if (!snapshot.missing) {
         throw new Error(
@@ -3733,8 +3860,9 @@ export function registerDocTools(
 
       await setNewDatabaseRowCreators(databaseRows);
 
-      const delta = pendingUpdate.finish();
-      await pushPageDocUpdate(socket, workspaceId, normalized.docId, Buffer.from(delta).toString("base64"));
+      const deltaBase64 = Buffer.from(pendingUpdate.finish()).toString("base64");
+      dispatchStarted = true;
+      await pushPageDocUpdate(socket, workspaceId, normalized.docId, deltaBase64);
 
       // Creating an empty table is supported, but nothing on the result said the
       // cells were empty, so a caller that meant to pass cell content had no
@@ -3763,8 +3891,13 @@ export function registerDocTools(
         missing: normalized._frameMissing,
         ...(warnings.length ? { warnings } : {}),
       };
+    } catch (error) {
+      // Composite callers may already have written to another document.
+      if (standalone && !dispatchStarted && error instanceof Error) markWriteNotApplied(error);
+      throw error;
     } finally {
-      socket.disconnect();
+      doc?.destroy();
+      socket?.disconnect();
     }
   }
 
@@ -3900,6 +4033,61 @@ export function registerDocTools(
     }
   }
 
+  // AFFiNE derives ownership from sys:children. A stale sys:parent must never
+  // cause a move or recursive deletion to unlink a second note's content.
+  function blockMutationParent(
+    blocks: Y.Map<any>, rootId: string, affected: ReadonlySet<string>, moving: boolean,
+  ): string | null {
+    for (const id of affected) {
+      const block = findBlockById(blocks, id);
+      if (!block) throw new Error(`Missing child block '${id}' in the selected subtree.`);
+      const flavour = block.get("sys:flavour");
+      if (flavour === "affine:page" || flavour === "affine:surface") {
+        throw new Error(`Refusing to change a subtree containing the ${flavour.slice(7)} root.`);
+      }
+      const children = block.get("sys:children");
+      if (children != null && !(children instanceof Y.Array) && !(Array.isArray(children) && !children.length)) {
+        throw new Error(`Malformed sys:children for block '${id}'.`);
+      }
+    }
+    let parentId: string | null = null;
+    const owned = new Set<string>();
+    for (const [id, block] of blocks) {
+      if (!(block instanceof Y.Map)) continue;
+      const children = block.get("sys:children");
+      const ids = Array.isArray(children) ? children.flat() : childIdsFrom(children);
+      for (const child of ids) {
+        if (!affected.has(child)) continue;
+        if (!(children instanceof Y.Array)) throw new Error(`Malformed sys:children for block '${id}'.`);
+        if (affected.has(id)) {
+          // A closed legacy cycle can be deleted as a unit, never moved.
+          if (moving && (child === rootId || owned.has(child))) {
+            throw new Error(`Cannot move a cyclic or multiply owned subtree at '${child}'.`);
+          }
+          owned.add(child);
+        } else if (child !== rootId || parentId !== null) {
+          throw new Error(`Block '${child}' is shared with another parent outside the selected subtree.`);
+        } else {
+          parentId = id;
+        }
+      }
+    }
+    return parentId;
+  }
+
+  function detachDatabaseRow(parent: Y.Map<any> | null, rowId: string) {
+    if (parent?.get("sys:flavour") !== "affine:database") return;
+    const cells = parent.get("prop:cells");
+    if (cells == null) return;
+    if (!(cells instanceof Y.Map)) throw new Error("Database has malformed row cells.");
+    if (!cells.has(rowId)) return;
+    const row = cells.get(rowId);
+    if (!(row instanceof Y.Map) || row.size > 0) {
+      throw new Error("Cannot detach a row with stored database cells. Use delete_database_row for intentional row removal.");
+    }
+    cells.delete(rowId);
+  }
+
   function collectDescendantBlockIds(blocks: Y.Map<any>, startIds: string[]): string[] {
     const result: string[] = [];
     const visited = new Set<string>();
@@ -3966,10 +4154,10 @@ export function registerDocTools(
   function parseMarkdownWithSource(markdown: string, sourceDoc?: Y.Doc) {
     if (!sourceDoc) return parseMarkdownToOperations(markdown);
     let images: Map<string, string> | undefined;
-    return parseMarkdownToOperations(markdown, url => {
+    return parseMarkdownToOperations(markdown, { resolveSourceImage: url => {
       images ??= scanSourceImageBlobs(sourceDoc);
       return images.get(url);
-    });
+    } });
   }
 
   /**
@@ -4482,6 +4670,12 @@ export function registerDocTools(
     return substituteTemplateVariables(remapped, ctx);
   }
 
+  function remapTemplateLinkedPage(value: string, ctx: NativeTemplateCloneContext): string {
+    // Document links use document IDs, even when a block in the template has
+    // the same string as its ID.
+    return substituteTemplateVariables(value === ctx.sourceDocId ? ctx.targetDocId : value, ctx);
+  }
+
   function cloneNativeTemplateValue(
     value: unknown,
     ctx: NativeTemplateCloneContext,
@@ -4526,13 +4720,19 @@ export function registerDocTools(
     }
     if (value instanceof Y.Map) {
       const next = new Y.Map<any>();
+      const flavour = value.get("sys:flavour");
       for (const [key, entry] of value) {
-        const remapChildren = (key === "prop:childElementIds" && value.get("sys:flavour") === "affine:frame")
+        const remapChildren = (key === "prop:childElementIds" && flavour === "affine:frame")
+          || (key === "prop:cells" && (flavour === "affine:database" || flavour === "affine:data-view"))
           || (key === "children" && value.get("type") === "group");
-        next.set(
-          remapMemberKeys ? ctx.blockIdMap.get(key) ?? key : key,
-          cloneNativeTemplateValue(entry, ctx, `${path}.${key}`, remapChildren)
-        );
+        // Blob IDs are independent of document and block IDs within the same workspace.
+        const sameWorkspaceBlob = key === "prop:sourceId" && (flavour === "affine:image" || flavour === "affine:attachment");
+        const linkedPage = key === "prop:pageId" && (flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc");
+        let cloned: unknown;
+        if (sameWorkspaceBlob && typeof entry === "string") cloned = entry;
+        else if (linkedPage && typeof entry === "string") cloned = remapTemplateLinkedPage(entry, ctx);
+        else cloned = cloneNativeTemplateValue(entry, ctx, `${path}.${key}`, remapChildren);
+        next.set(remapMemberKeys ? ctx.blockIdMap.get(key) ?? key : key, cloned);
       }
       return next;
     }
@@ -4550,7 +4750,8 @@ export function registerDocTools(
       if (proto === Object.prototype || proto === null) {
         return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
           remapMemberKeys ? ctx.blockIdMap.get(key) ?? key : key,
-          cloneNativeTemplateValue(entry, ctx, `${path}.${key}`),
+          key === "pageId" && (value as Record<string, unknown>).type === "LinkedPage" && typeof entry === "string"
+            ? remapTemplateLinkedPage(entry, ctx) : cloneNativeTemplateValue(entry, ctx, `${path}.${key}`),
         ]));
       }
       throw new Error(`Unsupported native template value at ${path}: ${value.constructor?.name || "unknown"}.`);
@@ -4659,39 +4860,36 @@ export function registerDocTools(
       }
     }
 
-    const visit = (blockId: string) => {
-      if (visited.has(blockId)) {
-        return;
+    const parentFromChildren = new Map<string, string>();
+    for (const [parentId, block] of blocks) {
+      if (!(block instanceof Y.Map)) continue;
+      for (const childId of childIdsFrom(block.get("sys:children"))) {
+        if (!parentFromChildren.has(childId)) parentFromChildren.set(childId, parentId);
       }
-      visited.add(blockId);
+    }
 
+    const pending = [...Array.from(blocks.keys()).reverse(), ...[...rootBlockIds].reverse()];
+    while (pending.length > 0) {
+      const blockId = pending.pop()!;
+      if (visited.has(blockId)) continue;
+      visited.add(blockId);
       const block = findBlockById(blocks, blockId);
-      if (!block) {
-        return;
-      }
+      if (!block) continue;
 
       const childIds = childIdsFrom(block.get("sys:children"));
       const textValue = asText(block.get("prop:text"));
+      const rawParentId = block.get("sys:parent");
       summaries.push({
         id: blockId,
-        parentId: resolveBlockParentId(blocks, blockId),
+        parentId: typeof rawParentId === "string" && rawParentId.trim()
+          ? rawParentId : parentFromChildren.get(blockId) ?? null,
         flavour: asStringOrNull(block.get("sys:flavour")),
         type: asStringOrNull(block.get("prop:type")),
         textPreview: textValue.length > 0 ? truncateTemplatePreview(textValue) : null,
         textLength: textValue.length,
         childIds,
       });
-
-      for (const childId of childIds) {
-        visit(childId);
-      }
-    };
-
-    for (const rootId of rootBlockIds) {
-      visit(rootId);
-    }
-    for (const [id] of blocks) {
-      visit(String(id));
+      for (let i = childIds.length - 1; i >= 0; i--) pending.push(childIds[i]!);
     }
 
     const pageBlock = pageId ? findBlockById(blocks, pageId) : null;
@@ -4744,13 +4942,20 @@ export function registerDocTools(
       const noteChildren = ensureChildrenArray(noteBlock);
       const existingChildren = childIdsFrom(noteChildren);
       const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
-      verifyAttachments = protectDatabaseAttachmentSources(blocks, descendantBlockIds);
       for (const id of descendantBlockIds) {
         const flavour = findBlockById(blocks, id)?.get("sys:flavour");
         if (flavour === "affine:page" || flavour === "affine:surface" || flavour === "affine:note") {
           throw new Error("Cannot replace the main note because its descendants reference a document root or note.");
         }
       }
+      const descendants = new Set(descendantBlockIds);
+      for (const [parentId, block] of blocks) {
+        if (parentId !== replaceParentId && !descendants.has(parentId) && block instanceof Y.Map &&
+            childIdsFrom(block.get("sys:children")).some(childId => descendants.has(childId))) {
+          throw new Error("Cannot replace the main note because it shares blocks with content outside the note.");
+        }
+      }
+      verifyAttachments = protectDatabaseAttachmentSources(blocks, descendantBlockIds);
       const deletedIds = new Set<string>();
       for (const descendantId of descendantBlockIds) {
         const descendant = findBlockById(blocks, descendantId);
@@ -5293,29 +5498,26 @@ export function registerDocTools(
     }
     const children = childIdsFrom(noteBlock.get("sys:children"));
     const target = normalizedText(sectionTitle);
-    for (let i = 0; i < children.length; i += 1) {
-      const childBlock = findBlockById(blocks, children[i]);
-      if (!childBlock || !isHeadingBlock(childBlock)) {
-        continue;
-      }
-      if (normalizedText(childBlock.get("prop:text")) !== target) {
-        continue;
-      }
-      const targetLevel = getHeadingLevel(childBlock) ?? 2;
-      let endIndex = i + 1;
-      while (endIndex < children.length) {
-        const nextBlock = findBlockById(blocks, children[endIndex]);
-        if (nextBlock && isHeadingBlock(nextBlock)) {
-          const nextLevel = getHeadingLevel(nextBlock) ?? 2;
-          if (nextLevel <= targetLevel) {
-            break;
-          }
-        }
-        endIndex += 1;
-      }
-      return endIndex;
+    const matches = children.flatMap((id, index) => {
+      const block = findBlockById(blocks, id);
+      return block && isHeadingBlock(block) && normalizedText(block.get("prop:text")) === target ? [{ block, index }] : [];
+    });
+    const match = matches[0];
+    if (!match) throw new Error(`Section heading '${sectionTitle}' was not found.`);
+    if (matches.length > 1) {
+      throw new ToolFailure(
+        `Section heading '${sectionTitle}' is ambiguous. Use an exact block placement with append_block.`,
+        "ambiguous_section_heading",
+      );
     }
-    throw new Error(`Section heading '${sectionTitle}' was not found.`);
+    const targetLevel = getHeadingLevel(match.block) ?? 2;
+    let endIndex = match.index + 1;
+    while (endIndex < children.length) {
+      const nextBlock = findBlockById(blocks, children[endIndex]);
+      if (nextBlock && isHeadingBlock(nextBlock) && (getHeadingLevel(nextBlock) ?? 2) <= targetLevel) break;
+      endIndex += 1;
+    }
+    return endIndex;
   }
 
   type DocumentCreationProbe = Pick<
@@ -5327,14 +5529,19 @@ export function registerDocTools(
     socket: any,
     workspaceId: string,
     docId: string,
+    contentUpdate: Uint8Array,
   ): Promise<DocumentCreationProbe> {
     let contentPersisted: DocumentCreationProbe["contentPersisted"] = null;
     let metadataPersisted: DocumentCreationProbe["metadataPersisted"] = null;
 
     try {
       const contentSnapshot = await loadForDocumentCreation(socket, workspaceId, docId);
-      contentPersisted = typeof contentSnapshot.missing === "string"
-        || typeof contentSnapshot.state === "string";
+      if (typeof contentSnapshot.missing === "string") {
+        // An occupied ID cannot prove or safely receive a replay of this creation.
+        contentPersisted = snapshotContainsInitialDocumentUpdate(contentSnapshot.missing, contentUpdate) || null;
+      } else if (typeof contentSnapshot.state !== "string") {
+        contentPersisted = false;
+      }
     } catch {
       // A failed read cannot distinguish a missing document from an accepted
       // write whose readback is temporarily unavailable.
@@ -5441,7 +5648,8 @@ export function registerDocTools(
     },
   ): Promise<void> {
     let lastError = input.cause;
-    let state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
+    const contentUpdate = Buffer.from(input.contentUpdateBase64, "base64");
+    let state = await probeDocumentCreation(socket, input.workspaceId, input.docId, contentUpdate);
     if (state.contentPersisted === true && state.metadataPersisted === true) {
       return;
     }
@@ -5460,7 +5668,7 @@ export function registerDocTools(
       } catch (error) {
         lastError = error;
       }
-      state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
+      state = await probeDocumentCreation(socket, input.workspaceId, input.docId, contentUpdate);
     }
 
     if (state.contentPersisted === true && state.metadataPersisted === false) {
@@ -5488,7 +5696,7 @@ export function registerDocTools(
       } catch (error) {
         lastError = error;
       }
-      state = await probeDocumentCreation(socket, input.workspaceId, input.docId);
+      state = await probeDocumentCreation(socket, input.workspaceId, input.docId, contentUpdate);
     }
 
     if (state.contentPersisted === true && state.metadataPersisted === true) {
@@ -5724,14 +5932,13 @@ export function registerDocTools(
     const titles = new Map<string, string | null>();
     const ackTimeoutMs = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS);
     // A list page should keep its inventory even when upstream title reads stall.
-    const budgetMs = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
-    const deadline = allowUnavailable ? performance.now() + budgetMs : Infinity;
+    const listBudget = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
+    const budgetMs = allowUnavailable ? listBudget : 15_000;
+    const deadline = performance.now() + budgetMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let complete = false;
     const timeRemaining = () => !complete && performance.now() < deadline;
-    const budget = allowUnavailable
-      ? new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); })
-      : undefined;
+    const budget = new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); });
     try {
       for (let offset = 0; offset < ids.length && timeRemaining(); offset += 8) {
         const reads = ids.slice(offset, offset + 8).map(async docId => {
@@ -5742,7 +5949,7 @@ export function registerDocTools(
           }
           const doc = new Y.Doc();
           try {
-            Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+            applyReadableDocumentUpdate(doc, snapshot.missing);
             const blocks = doc.getMap("blocks");
             const pageId = findBlockIdByFlavour(blocks, "affine:page");
             const page = pageId ? findBlockById(blocks, pageId) : null;
@@ -5752,12 +5959,12 @@ export function registerDocTools(
             doc.destroy();
           }
         });
-        if (budget) {
-          const done = await Promise.race([Promise.allSettled(reads), budget]);
-          if (done === undefined) break;
-        } else {
-          await Promise.all(reads);
-        }
+        const result = await Promise.race([allowUnavailable ? Promise.allSettled(reads) : Promise.all(reads), budget]);
+        if (result === undefined) break;
+      }
+      if (!allowUnavailable && !timeRemaining()) {
+        throw new ToolFailure("Could not verify all document titles before the search deadline.", "title_search_workspace_timeout",
+          "Browse with list_docs or use a smaller workspace to avoid interpreting incomplete title results as a complete search.");
       }
       return titles;
     } finally {
@@ -5826,7 +6033,11 @@ export function registerDocTools(
         }
         workspacePermissionError = error;
       }
-      const docs = data ? data.workspace.docs : undefined;
+      const docs = data?.workspace?.docs;
+      if (!workspacePermissionError && (!Array.isArray(docs?.edges) || !docs.pageInfo)) {
+        throw new ToolFailure("AFFiNE did not return a document inventory for this workspace.", "workspace_doc_inventory_unavailable",
+          "Check the active account and workspace, then retry. Do not infer that the workspace has no documents.");
+      }
 
       const tagsByDocId = new Map<string, string[]>();
       const titlesByDocId = new Map<string, string>();
@@ -5839,12 +6050,12 @@ export function registerDocTools(
         const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
         const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
         const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+        const wsDoc = new Y.Doc();
         try {
           await joinWorkspace(socket, workspaceId);
           const snapshot = await loadDoc(socket, workspaceId, workspaceId);
           if (snapshot.missing) {
-            const wsDoc = new Y.Doc();
-            Y.applyUpdate(wsDoc, Buffer.from(snapshot.missing, "base64"));
+            applyReadableDocumentUpdate(wsDoc, snapshot.missing);
             const meta = wsDoc.getMap("meta");
             const pages = getWorkspacePageEntries(meta);
             workspacePages = pages;
@@ -5883,6 +6094,7 @@ export function registerDocTools(
             }
           }
         } finally {
+          wsDoc.destroy();
           socket.disconnect();
         }
       } catch (error) {
@@ -6038,25 +6250,18 @@ export function registerDocTools(
   };
   const getSearchMatchRank = (
     title: string | null,
-    normalizedQuery: string,
+    query: RegExp,
     matchMode: "substring" | "prefix" | "exact",
   ): number | null => {
     if (!title) return null;
-    const normalizedTitle = title.toLocaleLowerCase();
-    const isExact = normalizedTitle === normalizedQuery;
-    const isPrefix = normalizedTitle.startsWith(normalizedQuery);
-    const isSubstring = normalizedTitle.includes(normalizedQuery);
-
-    if (matchMode === "exact") {
-      return isExact ? 0 : null;
-    }
-    if (matchMode === "prefix") {
-      return isPrefix ? (isExact ? 0 : 1) : null;
-    }
-    if (isExact) return 0;
-    if (isPrefix) return 1;
-    if (isSubstring) return 2;
-    return null;
+    const comparable = title.normalize("NFKC");
+    const match = query.exec(comparable);
+    if (!match) return null;
+    const isPrefix = match.index === 0;
+    const isExact = isPrefix && match[0].length === comparable.length;
+    if (matchMode === "exact") return isExact ? 0 : null;
+    if (matchMode === "prefix" && !isPrefix) return null;
+    return isExact ? 0 : isPrefix ? 1 : 2;
   };
 
   // search_docs: fast title search via workspace metadata (no per-doc loading needed)
@@ -6073,26 +6278,28 @@ export function registerDocTools(
   }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
-    const q = (parsed.query ?? "").toLocaleLowerCase().trim();
+    const q = (parsed.query ?? "").normalize("NFKC").trim();
     if (!q) throw new Error("query is required.");
+    const query = unicodeLiteralPattern(q);
     const limit = parsed.limit ?? 20;
     const offset = parsed.offset ?? 0;
     const matchMode = parsed.matchMode ?? "substring";
     const sortBy = parsed.sortBy ?? "relevance";
     const sortDirection = parsed.sortDirection ?? "desc";
-    const normalizedTag = (parsed.tag ?? "").toLocaleLowerCase().trim();
+    const normalizedTag = (parsed.tag ?? "").normalize("NFKC").trim();
+    const tagPattern = normalizedTag ? unicodeLiteralPattern(normalizedTag) : undefined;
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const wsDoc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
       const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
         ? undefined
         : requireWorkspaceRootSnapshot(workspaceId, snapshot);
-      const wsDoc = new Y.Doc();
-      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) applyReadableDocumentUpdate(wsDoc, workspaceRoot);
       const meta = wsDoc.getMap("meta");
       const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
       const compact = parsed.view === "compact";
@@ -6101,10 +6308,10 @@ export function registerDocTools(
         tagOptions ? resolveTagLabels(getStringArray(page.tagsArray), tagOptions) : [];
       const filtered: Array<{ page: LifecycleDiscoveryPage; rank: number; updatedTimestamp: number; tags?: string[] }> = [];
       for (const page of pages) {
-        const rank = getSearchMatchRank(page.title, q, matchMode);
+        const rank = getSearchMatchRank(page.title, query, matchMode);
         if (rank === null) continue;
         const tags = normalizedTag ? pageTags(page) : undefined;
-        if (tags && !tags.some(tag => tag.toLocaleLowerCase().includes(normalizedTag))) continue;
+        if (tagPattern && !tags?.some(tag => tagPattern.test(tag.normalize("NFKC")))) continue;
         filtered.push({ page, rank, updatedTimestamp: page.updatedDate ?? page.createDate ?? 0, tags });
       }
 
@@ -6154,6 +6361,7 @@ export function registerDocTools(
         nextOffset: hasMore ? offset + matches.length : null,
       });
     } finally {
+      wsDoc.destroy();
       socket.disconnect();
     }
   };
@@ -6194,19 +6402,19 @@ export function registerDocTools(
     }
     const limit = parsed.limit ?? 50;
     const caseInsensitive = parsed.caseInsensitive ?? false;
-    const target = caseInsensitive ? title.toLocaleLowerCase() : title;
+    const target = caseInsensitive ? unicodeLiteralPattern(title.normalize("NFKC")) : undefined;
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const wsDoc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
       const snapshot = await loadDoc(socket, workspaceId, workspaceId);
       const workspaceRoot = usesWorkspaceLifecycle(socket) && snapshot.notFound
         ? undefined
         : requireWorkspaceRootSnapshot(workspaceId, snapshot);
-      const wsDoc = new Y.Doc();
-      if (workspaceRoot) Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
+      if (workspaceRoot) applyReadableDocumentUpdate(wsDoc, workspaceRoot);
       const meta = wsDoc.getMap("meta");
       const pages = await readWorkspaceSearchPages(socket, workspaceId, meta);
 
@@ -6215,8 +6423,11 @@ export function registerDocTools(
       let truncated = false;
       for (const page of pages) {
         const pageTitle = page.title ?? "";
-        const candidate = caseInsensitive ? pageTitle.toLocaleLowerCase() : pageTitle;
-        if (candidate !== target) continue;
+        if (target) {
+          const comparable = pageTitle.normalize("NFKC");
+          const match = target.exec(comparable);
+          if (!match || match.index !== 0 || match[0].length !== comparable.length) continue;
+        } else if (pageTitle !== title) continue;
         if (matches.length >= limit) {
           // We hit `limit` on a previous iteration and now found another match —
           // there are genuinely more matches than the cap.
@@ -6244,6 +6455,7 @@ export function registerDocTools(
         truncated,
       });
     } finally {
+      wsDoc.destroy();
       socket.disconnect();
     }
   };
@@ -6344,6 +6556,35 @@ export function registerDocTools(
     listDocsByTagHandler as any
   );
 
+  async function writeVerifiedTagUpdate(
+    socket: WorkspaceSocket,
+    workspaceId: string,
+    pending: ReturnType<typeof captureDocUpdate>,
+    confirm: (meta: Y.Map<any>) => boolean,
+  ): Promise<void> {
+    const update = Buffer.from(pending.finish()).toString("base64");
+    try {
+      await pushDocUpdate(socket, workspaceId, workspaceId, update);
+    } catch {
+      // Re-read the authoritative workspace metadata after an uncertain ACK.
+    }
+    let observed: Y.Doc | undefined;
+    try {
+      const snapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
+      observed = decodeTagMutationRoot(snapshot);
+      if (confirm(observed.getMap("meta"))) return;
+    } catch {
+      // An unavailable or malformed read cannot confirm a tag change.
+    } finally {
+      observed?.destroy();
+    }
+    throw new ToolFailure(
+      "The workspace tag change could not be verified.",
+      "workspace_tag_write_unconfirmed",
+      "Read the workspace tags or the document's tags before retrying.",
+    );
+  }
+
   const createTagHandler = async (parsed: { workspaceId?: string; tag: string }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) {
@@ -6365,13 +6606,13 @@ export function registerDocTools(
       Y.applyUpdate(wsDoc, Buffer.from(snapshot.missing, "base64"));
       const pendingUpdate = captureDocUpdate(wsDoc);
       const meta = wsDoc.getMap("meta");
-      const { created } = ensureWorkspaceTagOption(meta, tag);
+      const { option, created } = ensureWorkspaceTagOption(meta, tag);
       if (!created) {
         return text({ workspaceId, tag, created: false });
       }
 
-      const delta = pendingUpdate.finish();
-      await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(delta).toString("base64"));
+      await writeVerifiedTagUpdate(socket, workspaceId, pendingUpdate, observed =>
+        getWorkspaceTagOptionMaps(observed).byId.get(option.id)?.value === option.value);
       return text({ workspaceId, tag, created: true });
     } finally {
       socket.disconnect();
@@ -6438,15 +6679,17 @@ export function registerDocTools(
       }
 
       const { option, created: optionCreated } = ensureWorkspaceTagOption(wsMeta, tag);
+      const { byId } = getWorkspaceTagOptionMaps(wsMeta);
       const pageTags = ensureTagArray(page.entry);
-      const pageSync = syncTagArrayToOption(pageTags, tag, option);
+      const pageSync = syncTagArrayToOption(pageTags, tag, option, byId);
       const wsChanged = optionCreated || pageSync.changed;
       if (wsChanged) {
-        const wsDelta = workspaceUpdate.finish();
-        await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(wsDelta).toString("base64"));
+        await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed => {
+          const currentPage = getWorkspacePageEntries(observed).find(entry => entry.id === parsed.docId);
+          return getWorkspaceTagOptionMaps(observed).byId.get(option.id)?.value === option.value
+            && getStringArray(currentPage?.tagsArray ?? null).includes(option.id);
+        });
       }
-
-      const { byId } = getWorkspaceTagOptionMaps(wsMeta);
 
       return text({
         workspaceId,
@@ -6484,16 +6727,12 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let wsDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const wsSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (!wsSnapshot.missing) {
-        throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
-      }
-
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(wsSnapshot.missing, "base64"));
+      const wsSnapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
+      wsDoc = decodeTagMutationRoot(wsSnapshot);
       const workspaceUpdate = captureDocUpdate(wsDoc);
       const wsMeta = wsDoc.getMap("meta");
       const page = getWorkspacePageEntries(wsMeta).find((entry) => entry.id === parsed.docId);
@@ -6502,12 +6741,16 @@ export function registerDocTools(
       }
 
       const option = getWorkspaceTagOptionMaps(wsMeta).byValueLower.get(tag.toLocaleLowerCase()) || null;
-      const pageTags = ensureTagArray(page.entry);
-      const pageTagIndexes = collectMatchingTagIndexes(pageTags, tag, option, true);
-      const pageRemoved = deleteArrayIndexes(pageTags, pageTagIndexes);
+      const pageTags = readNativePageTags(page.entry);
+      const pageRemoved = pageTags !== null
+        && deleteArrayIndexes(pageTags, collectMatchingTagIndexes(pageTags, tag, option, true));
       if (pageRemoved) {
-        const wsDelta = workspaceUpdate.finish();
-        await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(wsDelta).toString("base64"));
+        await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed => {
+          const currentPage = getWorkspacePageEntries(observed).find(entry => entry.id === parsed.docId);
+          if (!currentPage) return false;
+          const currentTags = readNativePageTags(currentPage.entry);
+          return !currentTags || collectMatchingTagIndexes(currentTags, tag, option, true).length === 0;
+        });
       }
 
       const { byId } = getWorkspaceTagOptionMaps(wsMeta);
@@ -6521,6 +6764,7 @@ export function registerDocTools(
         ...await getTagSnapshotReceipt(socket, workspaceId, parsed.docId),
       });
     } finally {
+      wsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -6545,8 +6789,7 @@ export function registerDocTools(
    * meta.properties.tags.options, strips the tag id from each page's tag array,
    * then leaves the updated workspace page metadata as the canonical document
    * tag state. All workspace-root edits are applied to an in-memory Y.Doc and
-   * pushed as a single delta, so a failed push leaves the server unchanged and
-   * the operation safely retriable.
+   * pushed as a single delta and verified from the workspace root.
    */
   const deleteTagHandler = async (parsed: { workspaceId?: string; tag: string }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
@@ -6558,42 +6801,29 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    let wsDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
 
-      const wsSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (!wsSnapshot.missing) {
-        throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
-      }
-
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(wsSnapshot.missing, "base64"));
+      const wsSnapshot = requireWorkspaceRootSnapshot(workspaceId, await loadDoc(socket, workspaceId, workspaceId));
+      wsDoc = decodeTagMutationRoot(wsSnapshot);
       const workspaceUpdate = captureDocUpdate(wsDoc);
       const wsMeta = wsDoc.getMap("meta");
 
-      const { option } = findTagOptionForDeletion(wsMeta, tag);
+      const { optionsArray, options, pages } = readTagDeletionInventory(wsMeta);
+      const { option } = findTagOptionForDeletion(options, tag);
 
       // Step 1: drop the tag option itself from the workspace tag registry.
-      const optionsArray = getWorkspaceTagOptionsArray(wsMeta);
-      let optionRemoved = false;
-      if (optionsArray) {
-        const optionIndexes: number[] = [];
-        optionsArray.forEach((raw: unknown, index: number) => {
-          const parsedOption = parseWorkspaceTagOption(raw);
-          if (parsedOption && parsedOption.id === option.id) {
-            optionIndexes.push(index);
-          }
-        });
-        optionRemoved = deleteArrayIndexes(optionsArray, optionIndexes);
-      }
+      const optionIndexes = options.flatMap((entry, index) => entry.id === option.id ? [index] : []);
+      const optionRemoved = deleteArrayIndexes(optionsArray, optionIndexes);
 
       // Step 2: strip the tag id from every page entry that still references it.
       // Match by id only (case-sensitive), mirroring AFFiNE's removeTagOption
       // (`t !== id`): doc tags are stored as canonical ids, and matching by
       // value could clobber a same-name sibling tag's references.
       const affectedDocIds: string[] = [];
-      for (const page of getWorkspacePageEntries(wsMeta)) {
-        const pageTags = page.tagsArray;
+      for (const page of pages) {
+        const pageTags = page.tags;
         if (!pageTags) {
           continue;
         }
@@ -6604,8 +6834,8 @@ export function registerDocTools(
       }
 
       if (optionRemoved || affectedDocIds.length > 0) {
-        const wsDelta = workspaceUpdate.finish();
-        await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(wsDelta).toString("base64"));
+        await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed =>
+          confirmsDeletedTag(observed, option.id));
       }
 
       // Step 3: workspace page metadata is the canonical document tag state.
@@ -6623,6 +6853,7 @@ export function registerDocTools(
         warnings,
       });
     } finally {
+      wsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -6668,6 +6899,16 @@ export function registerDocTools(
   const withWriteResponse = (name: string, handler: (args: any) => Promise<any>) => async (args: any) =>
     writeResponse(name, args.return, await handler(args));
 
+  function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string): void {
+    try {
+      Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
+      if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("Incomplete snapshot");
+    } catch {
+      throw new ToolFailure("AFFiNE did not return a complete document snapshot.", "document_snapshot_unavailable",
+        "Wait for synchronization, then read the document again before acting on its contents.");
+    }
+  }
+
   /** Read document blocks, plain text and optional markdown. */
   const readDocHandler = async (parsed: { workspaceId?: string; docId: string; includeMarkdown?: boolean; blockIds?: string[] } & ReadOptions) => {
     validateReadSelection(parsed);
@@ -6681,6 +6922,8 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const doc = new Y.Doc();
+    const workspaceDoc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
       let tagOptionsById = new Map<string, WorkspaceTagOption>();
@@ -6688,8 +6931,7 @@ export function registerDocTools(
       let registered = false;
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
       if (workspaceSnapshot.missing) {
-        const workspaceDoc = new Y.Doc();
-        Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+        applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
         const workspaceMeta = workspaceDoc.getMap("meta");
         tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
         const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
@@ -6697,7 +6939,6 @@ export function registerDocTools(
           workspaceTags = getStringArray(workspacePage.tagsArray);
         }
         registered = isDocumentRegistered(workspaceDoc, parsed.docId);
-        workspaceDoc.destroy();
       }
 
       const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
@@ -6717,8 +6958,7 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, registered);
 
       const tags = resolveTagLabels(getDocumentTagValues(doc, workspaceTags), tagOptionsById);
@@ -6882,6 +7122,8 @@ export function registerDocTools(
         ...(markdown !== undefined ? { markdown } : {}),
       });
     } finally {
+      workspaceDoc.destroy();
+      doc.destroy();
       socket.disconnect();
     }
   };
@@ -6929,16 +7171,14 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+      if (workspaceSnapshot.missing) applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
       const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
       if (!snapshot.missing) return text({ blocks: [], revision: null });
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, isDocumentRegistered(workspaceDoc, parsed.docId));
       const blocks = doc.getMap("blocks");
-      const query = parsed.query === undefined
-        ? undefined
-        : new RegExp(parsed.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
-      const headingText = parsed.headingText?.toLowerCase();
+      const query = parsed.query === undefined ? undefined : unicodeLiteralPattern(parsed.query);
+      const heading = parsed.headingText === undefined ? undefined : unicodeLiteralPattern(parsed.headingText.normalize("NFKC"));
       let sectionLevel: number | undefined;
       const matches = [];
       for (const { id, block } of orderedBlocks(blocks)) {
@@ -6947,11 +7187,15 @@ export function registerDocTools(
         const propText = block.get("prop:text");
         const blockText = asBlockText(propText);
         const blockType = editableBlockType(block);
-        if (headingText !== undefined) {
+        if (heading) {
           if (blockType === "heading") {
             const level = Number(type?.slice(1));
             if (sectionLevel !== undefined && level <= sectionLevel) sectionLevel = undefined;
-            if (sectionLevel === undefined && blockText.toLowerCase() === headingText) sectionLevel = level;
+            if (sectionLevel === undefined) {
+              const comparable = blockText.normalize("NFKC");
+              const match = heading.exec(comparable);
+              if (match?.index === 0 && match[0].length === comparable.length) sectionLevel = level;
+            }
           }
           if (sectionLevel === undefined) continue;
         }
@@ -7508,7 +7752,7 @@ export function registerDocTools(
   );
 
   const semanticSectionSchema = z.object({
-    title: z.string().min(1).describe("Semantic section title."),
+    title: z.string().trim().min(1).describe("Semantic section title."),
     paragraphs: z.array(z.string().min(1)).optional().describe("Paragraphs to append under the section heading."),
     bullets: z.array(z.string().min(1)).optional().describe("Bulleted items to append under the section heading."),
     callouts: z.array(z.string().min(1)).optional().describe("Callout blocks to append under the section heading."),
@@ -7587,7 +7831,7 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
-        sectionTitle: z.string().min(1).describe("Heading text for the new semantic section."),
+        sectionTitle: z.string().trim().min(1).describe("Heading text for the new semantic section."),
         afterSectionTitle: z.string().optional().describe("Optional existing section heading to append after."),
         paragraphs: z.array(z.string().min(1)).optional().describe("Paragraphs to append under the new section."),
         bullets: z.array(z.string().min(1)).optional().describe("Bulleted items to append under the new section."),
@@ -7642,7 +7886,7 @@ export function registerDocTools(
     // sit next to a stale one-paragraph echo.
     const shouldApplyMarkdown = parsed.type.trim().toLowerCase() === "note" && !!parsed.markdown;
     const coreParsed = shouldApplyMarkdown ? { ...parsed, text: undefined } : parsed;
-    const result = await appendBlockInternal(coreParsed, shouldApplyMarkdown ? parsed.markdown : undefined);
+    const result = await appendBlockInternal(coreParsed, shouldApplyMarkdown ? parsed.markdown : undefined, { standalone: true });
 
     return receipt("doc.append_block", {
       workspaceId: parsed.workspaceId || defaults.workspaceId || null,
@@ -8222,10 +8466,10 @@ export function registerDocTools(
     // Reject empty replacements before authentication or a document read.
     // Only an existing blob image needs a second pass against the snapshot.
     let needsImageSource = false;
-    const preview = parseMarkdownToOperations(parsed.markdown, () => {
+    const preview = parseMarkdownToOperations(parsed.markdown, { resolveSourceImage: () => {
       needsImageSource = true;
       return undefined;
-    });
+    } });
     if (preview.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
         "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the main note.",
@@ -8368,6 +8612,89 @@ export function registerDocTools(
   );
 
   // ─── list_workspace_tree ────────────────────────────────────────────────────
+  async function readHierarchyPages(socket: WorkspaceSocket, workspaceId: string) {
+    const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    const lifecycle = usesWorkspaceLifecycle(socket);
+    const root = lifecycle && snapshot.notFound ? undefined : requireWorkspaceRootSnapshot(workspaceId, snapshot);
+    const workspaceDoc = new Y.Doc();
+    try {
+      let meta: Y.Map<any>;
+      try {
+        if (root !== undefined) {
+          const update = Buffer.from(root, "base64");
+          if (update.toString("base64") !== root) throw new Error("Invalid workspace snapshot");
+          Y.applyUpdate(workspaceDoc, update);
+          if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs) throw new Error("Incomplete workspace snapshot");
+        }
+        meta = workspaceDoc.getMap("meta");
+        if (!lifecycle && !validPageInventory(meta.get("pages"), true)) throw new Error("Invalid workspace page inventory");
+      } catch {
+        throw new ToolFailure("AFFiNE did not return a complete workspace page inventory.", "workspace_root_unavailable");
+      }
+      const pages = lifecycle ? await readLifecycleDiscoveryPages(socket, workspaceId, meta) : getWorkspacePageEntries(meta);
+      return new Map(pages.map(({ id, title, inTrash }) => [id, { id, title, inTrash }]));
+    } finally {
+      workspaceDoc.destroy();
+    }
+  }
+
+  async function readHierarchyContent(socket: WorkspaceSocket, workspaceId: string, docId: string) {
+    const snapshot = await loadDoc(socket, workspaceId, docId);
+    if (snapshot.notFound === true) {
+      return snapshot.missing === undefined
+        ? { state: "absent" as const }
+        : { state: "unconfirmed" as const };
+    }
+    if (typeof snapshot.missing !== "string") return { state: "unconfirmed" as const };
+    const doc = new Y.Doc();
+    try {
+      const update = Buffer.from(snapshot.missing, "base64");
+      if (update.toString("base64") !== snapshot.missing) return { state: "unconfirmed" as const };
+      Y.applyUpdate(doc, update);
+      if (doc.store.pendingStructs || doc.store.pendingDs) return { state: "unconfirmed" as const };
+      const blocks = doc.getMap("blocks");
+      const pageId = findBlockIdByFlavour(blocks, "affine:page");
+      const title = pageId ? asBlockText(findBlockById(blocks, pageId)?.get("prop:title")) || null : null;
+      return { state: "readable" as const, title, children: [...new Set(collectLinkedChildIds(blocks))].filter(id => id !== docId) };
+    } catch {
+      return { state: "unconfirmed" as const };
+    } finally {
+      doc.destroy();
+    }
+  }
+
+  async function scanHierarchy(socket: WorkspaceSocket, workspaceId: string) {
+    const pages = await readHierarchyPages(socket, workspaceId);
+    const ids = [...pages.keys()];
+    const childrenOf = new Map<string, string[]>();
+    const allChildren = new Set<string>();
+    let scanned = 0;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const budget = new Promise<null>(resolve => { deadline = setTimeout(() => resolve(null), 30_000); });
+    try {
+      for (let offset = 0; offset < ids.length; offset += 8) {
+        const batch = ids.slice(offset, offset + 8);
+        const results = await Promise.race([
+          Promise.allSettled(batch.map(id => readHierarchyContent(socket, workspaceId, id))),
+          budget,
+        ]);
+        if (results === null) break;
+        results.forEach((result, index) => {
+          if (result.status !== "fulfilled" || result.value.state !== "readable") return;
+          const page = pages.get(batch[index])!;
+          page.title ??= result.value.title;
+          const children = result.value.children.filter(id => pages.has(id));
+          if (children.length) childrenOf.set(page.id, children);
+          for (const child of children) allChildren.add(child);
+          scanned++;
+        });
+      }
+      return { pages, childrenOf, allChildren, incomplete: scanned < ids.length };
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   const listWorkspaceTreeHandler = async (parsed: { workspaceId?: string; depth?: number }) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required.");
@@ -8377,28 +8704,9 @@ export function registerDocTools(
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     try {
       await joinWorkspace(socket, workspaceId);
-      const wsSnap = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, wsSnap);
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
-      const pages = getWorkspacePageEntries(wsDoc.getMap("meta"));
-      const titleById = new Map(pages.map(p => [p.id, p.title ?? "Untitled"]));
-      const trashById = new Map(pages.map(p => [p.id, p.inTrash]));
-      const childrenOf = new Map<string, string[]>();
-      const allChildren = new Set<string>();
-      for (const page of pages) {
-        const snap = await loadDoc(socket, workspaceId, page.id);
-        if (!snap.missing) continue;
-        const doc = new Y.Doc();
-        Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-        const blocks = doc.getMap("blocks") as Y.Map<any>;
-        const kids = [...new Set(collectLinkedChildIds(blocks))]
-          .filter(id => id !== page.id && titleById.has(id));
-        for (const id of kids) allChildren.add(id);
-        if (kids.length) childrenOf.set(page.id, kids);
-      }
+      const { pages, childrenOf, allChildren, incomplete } = await scanHierarchy(socket, workspaceId);
       const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
-      const roots = pages.filter(p => !allChildren.has(p.id)).map(p => p.id);
+      const roots = [...pages.keys()].filter(id => !allChildren.has(id));
       const reachable = new Set<string>();
       const markReachable = (root: string) => {
         const pending = [root];
@@ -8411,7 +8719,7 @@ export function registerDocTools(
       };
       for (const id of roots) markReachable(id);
       // Existing cyclic link graphs can have no natural root.
-      for (const { id } of pages) {
+      for (const id of pages.keys()) {
         if (reachable.has(id)) continue;
         roots.push(id);
         markReachable(id);
@@ -8420,7 +8728,7 @@ export function registerDocTools(
       type TreeNode = { docId: string; title: string; url: string; inTrash: boolean; children: TreeNode[] };
       const ancestors = new Set<string>();
       let remaining = MAX_WORKSPACE_TREE_NODES;
-      let truncated = false;
+      let truncated = incomplete;
       const buildNode = (id: string, depth: number): TreeNode | null => {
         if (remaining === 0) {
           truncated = true;
@@ -8440,9 +8748,9 @@ export function registerDocTools(
         }
         return {
           docId: id,
-          title: titleById.get(id) ?? "Untitled",
+          title: pages.get(id)?.title ?? "Untitled",
           url: `${baseUrl}/workspace/${workspaceId}/${id}`,
-          inTrash: trashById.get(id) ?? false,
+          inTrash: pages.get(id)?.inTrash ?? false,
           children,
         };
       };
@@ -8452,12 +8760,12 @@ export function registerDocTools(
         if (!node) break;
         tree.push(node);
       }
-      return text({ workspaceId, totalDocs: pages.length, rootCount: roots.length, tree, ...(truncated ? { truncated: true } : {}) });
+      return text({ workspaceId, totalDocs: pages.size, rootCount: roots.length, tree, ...(truncated ? { truncated: true } : {}) });
     } finally { socket.disconnect(); }
   };
   server.registerTool("list_workspace_tree", {
     title: "List Workspace Tree",
-    description: "Returns the document hierarchy as a tree (roots → children → grandchildren). Use depth to limit nesting (default: 3). Cycles are not expanded; existing linked groups without a natural root still appear. Returns truncated: true if the response would exceed 10,000 nodes. Loads all docs; each node includes inTrash.",
+    description: "Returns the document hierarchy as a tree (roots → children → grandchildren). Use depth to limit nesting (default: 3). Cycles are not expanded. Returns truncated: true if document reads are incomplete or the response reaches 10,000 nodes. Each node includes inTrash.",
     inputSchema: {
       workspaceId: z.string().optional(),
       depth: BoundedTreeDepth.optional().describe("Max nesting depth to return (default: 3, maximum: 20)."),
@@ -8473,29 +8781,16 @@ export function registerDocTools(
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     try {
       await joinWorkspace(socket, workspaceId);
-      const wsSnap = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, wsSnap);
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
-      const pages = getWorkspacePageEntries(wsDoc.getMap("meta"));
-      const titleById = new Map(pages.map(p => [p.id, p.title ?? "Untitled"]));
-      const allChildren = new Set<string>();
-      for (const page of pages) {
-        const snap = await loadDoc(socket, workspaceId, page.id);
-        if (!snap.missing) continue;
-        const doc = new Y.Doc();
-        Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-        const blocks = doc.getMap("blocks") as Y.Map<any>;
-        for (const pageId of collectLinkedChildIds(blocks)) {
-          if (pageId !== page.id) allChildren.add(pageId);
-        }
+      const { pages, allChildren, incomplete } = await scanHierarchy(socket, workspaceId);
+      if (incomplete) {
+        throw new ToolFailure("Document links could not be read completely, so orphan status is unconfirmed.", "workspace_hierarchy_incomplete");
       }
       const baseUrl = affineBaseUrl(endpoint, gql.baseUrl);
-      const orphans = pages
+      const orphans = [...pages.values()]
         .filter(p => !allChildren.has(p.id))
         .map(p => ({
           docId: p.id,
-          title: titleById.get(p.id) ?? "Untitled",
+          title: p.title ?? "Untitled",
           url: `${baseUrl}/workspace/${workspaceId}/${p.id}`,
           inTrash: p.inTrash,
         }));
@@ -8516,33 +8811,23 @@ export function registerDocTools(
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
     try {
       await joinWorkspace(socket, workspaceId);
-      const titleById = new Map<string, string>();
-      const trashById = new Map<string, boolean>();
-      const workspacePageIds = new Set<string>();
-      const wsSnap = await loadDoc(socket, workspaceId, workspaceId);
-      const workspaceRoot = requireWorkspaceRootSnapshot(workspaceId, wsSnap);
-      const wsDoc = new Y.Doc();
-      Y.applyUpdate(wsDoc, Buffer.from(workspaceRoot, "base64"));
-      for (const page of getWorkspacePageEntries(wsDoc.getMap("meta"))) {
-        workspacePageIds.add(page.id);
-        trashById.set(page.id, page.inTrash);
-        if (page.title) titleById.set(page.id, page.title);
+      const pages = await readHierarchyPages(socket, workspaceId);
+      const lifecycle = usesWorkspaceLifecycle(socket);
+      const empty = () => text({ docId: parsed.docId, count: 0, children: [] });
+      // Legacy metadata can fail to register a successfully persisted parent.
+      // The readable parent supplies the links and the inventory limits children.
+      if (lifecycle && !pages.has(parsed.docId)) return empty();
+      const parent = await readHierarchyContent(socket, workspaceId, parsed.docId);
+      if (parent.state === "absent") return empty();
+      if (parent.state === "unconfirmed") {
+        throw new ToolFailure("The parent document could not be read completely.", "workspace_hierarchy_incomplete");
       }
-      const snap = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snap.missing) return text({ docId: parsed.docId, count: 0, children: [] });
-      const doc = new Y.Doc();
-      Y.applyUpdate(doc, Buffer.from(snap.missing, "base64"));
-      const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const children: Array<{ docId: string; title: string | null; url: string; inTrash: boolean }> = [];
-      const seen = new Set<string>();
-      for (const pageId of collectLinkedChildIds(blocks)) {
-        if (!workspacePageIds.has(pageId)) continue;
-        if (seen.has(pageId)) continue;
-        seen.add(pageId);
-        children.push({ docId: pageId, title: titleById.get(pageId) ?? null,
-          url: `${affineBaseUrl(endpoint, gql.baseUrl)}/workspace/${workspaceId}/${pageId}`,
-          inTrash: trashById.get(pageId) ?? false });
-      }
+      const ids = parent.children.filter(id => pages.has(id));
+      const titles = lifecycle ? await readLifecycleTitles(socket, workspaceId, ids, true) : new Map();
+      const children = ids.map(id => ({
+        docId: id, title: titles.get(id) ?? pages.get(id)?.title ?? null,
+        url: `${affineBaseUrl(endpoint, gql.baseUrl)}/workspace/${workspaceId}/${id}`, inTrash: pages.get(id)!.inTrash,
+      }));
       return text({ docId: parsed.docId, count: children.length, children });
     } finally { socket.disconnect(); }
   };
@@ -9024,6 +9309,7 @@ export function registerDocTools(
     blocks: Y.Map<any>;
     dbBlock: Y.Map<any>;
     cellsMap: Y.Map<any>;
+    rowIds: ReadonlySet<string>;
   };
 
   function buildDatabaseIntentPreset(intent: DatabaseIntent): DatabaseIntentPreset {
@@ -9232,6 +9518,7 @@ export function registerDocTools(
     const colsByName = new Map<string, DatabaseColumnDef[]>();
     let titleCol: DatabaseColumnDef | null = null;
     for (const col of columnDefs) {
+      if (colById.has(col.id)) throw new Error(`Database has a duplicate column ID '${col.id}'.`);
       colById.set(col.id, col);
       const name = col.name.trim().toLowerCase();
       if (name) {
@@ -9545,6 +9832,7 @@ export function registerDocTools(
     dbChildren.push([rowBlockId]);
 
     const rowCells = ensureDatabaseRowCells(parsed.cellsMap, rowBlockId);
+    const cellColumnIds = new Set<string>();
     for (const [key, value] of Object.entries(parsed.cells)) {
       const col = findDatabaseColumn(key, parsed.lookup);
       if (!col) {
@@ -9553,6 +9841,8 @@ export function registerDocTools(
         }
         throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(parsed.lookup)}`);
       }
+      if (cellColumnIds.has(col.id)) throw new Error(`Column '${col.id}' was supplied more than once.`);
+      cellColumnIds.add(col.id);
       writeDatabaseCellValue(rowCells, col, value, true, parsed.hasAttachmentSource);
     }
 
@@ -9560,18 +9850,17 @@ export function registerDocTools(
   }
 
   function getDatabaseRowBlock(
-    blocks: Y.Map<any>,
-    dbBlock: Y.Map<any>,
+    ctx: DatabaseDocContext,
     databaseBlockId: string,
     rowBlockId: string,
   ): Y.Map<any> {
-    const rowBlock = findBlockById(blocks, rowBlockId);
+    const rowBlock = findBlockById(ctx.blocks, rowBlockId);
     if (!rowBlock) {
       throw new Error(`Row block '${rowBlockId}' not found`);
     }
-    const parentId = rowBlock.get("sys:parent");
-    const isDatabaseChild = getDatabaseRowIds(dbBlock).includes(rowBlockId);
-    if (parentId !== databaseBlockId && !isDatabaseChild) {
+    // Native AFFiNE derives hierarchy from sys:children. A stale sys:parent
+    // can survive a move and must not grant access through the old database.
+    if (!ctx.rowIds.has(rowBlockId)) {
       throw new Error(`Row block '${rowBlockId}' does not belong to database '${databaseBlockId}'`);
     }
     if (rowBlock.get("sys:flavour") !== "affine:paragraph") {
@@ -9611,8 +9900,9 @@ export function registerDocTools(
     createOption: boolean = true,
   ): string {
     // Try exact match first
-    const existing = col.options.find(o => o.value === valueText);
-    if (existing) return existing.id;
+    const matches = col.options.filter(o => o.value === valueText);
+    if (matches.length > 1) throw new Error(`Column "${col.name}": option label "${valueText}" is ambiguous.`);
+    if (matches.length === 1) return matches[0].id;
     if (!createOption) {
       throw new Error(`Column "${col.name}": option "${valueText}" not found`);
     }
@@ -9736,7 +10026,7 @@ export function registerDocTools(
         cellValue.set("value", makeText(normalizeDatabaseRichTextValue(value)));
         break;
       case "number": {
-        const num = Number(value);
+        const num = typeof value === "number" || typeof value === "string" && value.trim() ? Number(value) : NaN;
         if (!Number.isFinite(num)) {
           throw new Error(`Column "${col.name}": expected a number, got ${JSON.stringify(value)}`);
         }
@@ -9749,40 +10039,45 @@ export function registerDocTools(
         break;
       }
       case "checkbox": {
-        let bool: boolean;
-        if (typeof value === "boolean") {
-          bool = value;
-        } else if (typeof value === "string") {
-          const lower = value.toLowerCase().trim();
-          bool = lower === "true" || lower === "1" || lower === "yes";
+        const checkbox = typeof value === "string" ? value.trim().toLowerCase() : value;
+        if (checkbox === true || checkbox === 1 || checkbox === "true" || checkbox === "1" || checkbox === "yes") {
+          cellValue.set("value", true);
+        } else if (checkbox === false || checkbox === 0 || checkbox === "false" || checkbox === "0" || checkbox === "no") {
+          cellValue.set("value", false);
         } else {
-          bool = !!value;
+          throw new Error(`Column "${col.name}": expected true or false.`);
         }
-        cellValue.set("value", bool);
         break;
       }
-      case "select":
-        cellValue.set("value", resolveSelectOptionId(col, String(value ?? ""), createOption));
+      case "select": {
+        if (value !== null && (typeof value !== "string" || !value.trim())) {
+          throw new Error(`Column "${col.name}": expected an option label or null to clear.`);
+        }
+        cellValue.set("value", value === null ? null : resolveSelectOptionId(col, value, createOption));
         break;
+      }
       case "multi-select": {
-        const labels = Array.isArray(value) ? value.map(String) : [String(value ?? "")];
+        const labels = Array.isArray(value) ? value : [value];
+        if (!labels.every(label => typeof label === "string" && label.trim()) || new Set(labels).size !== labels.length) {
+          throw new Error(`Column "${col.name}": expected unique, nonblank option labels.`);
+        }
         const optionIds = new Y.Array<string>();
         optionIds.push(labels.map(label => resolveSelectOptionId(col, label, createOption)));
         cellValue.set("value", optionIds);
         break;
       }
       case "date": {
-        const numericValue = typeof value === "number"
-          ? value
-          : Number.isNaN(Number(value)) ? Date.parse(String(value)) : Number(value);
-        if (!Number.isFinite(new Date(numericValue).getTime())) {
+        try {
+          const timestamp = typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : value;
+          cellValue.set("value", normalizeDatabaseSyncValue("date", timestamp, false));
+        } catch {
           throw new Error(`Column "${col.name}": expected a timestamp-compatible value, got ${JSON.stringify(value)}`);
         }
-        cellValue.set("value", numericValue);
         break;
       }
       case "link":
-        cellValue.set("value", String(value ?? ""));
+        if (value != null && typeof value !== "string") throw new Error(`Column "${col.name}": expected a link string.`);
+        cellValue.set("value", value ?? "");
         break;
       case "attachment": {
         const attachments = normalizeDatabaseAttachmentValue(value, col.name);
@@ -9803,6 +10098,9 @@ export function registerDocTools(
         cellValue.set("value", storedAttachments);
         break;
       }
+      case "created-by":
+      case "created-time":
+        throw new Error(`Column "${col.name}" is computed and cannot be written.`);
       default:
         if (typeof value === "string") {
           cellValue.set("value", makeText(value));
@@ -9855,6 +10153,7 @@ export function registerDocTools(
         blocks,
         dbBlock,
         cellsMap,
+        rowIds: new Set(getDatabaseRowIds(dbBlock)),
         ...lookup,
       };
     } catch (error) {
@@ -9960,20 +10259,33 @@ export function registerDocTools(
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
     try {
-      const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, parsed.databaseBlockId, parsed.rowBlockId);
-      const descendantBlockIds = collectDescendantBlockIds(ctx.blocks, [parsed.rowBlockId, ...childIdsFrom(rowBlock.get("sys:children"))]);
-      const dbChildren = ensureChildrenArray(ctx.dbBlock);
-      const rowIndex = indexOfChild(dbChildren, parsed.rowBlockId);
-      if (rowIndex < 0) {
-        throw new Error(`Row block '${parsed.rowBlockId}' is not present in database '${parsed.databaseBlockId}' children`);
+      getDatabaseRowBlock(ctx, parsed.databaseBlockId, parsed.rowBlockId);
+      const descendantBlockIds = collectDescendantBlockIds(ctx.blocks, [parsed.rowBlockId]);
+      const removed = new Set(descendantBlockIds);
+      if (removed.has(parsed.databaseBlockId) || descendantBlockIds.some(id =>
+        ["affine:page", "affine:surface", "affine:note"].includes(findBlockById(ctx.blocks, id)?.get("sys:flavour")))) {
+        throw new Error("Cannot delete a database row that references its database or a document root or note.");
       }
-
+      if (getDatabaseRowIds(ctx.dbBlock).filter(id => id === parsed.rowBlockId).length !== 1) {
+        throw new Error("Cannot delete a database row with duplicate child references.");
+      }
+      for (const [id, block] of ctx.blocks) {
+        if (removed.has(id) || !(block instanceof Y.Map)) continue;
+        for (const childId of childIdsFrom(block.get("sys:children"))) {
+          if (removed.has(childId) && (id !== parsed.databaseBlockId || childId !== parsed.rowBlockId)) {
+            throw new Error(`Cannot delete database row subtree: another parent references block '${childId}'.`);
+          }
+        }
+      }
       const verifyAttachments = protectDatabaseAttachmentSources(ctx.blocks, descendantBlockIds);
-      dbChildren.delete(rowIndex, 1);
       ctx.cellsMap.delete(parsed.rowBlockId);
       for (const blockId of descendantBlockIds) {
         ctx.blocks.delete(blockId);
       }
+      // A legacy sys:children entry can contain several row IDs. Remove
+      // only references to deleted blocks, keeping siblings in that entry.
+      removeDeletedBlockReferences(ctx.blocks, removed);
+      pruneDeletedCanvasOwnership(ctx.blocks, descendantBlockIds);
       verifyAttachments?.();
 
       const delta = ctx.pendingUpdate.finish();
@@ -9985,6 +10297,7 @@ export function registerDocTools(
         databaseBlockId: parsed.databaseBlockId,
       });
     } finally {
+      ctx.doc.destroy();
       ctx.socket.disconnect();
     }
   };
@@ -10056,7 +10369,7 @@ export function registerDocTools(
       }
 
       let rows = requestedRows.map(rowBlockId => {
-        const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, parsed.databaseBlockId, rowBlockId);
+        const rowBlock = getDatabaseRowBlock(ctx, parsed.databaseBlockId, rowBlockId);
         const titleValue = rowBlock.get("prop:text");
         const title = richTextValueToString(titleValue) || null;
         const rowCells = ctx.cellsMap.get(rowBlockId);
@@ -10153,6 +10466,7 @@ export function registerDocTools(
           .map(({ col, key }) => [key, row.cells[col.id]])),
       })) });
     } finally {
+      ctx.doc.destroy();
       ctx.socket.disconnect();
     }
   };
@@ -10212,6 +10526,7 @@ export function registerDocTools(
         views: readDatabaseViewDefs(ctx.dbBlock, ctx),
       });
     } finally {
+      ctx.doc.destroy();
       ctx.socket.disconnect();
     }
   };
@@ -10239,9 +10554,10 @@ export function registerDocTools(
     hasAttachmentSource: (sourceId: string) => boolean,
     legacyTitleAliases = true,
   ) {
-    const rowBlock = getDatabaseRowBlock(ctx.blocks, ctx.dbBlock, databaseBlockId, row.rowBlockId);
+    const rowBlock = getDatabaseRowBlock(ctx, databaseBlockId, row.rowBlockId);
     let rowCells: Y.Map<any> | undefined;
     let titleValue: string | TextDelta[] | null = null;
+    const cellColumnIds = new Set<string>();
 
     for (const [key, value] of Object.entries(row.cells)) {
       const col = findDatabaseColumn(key, ctx);
@@ -10253,6 +10569,8 @@ export function registerDocTools(
         throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(ctx)}`);
       }
 
+      if (cellColumnIds.has(col.id)) throw new Error(`Column '${col.id}' was supplied more than once.`);
+      cellColumnIds.add(col.id);
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption, hasAttachmentSource);
       if (legacyTitleAliases ? isDatabaseTitleColumn(col, ctx) : col.type === "title") {
@@ -10340,9 +10658,12 @@ export function registerDocTools(
     }
   }
 
-  function indexDatabaseSyncRows(ctx: DatabaseDocContext, keyColumn: DatabaseColumnDef): Map<string, string> {
+  function indexDatabaseSyncRows(ctx: DatabaseDocContext, databaseBlockId: string, keyColumn: DatabaseColumnDef): Map<string, string> {
     const index = new Map<string, string>();
-    for (const rowId of getDatabaseRowIds(ctx.dbBlock)) {
+    const rowIds = getDatabaseRowIds(ctx.dbBlock);
+    if (rowIds.length !== ctx.rowIds.size) throw new Error("Database has duplicate row block IDs.");
+    for (const rowId of rowIds) {
+      getDatabaseRowBlock(ctx, databaseBlockId, rowId);
       const value = readDatabaseSyncCell(ctx, rowId, keyColumn).value;
       // Existing rows without an external key are outside the managed batch.
       if (value == null || typeof value === "string" && !value.trim()) continue;
@@ -10377,7 +10698,7 @@ export function registerDocTools(
         throw new Error(`External key column '${keyColumn.id}' must be title, rich-text, number, select, or link.`);
       }
       const source = "csv" in input ? databaseCsvRows(ctx, input.csv) : input.rows;
-      const existing = indexDatabaseSyncRows(ctx, keyColumn);
+      const existing = indexDatabaseSyncRows(ctx, databaseBlockId, keyColumn);
       const incoming = new Set<string>();
       const plans = source.map((row, index) => {
         const normalized: Record<string, unknown> = Object.create(null);
@@ -10444,7 +10765,7 @@ export function registerDocTools(
         try {
           const savedContext = await loadDatabaseDocContext(workspaceId, docId, databaseBlockId);
           saved = savedContext;
-          const indexed = indexDatabaseSyncRows(savedContext, requireDatabaseSyncColumn(savedContext, keyColumn.id));
+          const indexed = indexDatabaseSyncRows(savedContext, databaseBlockId, requireDatabaseSyncColumn(savedContext, keyColumn.id));
           for (const plan of plans) {
             const rowId = plan.rowId;
             if (!rowId || indexed.get(plan.key) !== rowId ||
@@ -10496,13 +10817,17 @@ export function registerDocTools(
         throw new Error("Export requires 1–200 distinct writable columns.");
       }
       const rowIds = getDatabaseRowIds(ctx.dbBlock);
+      if (rowIds.length !== ctx.rowIds.size) throw new Error("Database has duplicate row block IDs.");
       if (rowIds.length > MAX_DATABASE_SYNC_ROWS) throw new Error("CSV export has more than 200 rows.");
       const columnIds = columns.map(col => col.id);
-      const rows = rowIds.map(rowId => columns.map(col => {
-        const { value } = readDatabaseSyncCell(ctx, rowId, col);
-        return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
-          ? new Date(value).toISOString() : value;
-      }));
+      const rows = rowIds.map(rowId => {
+        getDatabaseRowBlock(ctx, databaseBlockId, rowId);
+        return columns.map(col => {
+          const { value } = readDatabaseSyncCell(ctx, rowId, col);
+          return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
+            ? new Date(value).toISOString() : value;
+        });
+      });
       return { docId, databaseBlockId, columns: columnIds, rowCount: rows.length, csv: formatDatabaseCsv([columnIds, ...rows]) };
     } finally {
       ctx.doc.destroy();
@@ -10797,6 +11122,7 @@ export function registerDocTools(
       if (!(columns instanceof Y.Array)) throw new Error("Database has no columns array");
 
       const existingDefs = readColumnDefs(dbBlock);
+      buildDatabaseColumnLookup(existingDefs);
       if (existingDefs.some(c => c.id === parsed.name)) {
         throw new Error(`Column name '${parsed.name}' matches another column's ID.`);
       }
@@ -10958,6 +11284,7 @@ export function registerDocTools(
       }
 
       const columnDefs = readColumnDefs(dbBlock);
+      const columnLookup = buildDatabaseColumnLookup(columnDefs);
       // Align with native AFFiNE behavior: preset databases carry a title column
       // definition, while manually created databases (append_block) have none —
       // native views on those use { titleColumn: null, iconColumn: null }.
@@ -10973,8 +11300,8 @@ export function registerDocTools(
       let groupProperties: unknown[] | null = null;
       if (mode === "kanban") {
         const colName = (parsed.groupBy || "").trim();
-        if (!colName) throw new Error("Kanban view requires groupBy (a select/multi-select column name)");
-        const target = columnDefs.find(c => c.name === colName);
+        if (!colName) throw new Error("Kanban view requires groupBy (a select/multi-select column name or ID)");
+        const target = findDatabaseColumn(colName, columnLookup);
         if (!target) throw new Error(`Column '${colName}' not found`);
         if (target.type !== "select" && target.type !== "multi-select") {
           throw new Error(`Column '${colName}' is type '${target.type}'; kanban groupBy needs select/multi-select`);
@@ -11027,14 +11354,14 @@ export function registerDocTools(
     "add_database_view",
     {
       title: "Add Database View",
-      description: "Add a new view (table or kanban) to an existing AFFiNE database block. Kanban mode requires groupBy: the name of a select/multi-select column to group cards by. Duplicate view names are rejected.",
+      description: "Add a new view (table or kanban) to an existing AFFiNE database block. Kanban mode requires groupBy: a select/multi-select column ID or unambiguous name to group cards by. Duplicate view names are rejected.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         name: z.string().optional().describe("View display name. Defaults to 'Table View' / 'Kanban View'"),
         mode: z.enum(["table", "kanban"]).default("table").describe("View mode"),
-        groupBy: z.string().optional().describe("Kanban only: column name to group cards by (must be select/multi-select)"),
+        groupBy: z.string().optional().describe("Kanban only: column ID or unambiguous name to group cards by (must be select/multi-select)"),
       },
     },
     addDatabaseViewHandler as any
@@ -11204,12 +11531,12 @@ export function registerDocTools(
   }
 
   function resolveConnectorEndpointBoundAsBound(
-    surfaceValueMap: Y.Map<any>,
+    surfaceValueMap: Y.Map<any> | undefined,
     blocks: Y.Map<any>,
     endpointId: string | undefined
   ): Bound | null {
     if (!endpointId) return null;
-    const surfaceEl = surfaceValueMap.get(endpointId);
+    const surfaceEl = surfaceValueMap?.get(endpointId);
     if (surfaceEl instanceof Y.Map) {
       const xywh = parseXywhString(surfaceEl.get("xywh"));
       if (xywh) return { x: xywh.x, y: xywh.y, w: xywh.width, h: xywh.height };
@@ -11223,20 +11550,20 @@ export function registerDocTools(
   }
 
   function resolveChildBound(
-    surfaceValueMap: Y.Map<any>,
+    surfaceValueMap: Y.Map<any> | undefined,
     blocks: Y.Map<any>,
     id: string
   ): { kind: "surface" | "block" | "missing"; bound: Bound | null } {
-    const surfaceEl = surfaceValueMap.get(id);
+    const surfaceEl = surfaceValueMap?.get(id);
     if (surfaceEl instanceof Y.Map) {
       const bound = resolveConnectorEndpointBoundAsBound(surfaceValueMap, blocks, id);
       return {
         kind: "surface",
-        bound: bound ?? (surfaceEl.get("type") === "group" ? resolveUnpositionedGroupBound(surfaceValueMap, blocks, id) : null),
+        bound: bound ?? (surfaceValueMap && surfaceEl.get("type") === "group" ? resolveUnpositionedGroupBound(surfaceValueMap, blocks, id) : null),
       };
     }
     const block = blocks.get(id);
-    if (block instanceof Y.Map) {
+    if (block instanceof Y.Map && groupChildBlockFlavours.has(block.get("sys:flavour"))) {
       const xywh = parseXywhString(block.get("prop:xywh"));
       return {
         kind: "block",
@@ -11269,29 +11596,6 @@ export function registerDocTools(
       }
     }
     return encloseBounds(bounds, { padding: 0, titleBand: 0 });
-  }
-
-  function resolveConnectorEndpointCenter(
-    surfaceValueMap: Y.Map<any>,
-    blocks: Y.Map<any>,
-    endpointId: string | undefined,
-    endpointPosition: [number, number] | undefined
-  ): { x: number; y: number } | null {
-    if (endpointPosition && Array.isArray(endpointPosition) && endpointPosition.length === 2) {
-      return { x: endpointPosition[0], y: endpointPosition[1] };
-    }
-    if (!endpointId) return null;
-    const surfaceEl = surfaceValueMap.get(endpointId);
-    if (surfaceEl instanceof Y.Map) {
-      const xywh = parseXywhString(surfaceEl.get("xywh"));
-      if (xywh) return { x: xywh.x + xywh.width / 2, y: xywh.y + xywh.height / 2 };
-    }
-    const block = blocks.get(endpointId);
-    if (block instanceof Y.Map) {
-      const xywh = parseXywhString(block.get("prop:xywh"));
-      if (xywh) return { x: xywh.x + xywh.width / 2, y: xywh.y + xywh.height / 2 };
-    }
-    return null;
   }
 
   function buildConnectorElementData(
@@ -11341,11 +11645,8 @@ export function registerDocTools(
       },
       labelConstraints: { hasMaxWidth: true, maxWidth: 280 },
     };
-    if (input.label) {
-      const yText = new Y.Text();
-      yText.insert(0, resolveSurfaceNewlines(input.label));
-      data.text = yText;
-    }
+    const label = input.label ?? input.text;
+    if (label) data.text = new Y.Text(resolveSurfaceNewlines(label));
     return data;
   }
 
@@ -11420,6 +11721,7 @@ export function registerDocTools(
     input: SurfaceElementFields
   ): { elementId: string; data: Record<string, any> } {
     if (type === "shape" || type === "text") assertCanvasGeometry(input);
+    assertNativeSurfaceStyle(type, input);
     const elementId = generateId();
     const seed = secureRandomInt31();
     switch (type) {
@@ -11492,18 +11794,10 @@ export function registerDocTools(
         data.target = { ...(data.target as any), position: SIDE_TO_NORMALIZED_POSITION[natural.to] };
       }
 
-      if (params.label) {
-        const srcCenter = srcBounds
-          ? { x: srcBounds.x + srcBounds.w / 2, y: srcBounds.y + srcBounds.h / 2 }
-          : resolveConnectorEndpointCenter(ctx.value, blocks, params.sourceId, params.sourcePosition as [number, number] | undefined);
-        const tgtCenter = tgtBounds
-          ? { x: tgtBounds.x + tgtBounds.w / 2, y: tgtBounds.y + tgtBounds.h / 2 }
-          : resolveConnectorEndpointCenter(ctx.value, blocks, params.targetId, params.targetPosition as [number, number] | undefined);
-        const midpoint =
-          srcCenter && tgtCenter
-            ? { x: (srcCenter.x + tgtCenter.x) / 2, y: (srcCenter.y + tgtCenter.y) / 2 }
-            : (srcCenter ?? tgtCenter);
-        data.labelXYWH = estimateConnectorLabelXYWH(params.label, 16, midpoint, 280);
+      const label = params.label ?? params.text;
+      if (label) {
+        const midpoint = connectorLabelMidpoint(ctx.value, blocks, data.source, data.target);
+        data.labelXYWH = estimateConnectorLabelXYWH(resolveSurfaceNewlines(label), 16, midpoint, 280);
       }
     }
     writeSurfaceElement(ctx.value, elementId, data);
@@ -11602,6 +11896,35 @@ export function registerDocTools(
     }
   }
 
+  function canvasBoundsBeforeEdit(
+    element: Y.Map<any>, field: string, geometry: Pick<SurfaceElementFields, "x" | "y" | "width" | "height">,
+    fallback: NonNullable<ReturnType<typeof parseXywhString>>,
+  ) {
+    const bounds = parseXywhString(element.get(field));
+    if (bounds) return bounds;
+    if (element.has(field) && [geometry.x, geometry.y, geometry.width, geometry.height].some(value => value === undefined)) {
+      throw new RangeError("Stored canvas bounds are invalid. Provide x, y, width and height to replace them.");
+    }
+    return fallback;
+  }
+
+  function assertNativeSurfaceStyle(type: unknown, style: SurfaceElementFields): void {
+    if ((type === "shape" || type === "text") && style.fontSize !== undefined &&
+        (!Number.isFinite(style.fontSize) || style.fontSize <= 0)) {
+      throw new RangeError("Canvas fontSize must be finite and positive.");
+    }
+    if ((type === "shape" || type === "connector") && style.strokeWidth !== undefined &&
+        (!Number.isFinite(style.strokeWidth) || style.strokeWidth < 0)) {
+      throw new RangeError("Canvas strokeWidth must be finite and non-negative.");
+    }
+    if (type === "shape" && style.radius !== undefined && (!Number.isFinite(style.radius) || style.radius < 0)) {
+      throw new RangeError("Canvas radius must be finite and non-negative.");
+    }
+    if (type === "connector" && style.mode !== undefined && ![0, 1, 2].includes(style.mode)) {
+      throw new RangeError("Canvas connector mode must be 0, 1 or 2.");
+    }
+  }
+
   function assertConnectorEndpointsExist(
     valueMap: Y.Map<any>,
     blocks: Y.Map<any>,
@@ -11613,11 +11936,78 @@ export function registerDocTools(
         throw new Error(`Connector ${field} '${id}' was not found in the surface or document blocks.`);
       }
     }
-    for (const field of ["sourcePosition", "targetPosition"] as const) {
-      if (params[field]?.some(value => !Number.isFinite(value))) {
-        throw new Error(`Connector ${field} must use finite coordinates.`);
+    for (const end of ["source", "target"] as const) {
+      const position = params[`${end}Position`];
+      if (position?.some(value => !Number.isFinite(value))) {
+        throw new Error(`Connector ${end}Position must use finite coordinates.`);
+      }
+      if (params[`${end}Id`] && position?.some(value => value < 0 || value > 1)) {
+        throw new Error(`Connector ${end}Position must be within [0, 1] for a bound endpoint.`);
       }
     }
+  }
+
+  type SurfaceConnectorEndpoint = { id?: string; position?: [number, number] };
+
+  function readConnectorEndpoint(raw: any): SurfaceConnectorEndpoint {
+    const id = raw instanceof Y.Map ? raw.get("id") : raw?.id;
+    const stored = raw instanceof Y.Map ? raw.get("position") : raw?.position;
+    const position = stored instanceof Y.Array ? stored.toArray() : stored;
+    return {
+      ...(typeof id === "string" && id ? { id } : {}),
+      ...(Array.isArray(position) && position.length === 2 && position.every(Number.isFinite)
+        ? { position: [position[0], position[1]] as [number, number] } : {}),
+    };
+  }
+
+  function mergeConnectorEndpoint(
+    previous: SurfaceConnectorEndpoint, id: string | undefined, position: [number, number] | undefined,
+  ): SurfaceConnectorEndpoint {
+    const nextId = id === undefined ? previous.id : id;
+    const nextPosition = position ?? (nextId && previous.id ? previous.position : undefined);
+    return { ...(nextId ? { id: nextId } : {}), ...(nextPosition ? { position: nextPosition } : {}) };
+  }
+
+  function connectorLabelMidpoint(
+    values: Y.Map<any>, blocks: Y.Map<any>, source: SurfaceConnectorEndpoint, target: SurfaceConnectorEndpoint,
+  ) {
+    const locate = ({ id, position }: SurfaceConnectorEndpoint) => {
+      if (!id) return position ? { x: position[0], y: position[1] } : null;
+      const bounds = resolveChildBound(values, blocks, id).bound;
+      if (!bounds) return null;
+      const [x, y] = position ?? [0.5, 0.5];
+      return { x: bounds.x + bounds.w * x, y: bounds.y + bounds.h * y };
+    };
+    const left = locate(source), right = locate(target);
+    return left && right ? { x: left.x / 2 + right.x / 2, y: left.y / 2 + right.y / 2 } : left ?? right;
+  }
+
+  function refreshConnectorLabel(
+    values: Y.Map<any>, blocks: Y.Map<any>, element: Y.Map<any>,
+    before: ReturnType<typeof connectorLabelMidpoint>, editedText: boolean,
+  ): boolean {
+    const label = asBlockText(element.get("text"));
+    const stored = element.get("labelXYWH");
+    if (!label) {
+      if (!editedText || !element.has("labelXYWH")) return false;
+      element.delete("labelXYWH");
+      return true;
+    }
+    const after = connectorLabelMidpoint(values, blocks,
+      readConnectorEndpoint(element.get("source")), readConnectorEndpoint(element.get("target")));
+    const prior = Array.isArray(stored) && stored.length === 4 && stored.every(Number.isFinite) && stored[2] > 0 && stored[3] > 0
+      ? stored as [number, number, number, number] : null;
+    if (!prior && !after) return false;
+    const offsetX = before && after ? after.x - before.x : 0;
+    const offsetY = before && after ? after.y - before.y : 0;
+    const priorCenter = prior ? { x: prior[0] + prior[2] / 2 + offsetX, y: prior[1] + prior[3] / 2 + offsetY } : after;
+    const next = prior && !editedText
+      ? [prior[0] + offsetX, prior[1] + offsetY, prior[2], prior[3]]
+      : estimateConnectorLabelXYWH(label, 16, priorCenter, 280);
+    if (!next.every(Number.isFinite)) throw new RangeError("Canvas connector label bounds must be finite.");
+    if (isDeepStrictEqual(next, stored)) return false;
+    element.set("labelXYWH", next);
+    return true;
   }
 
   // AFFiNE v0.27.4 model/src/blocks/* and model/src/utils/helper.ts:
@@ -11701,6 +12091,7 @@ export function registerDocTools(
     }
 
     const elementType = el.get("type");
+    assertNativeSurfaceStyle(elementType, params);
     if (params.index !== undefined && !isValidSurfaceIndex(params.index)) {
       throw new Error("index must be a valid BlockSuite fractional-index key.");
     }
@@ -11711,7 +12102,22 @@ export function registerDocTools(
       if (params.targetId === "" && params.targetPosition === undefined) {
         throw new Error("Connector target requires targetId or targetPosition.");
       }
-      assertConnectorEndpointsExist(valueMap, blocks, params);
+    }
+    const previousEndpoints = {
+      source: readConnectorEndpoint(el.get("source")),
+      target: readConnectorEndpoint(el.get("target")),
+    };
+    const sourceChanged = params.sourceId !== undefined || params.sourcePosition !== undefined;
+    const targetChanged = params.targetId !== undefined || params.targetPosition !== undefined;
+    const nextSource = sourceChanged
+      ? mergeConnectorEndpoint(previousEndpoints.source, params.sourceId, params.sourcePosition) : previousEndpoints.source;
+    const nextTarget = targetChanged
+      ? mergeConnectorEndpoint(previousEndpoints.target, params.targetId, params.targetPosition) : previousEndpoints.target;
+    if (elementType === "connector") {
+      assertConnectorEndpointsExist(valueMap, blocks, {
+        ...(sourceChanged ? { sourceId: nextSource.id, sourcePosition: nextSource.position } : {}),
+        ...(targetChanged ? { targetId: nextTarget.id, targetPosition: nextTarget.position } : {}),
+      });
     }
     if (elementType === "group") {
       assertGroupChildrenExist(valueMap, blocks, params.children, params.elementId);
@@ -11727,12 +12133,7 @@ export function registerDocTools(
     if (geomProvided) {
       if (elementType === "shape" || elementType === "text") {
         assertCanvasGeometry(params);
-        const current = parseXywhString(el.get("xywh")) ?? {
-          x: 0,
-          y: 0,
-          width: 100,
-          height: 100,
-        };
+        const current = canvasBoundsBeforeEdit(el, "xywh", params, { x: 0, y: 0, width: 100, height: 100 });
         const nx = params.x ?? current.x;
         const ny = params.y ?? current.y;
         const nw = params.width ?? current.width;
@@ -11754,19 +12155,15 @@ export function registerDocTools(
       changed.push(key);
     };
 
-    if (params.text !== undefined) {
-      if (elementType === "shape" || elementType === "text" || elementType === "connector") {
-        setYText("text", params.text);
-      } else {
-        ignored.push("text");
-      }
+    if (params.text !== undefined && elementType !== "connector") {
+      if (elementType === "shape" || elementType === "text") setYText("text", params.text);
+      else ignored.push("text");
     }
-    if (params.label !== undefined) {
-      if (elementType === "connector") {
-        setYText("text", params.label);
-      } else {
-        ignored.push("label");
-      }
+    if (elementType === "connector") {
+      const label = params.label ?? params.text;
+      if (label !== undefined) setYText("text", label);
+    } else if (params.label !== undefined) {
+      ignored.push("label");
     }
     if (params.title !== undefined) {
       if (elementType === "group") {
@@ -11792,24 +12189,18 @@ export function registerDocTools(
       changed.push("index");
     }
 
-    if (params.sourceId !== undefined || params.sourcePosition !== undefined) {
+    if (sourceChanged) {
       if (elementType === "connector") {
-        const source: Record<string, any> = {};
-        if (params.sourceId) source.id = params.sourceId;
-        if (params.sourcePosition) source.position = params.sourcePosition;
-        el.set("source", source);
+        el.set("source", nextSource);
         changed.push("source");
       } else {
         if (params.sourceId !== undefined) ignored.push("sourceId");
         if (params.sourcePosition !== undefined) ignored.push("sourcePosition");
       }
     }
-    if (params.targetId !== undefined || params.targetPosition !== undefined) {
+    if (targetChanged) {
       if (elementType === "connector") {
-        const target: Record<string, any> = {};
-        if (params.targetId) target.id = params.targetId;
-        if (params.targetPosition) target.position = params.targetPosition;
-        el.set("target", target);
+        el.set("target", nextTarget);
         changed.push("target");
       } else {
         if (params.targetId !== undefined) ignored.push("targetId");
@@ -11885,7 +12276,36 @@ export function registerDocTools(
     missingSurfaceMessage?: string,
   ) =>
     editSurface(params, false, (ctx, blocks) => {
+      // Resolve original endpoint positions before any item moves a shape or
+      // edits a connector. Use the completed batch for the new midpoint.
+      const labels = new Map<string, {
+        element: Y.Map<any>;
+        midpoint: ReturnType<typeof connectorLabelMidpoint>;
+        editedText: boolean;
+        lastEdit: number;
+      }>();
+      for (const [index, update] of params.updates.entries()) {
+        const editedText = update.label !== undefined || update.text !== undefined;
+        if (!editedText && [update.sourceId, update.sourcePosition, update.targetId, update.targetPosition]
+          .every(value => value === undefined)) continue;
+        const previous = labels.get(update.elementId);
+        if (previous) {
+          previous.editedText ||= editedText;
+          previous.lastEdit = index;
+          continue;
+        }
+        const element = ctx.value.get(update.elementId);
+        if (!(element instanceof Y.Map) || element.get("type") !== "connector") continue;
+        const midpoint = connectorLabelMidpoint(ctx.value, blocks,
+          readConnectorEndpoint(element.get("source")), readConnectorEndpoint(element.get("target")));
+        labels.set(update.elementId, { element, midpoint, editedText, lastEdit: index });
+      }
       const updates = params.updates.map(update => updateSurfaceElementIn(ctx.value, blocks, update));
+      for (const { element, midpoint, editedText, lastEdit } of labels.values()) {
+        if (refreshConnectorLabel(ctx.value, blocks, element, midpoint, editedText)) {
+          updates[lastEdit].changed.push("labelXYWH");
+        }
+      }
       const changed = updates.filter(update => update.changed.length > 0).length;
       return { changed: changed > 0, result: { updated: changed, updates } };
     }, missingSurfaceMessage);
@@ -12031,7 +12451,7 @@ export function registerDocTools(
       if (canvasChildrenReachOwner(surfaceCtx?.value, blocks, params.childElementIds, params.blockId)) {
         throw new Error("Frame children would create a cycle.");
       }
-      const surfaceValueMap = surfaceCtx?.value ?? new Y.Map<any>();
+      const surfaceValueMap = surfaceCtx?.value;
       const ownedIds: string[] = [];
       const missing: string[] = [];
       const kids: Bound[] = [];
@@ -12151,7 +12571,7 @@ export function registerDocTools(
 
       if (params.x !== undefined || params.y !== undefined || params.width !== undefined || params.height !== undefined) {
         assertCanvasGeometry(params);
-        const prev = parseXywhString(block.get("prop:xywh")) ?? { x: 0, y: 0, width: 0, height: 0 };
+        const prev = canvasBoundsBeforeEdit(block, "prop:xywh", params, { x: 0, y: 0, width: 0, height: 0 });
         if (flavour === "affine:image") {
           // A page image can store its size in prop:width/height while xywh is
           // still zero or stale, so omitted dimensions fall back to the stored
@@ -12537,7 +12957,7 @@ export function registerDocTools(
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(socket, workspaceId, params.docId, Buffer.from(delta).toString("base64"));
       }
-      return text({ updated: true, blockId: params.blockId });
+      return text({ updated: changed, blockId: params.blockId });
     } finally {
       doc.destroy();
       socket.disconnect();
@@ -12578,9 +12998,9 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const doc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, params.docId);
       if (!snapshot.missing) {
         throw new Error(`Document '${params.docId}' not found or has no content.`);
@@ -12599,6 +13019,7 @@ export function registerDocTools(
         );
       }
 
+      writableTableLayout(block);
       const table = extractTableData(block);
       if (!table) {
         throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
@@ -12653,6 +13074,7 @@ export function registerDocTools(
         },
       });
     } finally {
+      doc.destroy();
       socket.disconnect();
     }
   };
@@ -12671,9 +13093,9 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const doc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, params.docId);
       if (!snapshot.missing) {
         throw new Error(`Document '${params.docId}' not found or has no content.`);
@@ -12692,6 +13114,7 @@ export function registerDocTools(
         );
       }
 
+      writableTableLayout(block);
       const table = extractTableData(block);
       if (!table) {
         throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
@@ -12743,6 +13166,7 @@ export function registerDocTools(
         },
       });
     } finally {
+      doc.destroy();
       socket.disconnect();
     }
   };
@@ -12768,9 +13192,9 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const doc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, params.docId);
       if (!snapshot.missing) {
         throw new Error(`Document '${params.docId}' not found or has no content.`);
@@ -12797,7 +13221,7 @@ export function registerDocTools(
         throw new Error(`Cannot move block '${params.blockId}' into or relative to its own descendant '${cyclicTarget}'.`);
       }
 
-      const fromParentId = resolveBlockParentId(blocks, params.blockId);
+      const fromParentId = blockMutationParent(blocks, params.blockId, descendants, true);
       const fromParent = fromParentId ? findBlockById(blocks, fromParentId) : null;
       const fromChildren = fromParent?.get("sys:children");
       const fromIndex = fromChildren instanceof Y.Array
@@ -12828,6 +13252,16 @@ export function registerDocTools(
         strict: true,
         type: moveType,
       });
+      // moveType covers placement rules only. Many non-text flavours use
+      // the paragraph fallback there but cannot serve as database rows.
+      if (target.parentBlock.get("sys:flavour") === "affine:database") {
+        if (flavour !== "affine:paragraph") throw new Error("Database rows must be paragraph blocks.");
+        const existing = target.parentBlock.get("prop:cells");
+        if (fromParentId !== target.parentId && existing instanceof Y.Map && existing.has(params.blockId)) {
+          throw new Error("Cannot move into a database with existing cells for the same row ID.");
+        }
+      }
+      if (fromParentId !== target.parentId) detachDatabaseRow(fromParent, params.blockId);
       target.children.insert(target.insertIndex, [params.blockId]);
       block.set("sys:parent", null);
       const pageImageSize = resolvePageImageSize({
@@ -12861,6 +13295,7 @@ export function registerDocTools(
         block: blockSnapshot(blocks, params.blockId),
       });
     } finally {
+      doc.destroy();
       socket.disconnect();
     }
   };
@@ -12882,9 +13317,9 @@ export function registerDocTools(
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
+    const doc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
-      const doc = new Y.Doc();
       const snapshot = await loadDoc(socket, workspaceId, params.docId);
       if (!snapshot.missing) {
         throw new Error(`Document '${params.docId}' not found or has no content.`);
@@ -12919,6 +13354,8 @@ export function registerDocTools(
       })) {
         throw new Error("Refusing to delete a block with a descendant reference to the page root.");
       }
+      const parentId = blockMutationParent(blocks, params.blockId, new Set(candidateIds), false);
+      detachDatabaseRow(parentId ? findBlockById(blocks, parentId) : null, params.blockId);
       const deletedBlocks = candidateIds
         .map(id => blockSnapshot(blocks, id))
         .filter((entry): entry is Record<string, unknown> => entry !== null);
@@ -12952,6 +13389,7 @@ export function registerDocTools(
         prunedConnectors,
       });
     } finally {
+      doc.destroy();
       socket.disconnect();
     }
   };
@@ -13142,7 +13580,7 @@ export function registerDocTools(
           const serialized = serializeSurfaceElement(String(elId), val);
           surfaceElements.push(serialized);
           const t = serialized.type as SurfaceElementType | undefined;
-          if (t && t in counts) counts[t]++;
+          if (t && Object.hasOwn(counts, t)) counts[t]++;
         }
       }
       const sortedSurfaceElements = sortByFractionalIndex(surfaceElements);
@@ -13163,6 +13601,8 @@ export function registerDocTools(
       const sortedEdgelessBlocks = sortByFractionalIndex(edgelessBlocks);
       for (const eb of sortedEdgelessBlocks) include(eb.bounds);
       for (const se of sortedSurfaceElements) include(se.bounds);
+      const width = maxX - minX;
+      const height = maxY - minY;
 
       return text({
         docId: params.docId,
@@ -13171,8 +13611,8 @@ export function registerDocTools(
         edgelessBlocks: sortedEdgelessBlocks,
         surfaceElements: params.compact ? sortedSurfaceElements.map(compactSurfaceElement) : sortedSurfaceElements,
         elementCounts: counts,
-        bounds: hasAny
-          ? { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY }
+        bounds: hasAny && Number.isFinite(width) && Number.isFinite(height)
+          ? { minX, minY, maxX, maxY, width, height }
           : null,
       });
     } finally {
@@ -13329,7 +13769,7 @@ export function registerDocTools(
     {
       title: "Update Surface Element",
       description:
-        "Partially update a surface element by id. x/y/width/height merge with the element's current xywh (move without resizing, or vice versa). text/label/title replace their Y.Text wholesale. Fields that don't apply to the element's type are reported in the response 'ignored' list.",
+        "Partially update a surface element by id. x/y/width/height merge with the current bounds. A connector position update keeps its bound element. Pass an empty sourceId or targetId with an absolute position to unbind that endpoint. text/label/title replace their Y.Text. Inapplicable fields appear in the ignored list.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID"),
@@ -13491,7 +13931,7 @@ export function registerDocTools(
     {
       title: "Move Block",
       description:
-        "Move an existing block without changing its id. Reuses append_block placement semantics and rejects document-root moves and cycles. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
+        "Move an existing block without changing its id. Reuses append_block placement semantics and rejects document-root moves, cycles and shared subtrees. Rows with stored cells can only move within their own database. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
       inputSchema: {
         return: ReturnMode,
         workspaceId: WorkspaceId.optional(),
@@ -13513,7 +13953,7 @@ export function registerDocTools(
     {
       title: "Delete Block",
       description:
-        "Delete a block by id and return snapshots of the removed content. Removes descendants and unlinks from the parent's sys:children by default; set deleteChildren=false to keep descendants orphaned (for re-parenting), or pruneConnectors=true to also drop surface connectors referencing any deleted id. Refuses affine:page — use delete_doc for whole docs. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
+        "Delete a block by id and return snapshots of the removed content. Removes descendants and unlinks from the parent's sys:children by default; set deleteChildren=false to keep descendants orphaned (for re-parenting), or pruneConnectors=true to also drop surface connectors referencing any deleted id. Protects page and surface roots and shared subtrees. Use delete_database_row for rows with stored cells. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
       inputSchema: {
         return: ReturnMode,
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),

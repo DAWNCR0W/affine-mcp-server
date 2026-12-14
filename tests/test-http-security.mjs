@@ -397,12 +397,55 @@ async function testBearerTokenPolicy() {
   }
 }
 
+async function testExactReadinessEndpoint() {
+  const cookie = "synthetic-session=readiness";
+  const visits = [];
+  let redirect = true;
+  const upstream = createServer((request, response) => {
+    request.resume();
+    visits.push({ path: request.url, cookie: request.headers.cookie });
+    if (redirect && request.url === "/graphql") {
+      response.writeHead(307, { Location: "/another" }).end();
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ data: { __typename: "Query" } }));
+  });
+  await new Promise((resolve, reject) => {
+    upstream.once("error", reject);
+    upstream.listen(0, "127.0.0.1", resolve);
+  });
+  let server;
+  try {
+    server = await startHealthyServer({
+      AFFINE_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
+      AFFINE_COOKIE: cookie,
+      AFFINE_API_TOKEN: "",
+    });
+    const rejected = await fetch(`${server.baseUrl}/readyz`);
+    assertEqual(rejected.status, 503, "readiness must reject redirected GraphQL endpoints");
+    assertEqual((await readJson(rejected)).component, "affine-graphql", "redirect readiness component");
+    assertEqual(visits.length, 1, "readiness must not forward credentials through a redirect");
+    redirect = false;
+    const accepted = await fetch(`${server.baseUrl}/readyz`);
+    assertEqual(accepted.status, 200, "readiness may use the configured upstream cookie");
+    assertEqual((await readJson(accepted)).status, "ok", "upstream readiness status");
+    assert(visits.every(visit => visit.path === "/graphql" && visit.cookie === cookie),
+      "probe uses the configured session cookie only on the exact endpoint");
+  } finally {
+    await server?.close();
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  }
+}
+
 async function main() {
   assert(existsSync(SERVER_PATH), "dist/index.js is missing; run npm run build first");
   testQueryTokenShapeRejection();
   await testNetworkPolicyHelpers();
   await testRemoteBindPolicy();
   await testBearerTokenPolicy();
+  await testExactReadinessEndpoint();
   console.log("HTTP security regression tests passed.");
 }
 

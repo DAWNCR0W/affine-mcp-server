@@ -3,6 +3,7 @@ import { testTempPath } from './require-destructive-test-safety.mjs';
 
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -48,6 +49,57 @@ transport.stderr?.on('data', chunk => { diagnostics += chunk; });
 const textOf = result => result.content.filter(item => item.type === 'text').map(item => item.text).join('\n');
 const call = (name, args = {}) => client.callTool({ name, arguments: args }, undefined, { timeout: 10_000 });
 const ceilingMessage = /maximum of 20000 elements/;
+
+async function checkEveryTool() {
+  const manifest = JSON.parse(readFileSync(path.join(projectDir, 'tool-manifest.json'), 'utf8')).tools;
+  for (const profile of ['full', 'read_only']) {
+    const probe = new Client({ name: 'input-boundary-matrix', version: '1.0.0' });
+    const connection = new StdioClientTransport({
+      command: process.execPath, cwd: projectDir, args: ['dist/index.js'], stderr: 'pipe',
+      env: {
+        XDG_CONFIG_HOME: testTempPath('tool-boundary-' + profile),
+        AFFINE_BASE_URL: `http://127.0.0.1:${backend.address().port}`,
+        AFFINE_WORKSPACE_ID: 'fixture', AFFINE_MCP_MODE: 'hybrid', AFFINE_TOOL_PROFILE: profile,
+        AFFINE_NATIVE_MCP_TOKEN: 'aff_mcp_v1.fixture.boundary', AFFINE_API_TOKEN: 'fixture.boundary',
+      },
+    });
+    connection.stderr?.on('data', chunk => { diagnostics += chunk; });
+    const invoke = (name, args = {}) => probe.callTool({ name, arguments: args }, undefined, { timeout: 5000 });
+    try {
+      await probe.connect(connection);
+      const { tools } = await probe.listTools();
+      const visible = new Set(tools.map(tool => tool.name));
+      if (profile === 'full') {
+        assert.deepEqual([...visible].sort(), [...manifest].sort());
+        const oversized = { unused: Array(20_000).fill(null) };
+        let required = 0;
+        for (const tool of tools) {
+          const result = await invoke(tool.name, oversized);
+          assert.equal(result.isError, true, tool.name);
+          assert.match(textOf(result), ceilingMessage, tool.name);
+          if (tool.inputSchema.required?.length) {
+            assert.equal((await invoke(tool.name)).isError, true, tool.name);
+            required++;
+          }
+        }
+        console.log(`Checked oversized input for ${tools.length} tools and omitted arguments for ${required}.`);
+      } else {
+        const hidden = manifest.filter(name => !visible.has(name));
+        assert.ok(hidden.includes('delete_doc'));
+        for (const name of hidden) {
+          const result = await invoke(name).catch(error => ({ isError: true, content: [{ type: 'text', text: error.message }] }));
+          assert.equal(result.isError, true, name);
+          assert.match(textOf(result), /unknown tool|not found|not available|disabled|access_denied/i, name);
+        }
+        console.log(`Checked direct calls to ${hidden.length} hidden tools in read_only.`);
+      }
+      assert.ok(!(await invoke('get_capabilities')).isError);
+      assert.equal(backendRequests, 0);
+    } finally {
+      await probe.close();
+    }
+  }
+}
 
 try {
   // Launch the actual production entrypoint/buildServer. A separate dummy
@@ -115,6 +167,7 @@ try {
     assert.doesNotMatch(textOf(result), ceilingMessage, `${name}: ordinary large requests must remain usable`);
   }
 
+  await checkEveryTool();
   const recovered = await call('get_capabilities');
   assert.ok(!recovered.isError, 'the same production client must remain usable after rejected calls');
   await client.ping();

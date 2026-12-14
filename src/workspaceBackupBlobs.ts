@@ -3,15 +3,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { openWorkspaceBlob, uploadWorkspaceBlobBuffer } from "./tools/blobStorage.js";
-import { cancelResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
+import { cancelResponseBody, consumeLimitedResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
-import { normalizeBlockUrl } from "./urlSafety.js";
+import { normalizeBlobSourceId, normalizeBlockUrl } from "./urlSafety.js";
 
 export const MAX_BACKUP_BLOBS = 256;
 const MAX_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_BACKUP_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_BLOB_PHASE_MS = 90_000;
 const MAX_BLOB_REQUEST_MS = 25_000;
+// Bound storage lookups separately from the size of the current document.
+const MAX_SNAPSHOT_BLOB_READS = 256;
 const MIME_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const HEX_SHA256 = /^[a-f0-9]{64}$/;
 const BLOB_URI_PREFIX = "affine://blob/";
@@ -66,16 +68,32 @@ function keyFrom(value: unknown): string {
   return value;
 }
 
-export function backupBlobKeyFromUri(uri: string): string {
+function blobKeyFromUri(uri: string): string {
   try {
     const canonical = normalizeBlockUrl(uri.trim(), "bookmark");
     if (canonical.startsWith(BLOB_URI_PREFIX)) {
-      return keyFrom(decodeURIComponent(canonical.slice(BLOB_URI_PREFIX.length)));
+      return decodeURIComponent(canonical.slice(BLOB_URI_PREFIX.length));
     }
   } catch {
     // Reject invalid internal URL forms without exposing the original value.
   }
   return invalidBlob("Backup contains an invalid AFFiNE blob URI.");
+}
+
+export function backupBlobKeyFromUri(uri: string): string {
+  return keyFrom(blobKeyFromUri(uri));
+}
+
+function snapshotBlobKey(value: unknown): string {
+  if (typeof value === "string") {
+    try {
+      const key = normalizeBlobSourceId(value);
+      if (key) return key;
+    } catch {
+      // Use the snapshot-specific error below.
+    }
+  }
+  throw new ToolFailure("This document has an invalid attachment key.", "document_snapshot_unsupported");
 }
 
 function recordValue(record: unknown, key: string): unknown {
@@ -133,17 +151,16 @@ function collectDatabaseBlobs(
   }
 }
 
-/** Collect references only from an already validated native AFFiNE document. */
-export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
+function collectNativeBlobKeys(doc: Y.Doc, mode: "backup" | "snapshot"): string[] {
   const keys = new Set<string>();
   let valuesRemaining = 100_000;
   function add(value: unknown) {
-    keys.add(keyFrom(value));
-    if (keys.size > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
+    keys.add(mode === "backup" ? keyFrom(value) : snapshotBlobKey(value));
+    if (mode === "backup" && keys.size > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
   }
   function inspectLink(value: unknown) {
     if (typeof value === "string" && /^affine:\/\/blob(?:[/.]|$)/i.test(value.trim())) {
-      add(backupBlobKeyFromUri(value));
+      add(blobKeyFromUri(value));
     }
   }
   function inspect(value: unknown, depth: number, field?: string): void {
@@ -181,6 +198,11 @@ export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
   return [...keys].sort();
 }
 
+/** Collect portable archive references from an already validated AFFiNE document. */
+export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
+  return collectNativeBlobKeys(doc, "backup");
+}
+
 function blobBudget(value: number): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_BACKUP_BLOB_BYTES) {
     invalidBlob("Backup blob byte budget is outside the supported range.");
@@ -196,6 +218,7 @@ function decodeBackupBlobs(input: unknown, budgetBytes: number): Array<{ blob: B
   let remaining = blobBudget(budgetBytes);
   if (!Array.isArray(input) || input.length > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
   const seen = new Set<string>();
+  const mediaTypeByDigest = new Map<string, string>();
   return input.map(entry => {
     if (!entry || typeof entry !== "object") invalidBlob("Backup has invalid blob metadata.");
     const blob = entry as BackupBlob;
@@ -214,6 +237,11 @@ function decodeBackupBlobs(input: unknown, budgetBytes: number): Array<{ blob: B
     if (bytes.length !== blob.sizeBytes || bytes.toString("base64") !== blob.bytes || digest(bytes) !== blob.sha256) {
       invalidBlob("Backup blob failed byte integrity verification.");
     }
+    const knownMediaType = mediaTypeByDigest.get(blob.sha256);
+    if (knownMediaType !== undefined && knownMediaType !== blob.mimeType) {
+      invalidBlob("Backup blobs with identical bytes must use the same media type because they share one restored key.");
+    }
+    mediaTypeByDigest.set(blob.sha256, blob.mimeType);
     remaining -= bytes.length;
     return { blob, bytes };
   });
@@ -239,7 +267,9 @@ async function readBackupBlob(
     const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
     try {
       if (response.status === 404) return null;
-      if (response.status !== 200) throw new ToolFailure(`Backup blob download returned HTTP ${response.status}.`, "backup_blob_read_failed");
+      if (response.status !== 200 || response.headers.has("content-range")) {
+        throw new ToolFailure(`Backup requires a complete blob response. Received HTTP ${response.status}.`, "backup_blob_read_failed");
+      }
       const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       const mimeType = mediaType && mediaType.length <= 255 && MIME_TYPE.test(mediaType)
         ? mediaType
@@ -324,6 +354,51 @@ function assertMatchingBlob(result: Awaited<ReturnType<typeof readBackupBlob>>, 
 
 function requiresDocument(error: unknown): boolean {
   return error instanceof ToolFailure && error.code === "blob_source_required";
+}
+
+/** Verify blobs that a document revert would reference again without uploading anything. */
+export async function assertRevertBlobsAvailable(
+  gql: GraphQLClient, workspaceId: string, docId: string, source: Y.Doc, current: Y.Doc,
+): Promise<void> {
+  const wanted = collectNativeBlobKeys(source, "snapshot");
+  if (!wanted.length) return;
+  const currentKeys = new Set(collectNativeBlobKeys(current, "snapshot"));
+  const introduced = wanted.filter(key => !currentKeys.has(key));
+  if (introduced.length > MAX_SNAPSHOT_BLOB_READS) {
+    throw new ToolFailure(
+      `This snapshot would reintroduce more than ${MAX_SNAPSHOT_BLOB_READS} attachments that require verification.`,
+      "document_snapshot_blob_verification_limit",
+    );
+  }
+  const signal = AbortSignal.timeout(MAX_BLOB_REQUEST_MS);
+  for (const key of introduced) {
+    try {
+      if (key === "." || key === "..") throw new Error("Invalid blob storage path.");
+      const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
+      try {
+        const declaredLength = response.headers.get("content-length");
+        if (response.status === 200 && !response.headers.has("content-range") &&
+            (declaredLength === null || /^\d+$/.test(declaredLength))) {
+          const receivedLength = await consumeLimitedResponseBody(
+            response, Number.MAX_SAFE_INTEGER, "Snapshot attachment", () => {},
+          );
+          const matchesLength = declaredLength === null || Number(declaredLength) === receivedLength;
+          signal.throwIfAborted();
+          if (matchesLength) continue;
+        }
+      } finally {
+        cancelResponseBody(response);
+      }
+    } catch {
+      // Source-scoped AFFiNE may be unable to verify a blob once every current
+      // document reference is removed. Do not recreate a broken attachment.
+    }
+    throw new ToolFailure(
+      "AFFiNE could not verify an attachment referenced by this snapshot. The revert was not applied.",
+      "document_snapshot_blob_unavailable",
+      "Restore the file in AFFiNE or use a workspace backup that includes the attachment bytes.",
+    );
+  }
 }
 
 export async function restoreBackupBlobs(

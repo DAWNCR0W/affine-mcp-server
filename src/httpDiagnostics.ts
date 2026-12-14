@@ -20,12 +20,14 @@ async function probeAffineGraphql(config: ServerConfig): Promise<void> {
     headers["x-affine-version"] = AFFINE_CLIENT_VERSION;
   }
   if (config.apiToken) headers.Authorization = `Bearer ${config.apiToken}`;
+  else if (config.cookie) headers.Cookie = config.cookie;
 
   const { response, body } = await fetchResponseBody(
     signal => fetch(config.graphqlEndpoint, {
       method: "POST",
       headers,
       body: JSON.stringify({ query: "query AffineMcpReadiness { __typename }" }),
+      redirect: "manual",
       signal,
     }),
     { label: "AFFiNE GraphQL readiness", timeoutMs: READINESS_TIMEOUT_MS },
@@ -33,17 +35,19 @@ async function probeAffineGraphql(config: ServerConfig): Promise<void> {
   if (!response.ok) {
     throw new Error(`AFFiNE GraphQL returned HTTP ${response.status}.`);
   }
-  const payload = JSON.parse(body) as {
+  let payload: {
     data?: { __typename?: unknown };
     errors?: Array<{ message?: unknown }>;
-  };
-  if (payload.errors?.length) {
-    const message = payload.errors
-      .map((error) => typeof error.message === "string" ? error.message : "Unknown GraphQL error")
-      .join("; ");
-    throw new Error(`AFFiNE GraphQL readiness query failed: ${message}`);
+  } | null;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    throw new Error("AFFiNE GraphQL returned invalid JSON.");
   }
-  if (typeof payload.data?.__typename !== "string") {
+  if (payload?.errors?.length) {
+    throw new Error("AFFiNE GraphQL readiness query returned errors.");
+  }
+  if (typeof payload?.data?.__typename !== "string") {
     throw new Error("AFFiNE GraphQL returned an unexpected readiness response.");
   }
 }

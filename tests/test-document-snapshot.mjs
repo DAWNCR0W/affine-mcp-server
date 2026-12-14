@@ -98,3 +98,53 @@ test("unsupported native states fail before staging any update", () => {
   assert.throws(() => decodeDocumentSnapshotBase64("Aw"), { code: "document_snapshot_unsupported" });
   doc.destroy();
 });
+
+test("snapshot capture rejects dangling or cyclic trees and multiply placed children", () => {
+  const snapshotCode = { code: "document_snapshot_unsupported" };
+  const cases = [
+    doc => doc.getMap("blocks").get("page").get("sys:children").push(["missing"]),
+    doc => doc.getMap("blocks").get("paragraph").set("sys:children", Y.Array.from(["page"])),
+    doc => doc.getMap("blocks").get("paragraph").set("sys:children", Y.Array.from(["image"])),
+    doc => {
+      const blocks = doc.getMap("blocks");
+      const orphan = makeBlock("orphan", "affine:paragraph");
+      orphan.set("sys:children", Y.Array.from(["orphan"]));
+      blocks.set("orphan", orphan);
+    },
+  ];
+  for (const arrange of cases) {
+    const doc = fixture();
+    try {
+      arrange(doc);
+      assert.throws(() => loadSnapshotDocument(Y.encodeStateAsUpdate(doc)), snapshotCode);
+    } finally {
+      doc.destroy();
+    }
+  }
+});
+
+test("a valid page edit beyond 64 parent-child edges can still be reverted", () => {
+  const doc = new Y.Doc();
+  const blocks = doc.getMap("blocks");
+  blocks.set("page", makeBlock("page", "affine:page"));
+  let parent = blocks.get("page");
+  const append = id => {
+    const child = makeBlock(id, "affine:paragraph");
+    parent.set("sys:children", Y.Array.from([id]));
+    blocks.set(id, child);
+    parent = child;
+  };
+  for (let index = 1; index <= 64; index++) append(`node-${index}`);
+  const source = loadSnapshotDocument(Y.encodeStateAsUpdate(doc));
+  append("node-65");
+  const current = loadSnapshotDocument(Y.encodeStateAsUpdate(doc));
+  try {
+    const delta = stageNativeSnapshotRevert(current, source);
+    assert.ok(delta);
+    Y.applyUpdate(doc, delta);
+    assert.equal(blocks.has("node-65"), false);
+    assertNativeSnapshotContent(doc, source);
+  } finally {
+    for (const instance of [doc, source, current]) instance.destroy();
+  }
+});

@@ -283,11 +283,35 @@ export function registerPropertyTools(
     socket: any,
     workspaceId: string,
     guid: string,
-    doc: Y.Doc,
-    pendingUpdate: DocUpdateCapture
+    pendingUpdate: DocUpdateCapture,
+    confirm: (observed: Y.Doc) => boolean,
+    failure: ToolFailure,
   ) {
     const delta = pendingUpdate.finish();
-    await pushDocUpdate(socket, workspaceId, guid, Buffer.from(delta).toString("base64"));
+    try {
+      await pushDocUpdate(socket, workspaceId, guid, Buffer.from(delta).toString("base64"));
+    } catch {
+      // Reconcile the intended state after an uncertain ACK without replaying the update.
+    }
+    let observed: Y.Doc | undefined;
+    try {
+      const snapshot = await loadSubdoc(socket, workspaceId, guid);
+      observed = snapshot.doc;
+      if (snapshot.existed && confirm(observed)) return;
+    } catch {
+      // An unavailable read cannot confirm the write.
+    } finally {
+      observed?.destroy();
+    }
+    throw failure;
+  }
+
+  function propertyWriteFailure(entityId: string) {
+    return new ToolFailure(
+      "The document property write could not be verified.",
+      "doc_property_write_unconfirmed",
+      `Inspect the property or document ${entityId} in AFFiNE before retrying.`,
+    );
   }
 
   /** Throw if the workspace root or the docId is not found in workspace metadata. */
@@ -356,32 +380,17 @@ export function registerPropertyTools(
           if (record.get("journal") !== date) record.set("journal", date);
         }
       });
-      try {
-        await pushSubdoc(socket, workspaceId, guid, propsDoc, loaded.pendingUpdate);
-      } catch (writeError) {
-        let confirmedDoc: Y.Doc | undefined;
-        let confirmed = false;
-        try {
-          confirmedDoc = (await loadSubdoc(socket, workspaceId, guid)).doc;
-          if (confirmedDoc.share.has(parsed.docId)) {
-            const confirmedRecord = confirmedDoc.getMap(parsed.docId);
-            confirmed = confirmedRecord.get(DELETED_FLAG) !== true
-              && confirmedRecord.get("id") === (date === null ? existingId : parsed.docId)
-              && (date === null ? !confirmedRecord.has("journal") : confirmedRecord.get("journal") === date);
-          }
-        } catch {
-          // An unreadable snapshot cannot confirm a potentially persisted write.
-        } finally {
-          confirmedDoc?.destroy();
-        }
-        if (!confirmed) {
-          throw new ToolFailure(
-            `Document journal write could not be confirmed: ${writeError instanceof Error ? writeError.message : String(writeError)}`,
-            "doc_journal_write_failed",
-            `Inspect document ${parsed.docId} in AFFiNE before retrying; the failed write may have persisted.`,
-          );
-        }
-      }
+      await pushSubdoc(socket, workspaceId, guid, loaded.pendingUpdate, confirmedDoc => {
+        if (!confirmedDoc.share.has(parsed.docId)) return false;
+        const confirmed = confirmedDoc.getMap(parsed.docId);
+        return confirmed.get(DELETED_FLAG) !== true
+          && confirmed.get("id") === (date === null ? existingId : parsed.docId)
+          && (date === null ? !confirmed.has("journal") : confirmed.get("journal") === date);
+      }, new ToolFailure(
+        "Document journal write could not be confirmed.",
+        "doc_journal_write_failed",
+        `Inspect document ${parsed.docId} in AFFiNE before retrying; the write may have persisted.`,
+      ));
       return text({ workspaceId, docId: parsed.docId, date, updated });
     } finally {
       propsDoc?.destroy();
@@ -475,9 +484,11 @@ export function registerPropertyTools(
 
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      infoDoc = doc;
       const defs = readPropertyDefinitions(doc);
 
       const id = generatePropertyId();
@@ -490,7 +501,11 @@ export function registerPropertyTools(
       record.set("index", index);
       if (parsed.icon) record.set("icon", parsed.icon);
 
-      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), doc, pendingUpdate);
+      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), pendingUpdate, observed => {
+        return readPropertyDefinitions(observed).some(def =>
+          def.id === id && def.name === name && def.type === parsed.type && def.index === index
+          && def.icon === (parsed.icon || null));
+      }, propertyWriteFailure(id));
 
       return text({
         workspaceId,
@@ -501,6 +516,7 @@ export function registerPropertyTools(
         created: true,
       });
     } finally {
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -531,9 +547,11 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let infoDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      infoDoc = doc;
       const defs = readPropertyDefinitions(doc);
       const def = resolveDefinition(defs, parsed.property);
       if (!def) {
@@ -543,10 +561,12 @@ export function registerPropertyTools(
       const record = doc.getMap(def.key);
       record.set("isDeleted", true);
 
-      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), doc, pendingUpdate);
+      await pushSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId), pendingUpdate, observed =>
+        observed.share.has(def.key) && observed.getMap(def.key).get("isDeleted") === true, propertyWriteFailure(def.id));
 
       return text({ workspaceId, propertyId: def.id, name: def.name, deleted: true });
     } finally {
+      infoDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -577,11 +597,14 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let definitionsDoc: Y.Doc | undefined;
+    let propertyDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      definitionsDoc = infoDoc;
       const defs = readPropertyDefinitions(infoDoc);
       const def = resolveDefinition(defs, parsed.property);
       if (!def) {
@@ -597,13 +620,20 @@ export function registerPropertyTools(
       const encoded = encodeValue(def.type as SupportedType, parsed.value);
 
       const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      propertyDoc = doc;
       const record = doc.getMap(parsed.docId);
-      if (existingPropertyRecordId(record, parsed.docId) !== parsed.docId) {
-        record.set("id", parsed.docId); // ORM keyField, required by find/observe
+      const key = CUSTOM_PREFIX + def.id;
+      const existingId = existingPropertyRecordId(record, parsed.docId);
+      const updated = existingId !== parsed.docId || record.get(key) !== encoded;
+      if (updated) {
+        if (existingId !== parsed.docId) record.set("id", parsed.docId);
+        if (record.get(key) !== encoded) record.set(key, encoded);
+        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), pendingUpdate, observed => {
+          if (!observed.share.has(parsed.docId)) return false;
+          const candidate = observed.getMap(parsed.docId);
+          return existingPropertyRecordId(candidate, parsed.docId) === parsed.docId && candidate.get(key) === encoded;
+        }, propertyWriteFailure(parsed.docId));
       }
-      record.set(CUSTOM_PREFIX + def.id, encoded);
-
-      await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), doc, pendingUpdate);
 
       return text({
         workspaceId,
@@ -613,9 +643,11 @@ export function registerPropertyTools(
         type: def.type,
         value: decodeValue(def.type, encoded),
         stored: encoded,
-        updated: true,
+        updated,
       });
     } finally {
+      propertyDoc?.destroy();
+      definitionsDoc?.destroy();
       socket.disconnect();
     }
   };
@@ -649,33 +681,44 @@ export function registerPropertyTools(
     const workspaceId = requireWorkspaceId(parsed.workspaceId);
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    let definitionsDoc: Y.Doc | undefined;
+    let propertyDoc: Y.Doc | undefined;
     try {
       await joinWorkspace(socket, workspaceId);
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       const { doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId));
+      definitionsDoc = infoDoc;
       const defs = readPropertyDefinitions(infoDoc);
       const def = resolveDefinition(defs, parsed.property);
       // Allow clearing by raw id even if the definition was already deleted.
       const propertyId = def?.id ?? parsed.property;
 
       const { doc, pendingUpdate } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId));
+      propertyDoc = doc;
       let cleared = false;
+      const key = CUSTOM_PREFIX + propertyId;
       if (doc.share.has(parsed.docId)) {
         const record = doc.getMap(parsed.docId);
         existingPropertyRecordId(record, parsed.docId);
-        const key = CUSTOM_PREFIX + propertyId;
         if (record.has(key)) {
           record.delete(key);
           cleared = true;
         }
       }
       if (cleared) {
-        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), doc, pendingUpdate);
+        await pushSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), pendingUpdate, observed => {
+          if (!observed.share.has(parsed.docId)) return true;
+          const candidate = observed.getMap(parsed.docId);
+          existingPropertyRecordId(candidate, parsed.docId);
+          return !candidate.has(key);
+        }, propertyWriteFailure(parsed.docId));
       }
 
       return text({ workspaceId, docId: parsed.docId, propertyId, cleared });
     } finally {
+      propertyDoc?.destroy();
+      definitionsDoc?.destroy();
       socket.disconnect();
     }
   };

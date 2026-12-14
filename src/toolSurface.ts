@@ -611,7 +611,7 @@ export function createEffectiveToolFilter(config: ServerConfig, env: NodeJS.Proc
     ...env, AFFINE_TOOL_PROFILE: env.AFFINE_TOOL_PROFILE?.trim() || config.toolProfile,
   });
   const filter = createToolFilter(environment);
-  const accessPolicy = createAccessPolicy(env, config.defaultWorkspaceId);
+  const accessPolicy = createAccessPolicy(env, config.defaultWorkspaceId, config.baseUrl);
   function isEnabled(name: string) {
     if (!filter.isEnabled(name) || !accessPolicy.isVisible(name)) return false;
     const native = TOOL_GROUPS[name as ToolName].includes("native");

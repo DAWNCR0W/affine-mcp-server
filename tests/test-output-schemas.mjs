@@ -65,6 +65,9 @@ assert.equal(propertySchema.safeParse({ ...propertyListing, legacy: { definition
 assert.equal(propertySchema.safeParse({ ...propertyListing, legacy: [] }).success, false);
 
 const readDocSchema = toolOutputSchemaFor("read_doc");
+const operationStatusSchema = toolOutputSchemaFor("get_operation_status");
+assert.equal(operationStatusSchema.safeParse({ operationId: "fixture", state: "not_applied" }).success, true);
+assert.equal(operationStatusSchema.safeParse({ operationId: "fixture", state: "invented" }).success, false);
 const readDocOutput = { docId: "doc-1", exists: true, revision: "rev-1", totalBlockCount: 0 };
 assert.equal(readDocSchema.safeParse(readDocOutput).success, true);
 assert.equal(readDocSchema.safeParse({ ...readDocOutput, missingBlockIds: ["block-1"] }).success, true);
@@ -135,7 +138,7 @@ const representativeError = {
   retryable: false,
   recoveryGuidance: "Inspect the error and follow the suggested recovery action.",
   details: { attempt: 1 },
-  operation: "test",
+  extraFixtureField: "test",
 };
 assert.equal(TOOLS_WITH_ERROR_OUTPUT.length, ALL_TOOLS.length, "every canonical tool must support the shared error envelope");
 for (const name of TOOLS_WITH_ERROR_OUTPUT) {

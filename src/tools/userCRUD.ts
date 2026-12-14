@@ -28,7 +28,7 @@ export function registerUserCRUDTools(server: McpServer, gql: GraphQLClient) {
       if (avatarUrl !== undefined) input.avatarUrl = avatarUrl;
       
       const data = await gql.request<{ updateProfile: { id: string } | null }>(mutation, { input });
-      if (!data.updateProfile?.id) {
+      if (typeof data?.updateProfile?.id !== "string" || !data.updateProfile.id.trim()) {
         return toolError("AFFiNE did not confirm the profile update.", { code: "profile_update_failed" });
       }
       return text(data.updateProfile);
@@ -73,7 +73,7 @@ export function registerUserCRUDTools(server: McpServer, gql: GraphQLClient) {
         input
       });
 
-      if (!data.updateSettings) {
+      if (data?.updateSettings !== true) {
         return toolError("AFFiNE did not confirm the settings update.", {
           code: "settings_update_failed",
         });

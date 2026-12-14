@@ -132,10 +132,6 @@ if (!nativeOnly && config.authMode === "oauth" && !authSession.hasConfiguredAuth
 config.email = undefined;
 config.password = undefined;
 
-if (!nativeOnly && loginMode === "async" && authSession.requiresLogin) {
-  authSession.start();
-}
-
 // Startup diagnostics (visible in Claude Code MCP server logs via stderr)
 console.error(`[affine-mcp] Config: ${CONFIG_FILE} (${existsSync(CONFIG_FILE) ? 'found' : 'missing'})`);
 console.error(`[affine-mcp] Endpoint: ${config.graphqlEndpoint}`);
@@ -320,6 +316,11 @@ async function start() {
     };
     process.stdin.once("end", closeOnInputEnd);
     process.stdin.once("close", closeOnInputEnd);
+  }
+
+  // Warm up only after transport validation and startup have succeeded.
+  if (!nativeOnly && loginMode === "async" && authSession.requiresLogin) {
+    authSession.start();
   }
 }
 

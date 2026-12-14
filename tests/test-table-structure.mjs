@@ -1,5 +1,6 @@
 import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
+import { observeToolInvocation } from "./support/observe-tool-invocations.mjs";
 import * as Y from "yjs";
 import { WebSocketServer } from "ws";
 import { z } from "zod/v3";
@@ -68,6 +69,7 @@ async function call(name, args) {
   const result = await invoke(name, args);
   assert.ok(!result.isError, JSON.stringify(result.structuredContent));
   assert.ok(toolOutputSchemaFor(name).safeParse(result.structuredContent).success, name);
+  observeToolInvocation(name, result);
   return result.structuredContent;
 }
 async function unchanged(action) {
@@ -229,6 +231,21 @@ try {
   await call("update_table_column_widths", { blockId: flatId, widths: [300] });
   assert.deepEqual((await readFlat()).tableData, [["Edited flat heading"]]);
   assert.deepEqual((await readFlat()).tableColumnWidths, [300]);
+  await rejects("add_table_rows", { blockId, rows: Array.from({ length: 1667 }, () => ["", "", ""]) }, /at most 5000 new cells/);
+  flatTable.get("prop:cells").set("header:column", { text: "other heading" });
+  for (const [name, args] of [
+    ["delete_table_row", { index: 0 }], ["insert_table_column", {}], ["add_table_rows", {}],
+    ["delete_table_column", { index: 0 }], ["update_table_cell", { row: 0, column: 0, text: "bad" }],
+    ["update_table_column_widths", { widths: [400] }],
+  ]) await rejects(name, { ...args, blockId: flatId }, /mixes flat and nested/);
+  assert.equal(flatTable.get("prop:cells.header:column.text").toString(), "Edited flat heading");
+  assert.equal(flatTable.get("prop:cells").get("header:column").text, "other heading");
+  flatTable.get("prop:cells").clear();
+  flatTable.set("prop:rows.alias.order", "a0");
+  await rejects("delete_table_row", { blockId: flatId, index: 1 }, /duplicate order keys/);
+  flatTable.delete("prop:rows.alias.order");
+  flatTable.set("prop:rows.header:alias.order", "a1");
+  await rejects("delete_table_row", { blockId: flatId, index: 0 }, /Invalid table row or column ID/);
   console.log("PASS: native table mutations, rich text, widths, revisions, larger tables and header-only tables");
 } finally {
   for (const socket of wss.clients) socket.terminate();

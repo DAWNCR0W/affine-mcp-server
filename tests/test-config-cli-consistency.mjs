@@ -11,6 +11,7 @@ const ROOT = path.resolve(__dirname, "..");
 const DIST_ENTRY = path.join(ROOT, "dist", "index.js");
 const TEMP_ROOT = path.join(os.tmpdir(), `affine-mcp-config-consistency-${process.pid}`);
 const { wsUrlFromGraphQLEndpoint } = await import("../dist/ws.js");
+const spacedFixturePassword = "  example-login-password  ";
 
 function expect(condition, message) {
   if (!condition) throw new Error(message);
@@ -138,6 +139,7 @@ const upstream = createServer(async (request, response) => {
     signInRequests.push({
       email: body.email || null,
       passwordProvided: typeof body.password === "string" && body.password.length > 0,
+      passwordMatchesSpacedFixture: body.password === spacedFixturePassword,
       authorization: request.headers.authorization || null,
       cookie: request.headers.cookie || null,
       tenant: request.headers["x-tenant"] || null,
@@ -232,6 +234,7 @@ try {
   const staleSavedAuthHome = path.join(TEMP_ROOT, "stale-saved-auth");
   writeConfig(staleSavedAuthHome, {
     AFFINE_BASE_URL: baseUrl,
+    AFFINE_GRAPHQL_PATH: "/custom/graphql",
     AFFINE_API_TOKEN: "example-stale-saved-token",
     AFFINE_COOKIE: "affine_session=stale-saved-cookie",
     AFFINE_EMAIL: "saved@example.test",
@@ -242,6 +245,78 @@ try {
       "X-Tenant": "saved-tenant",
     }),
   });
+  const changedEndpoint = cleanEnvironment({
+    XDG_CONFIG_HOME: staleSavedAuthHome,
+    AFFINE_BASE_URL: "https://another-affine.example.test",
+  });
+  const changedConfig = await runNode([DIST_ENTRY, "show-config", "--json"], changedEndpoint);
+  expect(changedConfig.code === 0, changedConfig.stderr);
+  const changedSummary = JSON.parse(changedConfig.stdout);
+  expect(changedSummary.authKind === "none", "saved credentials followed a changed base URL");
+  expect(changedSummary.graphqlPath === "/graphql", "the old GraphQL path followed a changed base URL");
+  expect(changedSummary.sources.graphqlPath === "default", "show-config still attributed the default path to the inactive config");
+  expect(!changedSummary.additionalHeadersConfigured, "saved custom headers followed a changed base URL");
+  expect(changedSummary.sources.additionalHeaders === "unset", "show-config still attributed withheld headers to the config");
+  expect(changedConfig.stderr.includes("different AFFiNE base URL"), "missing guidance on withheld saved authentication");
+  const changedSnippet = await runNode([DIST_ENTRY, "snippet", "claude", "--env"], {
+    ...changedEndpoint,
+    AFFINE_API_TOKEN: "example-current-destination-token",
+  });
+  expect(changedSnippet.code === 0, changedSnippet.stderr);
+  const changedSnippetEnv = JSON.parse(changedSnippet.stdout).mcpServers.affine.env;
+  expect(changedSnippetEnv.AFFINE_API_TOKEN === "example-current-destination-token", "snippet omitted explicitly supplied credentials");
+  expect(changedSnippetEnv.AFFINE_HEADERS_JSON === undefined, "snippet retained headers from a different target");
+
+  const issuerConfigHome = path.join(TEMP_ROOT, "path-issuer");
+  const pathIssuer = "https://issuer.example.test/tenant/";
+  writeConfig(issuerConfigHome, { AFFINE_OAUTH_ISSUER_URL: pathIssuer });
+  const issuerEnv = cleanEnvironment({ XDG_CONFIG_HOME: issuerConfigHome });
+  const issuerSummary = await runNode([DIST_ENTRY, "show-config", "--json"], issuerEnv);
+  expect(issuerSummary.code === 0, issuerSummary.stderr);
+  expect(JSON.parse(issuerSummary.stdout).oauthIssuerUrl === pathIssuer,
+    "saved OAuth issuer lost its trailing path delimiter");
+  for (const invalidIssuer of [
+    "https://issuer.example.test/tenant/?x=1",
+    "https://issuer.example.test/tenant/#metadata",
+    "http://issuer.example.test/tenant/",
+    "https://account@issuer.example.test/tenant/",
+  ]) {
+    const result = await runNode([DIST_ENTRY, "show-config", "--json"], {
+      ...issuerEnv,
+      AFFINE_OAUTH_ISSUER_URL: invalidIssuer,
+    });
+    expect(result.code !== 0, "unsafe OAuth issuer passed config validation");
+  }
+
+  const changedLoginHome = path.join(TEMP_ROOT, "changed-login");
+  writeConfig(changedLoginHome, {
+    AFFINE_BASE_URL: "https://legacy-affine.example.test",
+    AFFINE_COOKIE: "affine_session=legacy-synthetic",
+    AFFINE_HEADERS_JSON: JSON.stringify({ "X-Tenant": "obsolete-tenant" }),
+  });
+  const beforeLogin = graphqlRequests.length;
+  const changedLogin = await runNode([
+    DIST_ENTRY, "login", "--url", baseUrl, "--graphql-path", "/custom/graphql",
+    "--cookie-stdin", "--force", "--workspace-id", "workspace-env",
+  ], cleanEnvironment({ XDG_CONFIG_HOME: changedLoginHome }), { input: "affine_session=current-synthetic\n" });
+  expect(changedLogin.code === 0, changedLogin.stderr);
+  const requestsSinceLogin = graphqlRequests.slice(beforeLogin);
+  expect(requestsSinceLogin.some(request => request.cookie === "affine_session=current-synthetic"), "new login did not verify the supplied credential");
+  expect(requestsSinceLogin.every(request => request.tenant === null), "login reused saved headers for a different target");
+  expect(!readFileSync(path.join(changedLoginHome, "affine-mcp", "config"), "utf8").includes("X-Tenant"),
+    "login persisted the previous target's headers");
+
+  const preservation = await runNode(["--input-type=module", "--eval", [
+    "import assert from 'node:assert/strict';",
+    "import { loadConfigFile, writeConfigFile } from './dist/config.js';",
+    "const values = { AFFINE_EMAIL: 'config@example.test', AFFINE_PASSWORD: '  fixture passphrase  ' };",
+    "writeConfigFile(values);",
+    "assert.deepEqual(loadConfigFile(), values);",
+    "assert.throws(() => writeConfigFile({ AFFINE_PASSWORD: 'first\\nsecond' }), /single line/);",
+    "assert.deepEqual(loadConfigFile(), values);",
+  ].join("\n")], cleanEnvironment({ XDG_CONFIG_HOME: path.join(TEMP_ROOT, "saved-value-format") }));
+  expect(preservation.code === 0, preservation.stderr);
+
   const environmentCredentials = cleanEnvironment({
     XDG_CONFIG_HOME: staleSavedAuthHome,
     AFFINE_GRAPHQL_PATH: "/custom/graphql",
@@ -606,7 +681,7 @@ try {
   );
 
   const savedEmail = "login@example.test";
-  const savedPassword = "example-login-password";
+  const savedPassword = spacedFixturePassword;
   const emailPasswordHome = path.join(TEMP_ROOT, "email-password-login");
   writeConfig(emailPasswordHome, {
     AFFINE_BASE_URL: baseUrl,
@@ -662,7 +737,7 @@ try {
   expect(
     signInRequests.some(
       (entry) => entry.email === savedEmail
-        && entry.passwordProvided
+        && entry.passwordMatchesSpacedFixture
         && entry.authorization === null
         && entry.cookie === null
         && entry.tenant === "email-password-tenant",
@@ -700,6 +775,7 @@ try {
       && emailPasswordStatusPayload.userEmail === "config@example.test",
     "runtime status did not select saved email/password auth successfully",
   );
+  expect(signInRequests.at(-1)?.passwordMatchesSpacedFixture, "runtime changed whitespace in the saved password");
 
   const headerAuthScenarios = [
     {

@@ -40,6 +40,11 @@ This priority is applied only within the selected environment or saved-config
 group. For example, environment email/password credentials take precedence
 over an older saved API token or session cookie.
 
+Saved credentials, custom headers and the saved GraphQL path are scoped to
+the saved AFFiNE base URL. An environment override that selects a different
+server needs its own credentials. Run `login` for the new endpoint before
+switching workspaces there.
+
 Header names are case-insensitive. The MCP runtime, `status`, `doctor`, and `show-config` use the same resolution, including header-only credentials. Diagnostic output redacts credential values.
 
 Email/password authentication is process-scoped. Concurrent HTTP MCP sessions
@@ -280,9 +285,14 @@ HTTP mode exposes:
 - `/sse` - SSE endpoint for older-compatible clients protected by the configured MCP auth mode
 - `/messages` - message endpoint for older-compatible clients protected by the configured MCP auth mode
 - `/healthz` - unauthenticated process liveness probe for trusted platform checks
-- `/readyz` - unauthenticated readiness probe that checks OAuth discovery when enabled and the exact configured AFFiNE GraphQL endpoint
+- `/readyz` - unauthenticated readiness probe that checks OAuth discovery and signing keys when enabled, and probes the exact configured AFFiNE GraphQL endpoint without following redirects
 
 `/readyz` returns `503` with the failing component when the configured AFFiNE GraphQL endpoint is unavailable. Keep both diagnostic routes private to your load balancer or trusted monitoring network.
+
+OAuth HTTP sessions with a verified `sub` accept refreshed tokens for the
+same subject. Without `sub`, the original verified token identifies the
+session. A new token needs a new session. A configured caller map requires
+`sub` on every token.
 
 ### Runtime limits and shutdown
 

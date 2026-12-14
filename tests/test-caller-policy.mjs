@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 
 import { loadCallerPolicies } from "../src/callerPolicy.ts";
+import { startHttpMcpServer } from "../src/sse.ts";
 
 const key = "AFFINE_CALLER_POLICIES_JSON";
 const validRule = { subject: "case-sensitive-caller", tools: ["get_doc"] };
@@ -143,6 +145,7 @@ const initialize = {
 const ping = { jsonrpc: "2.0", method: "ping", id: 2 };
 const activeClients = [];
 let legacyReader;
+let defaultHttp;
 
 try {
   const baseUrl = await waitForServer();
@@ -153,8 +156,8 @@ try {
     mintToken(undefined, "missing"), mintToken("caller-alpha", "wrong-scope", "unrelated"),
   ]);
 
-  async function callHttp(path, token, method, payload, headers = {}) {
-    return await fetch(new URL(path, baseUrl), {
+  async function callHttp(path, token, method, payload, headers = {}, origin = baseUrl) {
+    return await fetch(new URL(path, origin), {
       method,
       headers: {
         ...authorize(token),
@@ -240,9 +243,32 @@ try {
   const sameLegacy = await callHttp(messagesPath, renewedAlpha, "POST", initialize);
   assert.equal(sameLegacy.status, 202);
   await sameLegacy.body.cancel();
+
+  defaultHttp = await startHttpMcpServer(async () => new McpServer({ name: "unscoped-oauth", version: "1" }), {
+    authMode: "oauth",
+    publicBaseUrl,
+    oauthIssuerUrl: issuer,
+    oauthScopes: ["mcp"],
+    oauthClockSkewSeconds: 60,
+    http: { host: "127.0.0.1", port: 0, allowedOrigins: [], allowAllOrigins: false },
+  });
+  const unscoped = `http://127.0.0.1:${defaultHttp.port}`;
+  const subjectless = await callHttp("/mcp", noSubjectToken, "POST", initialize, {}, unscoped);
+  assert.equal(subjectless.status, 200, "default OAuth supports a token without sub");
+  const subjectlessSession = { "mcp-session-id": subjectless.headers.get("mcp-session-id") };
+  assert.ok(subjectlessSession["mcp-session-id"]);
+  await subjectless.body.cancel();
+  const otherSubjectlessToken = await mintToken(undefined, "distinct-token-same-client");
+  const mismatched = await callHttp("/mcp", otherSubjectlessToken, "POST", ping, subjectlessSession, unscoped);
+  assert.equal(mismatched.status, 404, "another token without sub cannot take over the session");
+  await mismatched.body.cancel();
+  const originalToken = await callHttp("/mcp", noSubjectToken, "POST", ping, subjectlessSession, unscoped);
+  assert.equal(originalToken.status, 200, "the exact authenticated token still owns the session");
+  await originalToken.body.cancel();
 } finally {
   await legacyReader?.cancel().catch(() => {});
   await Promise.all(activeClients.map(client => client.close().catch(() => {})));
+  await defaultHttp?.close("Default OAuth test shutdown");
   server.kill("SIGTERM");
   await serverExit;
   upstream.closeAllConnections();

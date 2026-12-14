@@ -85,6 +85,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function waitForConnection(pending: Promise<ConnectionAuth>, signal: AbortSignal): Promise<ConnectionAuth> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    // Closing this request must not cancel authentication shared by other requests.
+    void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    if (signal.aborted) abort();
+  });
+}
+
 export class GraphQLClient {
   private readonly baseHeaders: Record<string, string>;
   private readonly authProvider?: () => Promise<AuthSnapshot>;
@@ -218,18 +228,29 @@ export class GraphQLClient {
     };
   }
 
-  async request<T>(query: string, variables?: Record<string, any>, callerSignal?: AbortSignal): Promise<T> {
+  async request<T>(
+    query: string,
+    variables?: Record<string, any>,
+    callerSignal?: AbortSignal,
+    connection?: ConnectionAuth,
+  ): Promise<T> {
     callerSignal?.throwIfAborted();
-    const connection = await this.getConnectionAuth();
+    // A multi-transport operation may pin the same authenticated actor for
+    // GraphQL, multipart and realtime calls even during a session change.
+    const activeConnection = connection ?? await (callerSignal
+      ? waitForConnection(this.getConnectionAuth(), callerSignal)
+      : this.getConnectionAuth());
     callerSignal?.throwIfAborted();
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "User-Agent": `affine-mcp-server/${VERSION}`,
-      ...connection.headers,
-    };
+    const headers = { ...activeConnection.headers };
+    if (findHeader(headers, "content-type") === undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (findHeader(headers, "user-agent") === undefined) {
+      headers["User-Agent"] = `affine-mcp-server/${VERSION}`;
+    }
 
     const { response: res, body } = await fetchResponseBody(
-      signal => fetch(this.opts.endpoint, {
+      signal => fetch(activeConnection.endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify({ query, variables }),
@@ -284,27 +305,30 @@ export class GraphQLClient {
     if (!isRecord(json)) {
       throw new Error("GraphQL endpoint returned an invalid response object.");
     }
-    const errors: unknown = json.errors ?? [];
-    if (!Array.isArray(errors) || !errors.every(error => isRecord(error) && typeof error.message === "string")) {
+    const errors: unknown = json.errors === undefined ? [] : json.errors;
+    if (!Array.isArray(errors) || !errors.every(error =>
+      isRecord(error) && typeof error.message === "string" && error.message.trim()
+    )) {
       throw new Error("GraphQL endpoint returned invalid errors.");
     }
     if (errors.length > 0) {
       const msg = errors.map(error => error.message).join("; ");
-      const codes = errors.map(error => {
+      const codes = errors.flatMap(error => {
         const extensions = isRecord(error.extensions) ? error.extensions : {};
         return [extensions.code, extensions.name, error.name]
-          .find(value => typeof value === "string" && value !== "");
-      }).join(" ");
+          .filter((value): value is string => typeof value === "string")
+          .map(value => value.trim());
+      });
       const message = `GraphQL error: ${sanitizeErrorBody(msg)}`;
-      if (/UNAUTHENTICATED|AUTHENTICATION_REQUIRED|SESSION_EXPIRED|INVALID_TOKEN/i.test(codes)) {
+      if (codes.some(code => /^(UNAUTHENTICATED|AUTHENTICATION_REQUIRED|SESSION_EXPIRED|INVALID_TOKEN)$/i.test(code))) {
         throw new ToolFailure(message, "auth_required");
       }
-      if (/FORBIDDEN|ACCESS_DENIED|PERMISSION_DENIED/i.test(codes)) {
+      if (codes.some(code => /^(FORBIDDEN|ACCESS_DENIED|PERMISSION_DENIED)$/i.test(code))) {
         throw new ToolFailure(message, "access_denied");
       }
       throw new Error(message);
     }
-    if (json.data !== null && !isRecord(json.data)) {
+    if (!isRecord(json.data)) {
       throw new Error("GraphQL endpoint returned missing or invalid data.");
     }
     return json.data as T;
