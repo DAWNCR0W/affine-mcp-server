@@ -267,7 +267,9 @@ async function readBackupBlob(
     const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
     try {
       if (response.status === 404) return null;
-      if (response.status !== 200) throw new ToolFailure(`Backup blob download returned HTTP ${response.status}.`, "backup_blob_read_failed");
+      if (response.status !== 200 || response.headers.has("content-range")) {
+        throw new ToolFailure(`Backup requires a complete blob response. Received HTTP ${response.status}.`, "backup_blob_read_failed");
+      }
       const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       const mimeType = mediaType && mediaType.length <= 255 && MIME_TYPE.test(mediaType)
         ? mediaType
@@ -380,12 +382,7 @@ export async function assertRevertBlobsAvailable(
           const receivedLength = await consumeLimitedResponseBody(
             response, Number.MAX_SAFE_INTEGER, "Snapshot attachment", () => {},
           );
-          const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
-          // Fetch decodes compressed representations. Their declared length is
-          // measured on the wire and cannot be compared to decoded bytes.
-          const decoded = ["gzip", "x-gzip", "deflate", "x-deflate", "br"].includes(encoding ?? "");
-          const matchesLength = declaredLength === null || decoded ||
-            Number(declaredLength) === receivedLength;
+          const matchesLength = declaredLength === null || Number(declaredLength) === receivedLength;
           signal.throwIfAborted();
           if (matchesLength) continue;
         }

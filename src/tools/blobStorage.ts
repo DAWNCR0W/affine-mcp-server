@@ -4,7 +4,7 @@ import { GraphQLClient } from "../graphqlClient.js";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import FormData from "form-data";
-import fetch, { type Response } from "node-fetch";
+import fetch, { Headers, type Response } from "node-fetch";
 import { constants as fsConstants, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -765,7 +765,20 @@ export async function openWorkspaceBlob(
   }
   const workspacePath = `${gql.baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/blobs`;
   let url = new URL(`${workspacePath}/${encodeURIComponent(key)}`);
-  let response = await fetch(url, { headers, redirect: "manual", signal });
+  // Request the original bytes on every hop. Automatic decompression may
+  // accept a truncated gzip stream and cannot verify its decoded byte count.
+  const fetchBlob = async (target: URL, redirect: "manual" | "error") => {
+    const requestHeaders = new Headers(target.origin === url.origin ? headers : {});
+    requestHeaders.set("accept-encoding", "identity");
+    const result = await fetch(target, { headers: requestHeaders, compress: false, redirect, signal });
+    const encoding = result.headers.get("content-encoding");
+    if (result.ok && encoding !== null && encoding.trim().toLowerCase() !== "identity") {
+      cancelResponseBody(result);
+      throw new Error("Storage returned an encoded response despite Accept-Encoding: identity. Cannot verify blob bytes.");
+    }
+    return result;
+  };
+  let response = await fetchBlob(url, "manual");
   if (await requiresBlobSource(response)) {
     cancelResponseBody(response);
     if (!docId) {
@@ -778,7 +791,7 @@ export async function openWorkspaceBlob(
     url = new URL(`${workspacePath}/v1/${encodeURIComponent(key)}`);
     url.searchParams.set("sourceType", "currentDoc");
     url.searchParams.set("docId", docId);
-    response = await fetch(url, { headers, redirect: "manual", signal });
+    response = await fetchBlob(url, "manual");
   }
   const location = response.status >= 300 && response.status < 400
     ? response.headers.get("location")
@@ -792,11 +805,7 @@ export async function openWorkspaceBlob(
     throw new Error("Blob download returned an invalid storage redirect.");
   }
   validateBlobRedirect(target, url);
-  return fetch(target, {
-    headers: target.origin === url.origin ? headers : {},
-    redirect: "error",
-    signal,
-  });
+  return fetchBlob(target, "error");
 }
 
 async function getBlobConnectionAuth(gql: GraphQLClient, signal: AbortSignal) {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
 import fsPromises, { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile, appendFile, truncate, rename } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -529,6 +530,10 @@ async function testGetBlobContract() {
       res.writeHead(200, { "content-type": "image/png" });
       res.write(png.subarray(0, 4));
       res.end(png.subarray(4));
+    } else if (req.url === `${blobs}incomplete.gz`) {
+      const shortened = gzipSync(binary).subarray(0, -9);
+      res.writeHead(200, { "content-encoding": "gzip", "content-length": shortened.length });
+      res.end(shortened);
     } else if (req.url === `${blobs}partial.bin`) {
       res.writeHead(206, { "content-range": "bytes 0-1/10" });
       res.end("ab");
@@ -646,6 +651,10 @@ async function testGetBlobContract() {
       }
     }
 
+    const incompleteGzip = await getBlob({ workspaceId: "workspace-1", key: "incomplete.gz" });
+    assert.equal(incompleteGzip.isError, true);
+    assert.match(parseToolResult(incompleteGzip).error, /encoded response/);
+    assert.equal(affine.requests.at(-1).headers["accept-encoding"], "identity");
     const binaryArgs = { workspaceId: "workspace-1", key: "large.bin" };
     const inlineBinary = await getBlob(binaryArgs);
     const metadata = await getBlob({ ...binaryArgs, metadataOnly: true });
@@ -671,6 +680,7 @@ async function testGetBlobContract() {
     assert.equal(storage.requests[0].headers.cookie, undefined);
     assert.equal(storage.requests[0].headers.authorization, undefined);
     assert.equal(storage.requests[0].headers["x-private-header"], undefined);
+    assert.equal(storage.requests[0].headers["accept-encoding"], "identity");
 
     assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "same-origin.png" })).size, png.length);
     assert.equal(affine.requests.at(-1).headers.authorization, "Bearer test-token");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -236,7 +237,15 @@ test("snapshot availability rejects a truncated stream and HTTP 200 with Content
         }).end(payload);
       },
     });
-    for (const { gql, requests } of [truncated, ranged]) {
+    const incompleteGzip = await fixture(t, {
+      sendSourceResponse(response, payload, mediaType) {
+        const encoded = gzipSync(payload).subarray(0, -8);
+        response.writeHead(200, {
+          "content-type": mediaType, "content-encoding": "gzip", "content-length": encoded.length,
+        }).end(encoded);
+      },
+    });
+    for (const { gql, requests } of [truncated, ranged, incompleteGzip]) {
       await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
         code: "document_snapshot_blob_unavailable",
       });
