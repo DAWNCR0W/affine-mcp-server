@@ -194,8 +194,8 @@ function testLinkEscapingAndUnsafeSchemes() {
   assert.ok(!destinationSafeLink.includes('\n'));
   const destinationParsed = parseMarkdownToOperations(destinationSafeLink);
   assert.equal(destinationParsed.operations.length, 1);
-  assert.equal(destinationParsed.operations[0]?.type, 'bookmark');
-  assert.match(destinationParsed.operations[0]?.url ?? '', /^https:\/\/example\.com\//);
+  assert.deepEqual(destinationParsed.operations, [{ type: 'paragraph', text: 'Destination' }]);
+  assert.match(destinationParsed.warnings[0], /unsupported destinations.*plain text/);
 }
 
 function testPlainAndDeltaTextCannotInjectBlocks() {

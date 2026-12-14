@@ -285,6 +285,59 @@ try {
     { where: [{ column: 'Due', op: 'empty', value: false }] },
     { where: [{ column: 'Status', op: 'eq' }] }, { limit: 0 },
   ]) await assert.rejects(fixture.call('read_database_cells', { ...db, ...bad }));
+
+  // AFFiNE documents created elsewhere can already contain duplicate column
+  // names, case differences, and labels that equal another column's ID.
+  dbBlocks.get(databaseBlockId).get('prop:columns').push([
+    { id: 'planned-hours', name: 'Hours', type: 'number' },
+    { id: 'spent-hours', name: 'Hours', type: 'number' },
+    { id: 'billable-hours', name: 'hours', type: 'number' },
+    { id: 'another-column', name: 'planned-hours', type: 'number' },
+    { id: 'other-title', name: 'Title', type: 'rich-text' },
+  ]);
+  const setCells = (rowBlockId, values) => fixture.call('update_database_row', { ...db, rowBlockId, cells: values });
+  await setCells('row00', { 'planned-hours': 10, 'spent-hours': 3, 'billable-hours': 6, 'another-column': 15 });
+  const originalTitle = (await fixture.call('read_database_cells', { ...db, rowBlockIds: ['row01'] })).rows[0].title;
+  await setCells('row01', { 'planned-hours': 5, 'spent-hours': 9, 'other-title': 'Different column' });
+  const hours = ['planned-hours', 'spent-hours', 'billable-hours', 'another-column'];
+  const fullCollisionRows = (await fixture.call('read_database_cells', {
+    ...db, rowBlockIds: ['row00', 'row01'], columns: hours,
+  })).rows;
+  assert.deepEqual(Object.entries(fullCollisionRows[0].cells).map(([key, cell]) => [key, cell.columnId, cell.value]), [
+    ['planned-hours', 'planned-hours', 10],
+    ['spent-hours', 'spent-hours', 3],
+    ['billable-hours', 'billable-hours', 6],
+    ['another-column', 'another-column', 15],
+  ]);
+  assert.deepEqual(Object.keys(fullCollisionRows[1].cells), ['planned-hours', 'spent-hours']);
+  assert.equal(fullCollisionRows[1].title, originalTitle);
+  const fullCollision = (await fixture.call('read_database_cells', { ...db, rowBlockIds: ['row00'] })).rows[0].cells;
+  assert.equal(fullCollision['planned-hours'].value, 10);
+  assert.equal(fullCollision['another-column'].value, 15);
+  assert.equal(fullCollision.Status.value, 'open');
+  const sortedCollisionRows = (await fixture.call('read_database_cells', {
+    ...db, rowBlockIds: ['row00', 'row01'], columns: ['spent-hours', 'spent-hours'], compact: true,
+    sort: [{ column: 'planned-hours', dir: 'asc' }],
+  })).rows;
+  assert.deepEqual(sortedCollisionRows.map(row => [row.rowBlockId, row.cells]), [
+    ['row01', { 'spent-hours': 9 }], ['row00', { 'spent-hours': 3 }],
+  ]);
+  const filteredCollisionRows = (await fixture.call('read_database_cells', {
+    ...db, rowBlockIds: ['row00', 'row01'], columns: ['spent-hours'],
+    where: [{ column: 'planned-hours', op: 'gt', value: 7 }],
+  })).rows;
+  assert.deepEqual(filteredCollisionRows.map(row => row.rowBlockId), ['row00']);
+  assert.deepEqual(Object.keys(filteredCollisionRows[0].cells), ['spent-hours']);
+  const ambiguousHours = /ambiguous.*planned-hours.*spent-hours.*billable-hours/;
+  const beforeAmbiguousUpdate = fixture.pushes;
+  await assert.rejects(setCells('row00', { Hours: 12 }), ambiguousHours);
+  assert.equal(fixture.pushes, beforeAmbiguousUpdate);
+  for (const request of [
+    { columns: ['hours'] },
+    { where: [{ column: ' Hours ', op: 'empty' }] },
+    { sort: [{ column: 'HOURS', dir: 'asc' }] },
+  ]) await assert.rejects(fixture.call('read_database_cells', { ...db, ...request }), ambiguousHours);
+
   const caps = await fixture.call('get_capabilities');
   assert.equal(caps.responses.minimal, true); assert(caps.readDoc.views.includes('compact')); assert(caps.database.filter); assert(caps.database.compactRead); assert(caps.export.tailSections);
   console.log('PASS: database compact values, references, select/date/text filters, every operator, projection, sorting, limits and capability discovery');

@@ -66,6 +66,11 @@ export type MarkdownOperation =
       caption?: string;
     }
   | {
+      type: "image";
+      sourceId: string;
+      caption?: string;
+    }
+  | {
       type: "latex";
       latex: string;
     };

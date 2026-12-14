@@ -502,6 +502,7 @@ function pruneBoundSurfaceConnectors(surfaceElements: Y.Map<any>, deletedIds: Re
 export function removeEmbeddedLinkedDocumentBlocks(
   blocks: Y.Map<any>,
   docId: string,
+  protectAttachments?: (blockIds: Iterable<string>) => (() => void) | undefined,
 ): number {
   const matchingBlockIds = new Set<string>();
   for (const [id, raw] of blocks) {
@@ -513,11 +514,13 @@ export function removeEmbeddedLinkedDocumentBlocks(
 
   if (matchingBlockIds.size === 0) return 0;
 
+  const verifyAttachments = protectAttachments?.(matchingBlockIds);
   for (const blockId of matchingBlockIds) {
     blocks.delete(blockId);
   }
   removeDeletedBlockReferences(blocks, matchingBlockIds);
   pruneDeletedCanvasOwnership(blocks, [...matchingBlockIds]);
+  verifyAttachments?.();
   return matchingBlockIds.size;
 }
 
@@ -638,7 +641,7 @@ type DatabaseIntentPreset = {
 const DATABASE_COLUMN_TYPE_VALUES = ["title", "rich-text", "select", "multi-select", "number", "checkbox", "link", "date", "attachment"] as const;
 
 const MARKDOWN_IMPORT_KNOWN_LOSSES = [
-  "Markdown images are converted into bookmark blocks unless blobs are uploaded separately.",
+  "Markdown reuses native image references found in the current document or a template source in the same workspace. Other image URLs become bookmarks where possible, or plain text.",
   "Display math inside lists or quotes is imported as inline math.",
   "HTML blocks are imported as plain paragraph text.",
   "Blank lines delimit Markdown blocks and do not create spacer paragraph blocks.",
@@ -3664,7 +3667,7 @@ export function registerDocTools(
     }
   }
 
-  async function appendBlockInternal(parsed: AppendBlockInput, markdown?: ReturnType<typeof parseMarkdownToOperations>) {
+  async function appendBlockInternal(parsed: AppendBlockInput, markdown?: string) {
     const normalized = normalizeAppendBlockInput(parsed);
     const workspaceId = normalized.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
@@ -3707,10 +3710,11 @@ export function registerDocTools(
         context.children.insert(context.insertIndex, [blockId]);
       }
 
-      const applied = markdown ? applyMarkdownOperationsToDoc(doc, {
+      const parsedMarkdown = markdown ? parseMarkdownWithSource(markdown, doc) : undefined;
+      const applied = parsedMarkdown ? applyMarkdownOperationsToDoc(doc, {
         workspaceId,
         docId: normalized.docId,
-        operations: markdown.operations,
+        operations: parsedMarkdown.operations,
         strict: parsed.strict,
         placement: { parentId: blockId },
       }, databaseRows) : undefined;
@@ -3731,11 +3735,11 @@ export function registerDocTools(
       }
 
       return {
-        ...(applied ? { markdown: {
+        ...(applied && parsedMarkdown ? { markdown: {
           appendedCount: applied.appendedCount,
           skippedCount: applied.skippedCount,
           blockIds: applied.blockIds,
-          warnings: markdown!.warnings,
+          warnings: parsedMarkdown.warnings,
         } } : {}),
         appended: true,
         blockId,
@@ -3858,6 +3862,16 @@ export function registerDocTools(
           strict,
           placement,
         };
+      case "image":
+        return {
+          workspaceId,
+          docId,
+          type: "image",
+          sourceId: operation.sourceId,
+          caption: operation.caption,
+          strict,
+          placement,
+        };
       case "latex":
         return {
           workspaceId,
@@ -3914,6 +3928,36 @@ export function registerDocTools(
     } catch {
       return null;
     }
+  }
+
+  function scanSourceImageBlobs(doc: Y.Doc): Map<string, string> {
+    const blocks = doc.getMap("blocks") as Y.Map<any>;
+    const rootId = findBlockIdByFlavour(blocks, "affine:page") ?? findBlockIdByFlavour(blocks, "affine:note");
+    const pending = rootId ? [rootId] : [];
+    const visited = new Set<string>();
+    const images = new Map<string, string>();
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const block = findBlockById(blocks, id);
+      if (!block) continue;
+      for (const childId of childIdsFrom(block.get("sys:children"))) pending.push(childId);
+      if (block.get("sys:flavour") !== "affine:image") continue;
+      const sourceId = asStringOrNull(block.get("prop:sourceId"));
+      const uri = blobUriOrNull(sourceId);
+      if (uri && sourceId) images.set(uri, sourceId);
+    }
+    return images;
+  }
+
+  function parseMarkdownWithSource(markdown: string, sourceDoc?: Y.Doc) {
+    if (!sourceDoc) return parseMarkdownToOperations(markdown);
+    let images: Map<string, string> | undefined;
+    return parseMarkdownToOperations(markdown, url => {
+      images ??= scanSourceImageBlobs(sourceDoc);
+      return images.get(url);
+    });
   }
 
   /**
@@ -4295,11 +4339,13 @@ export function registerDocTools(
         continue;
       }
 
-      if (block.flavour === "affine:image" && !block.hasSourceId) {
+      if (block.flavour === "affine:image") {
         conditionallyRiskyBlocks.push({
           id: block.id,
           flavour: block.flavour,
-          reason: "Image block has no sourceId; markdown export will skip it.",
+          reason: block.hasSourceId
+            ? "The Markdown image reference needs a matching native image in the current document or template source. Fresh imports use bookmarks."
+            : "Image block has no sourceId; markdown export will skip it.",
         });
       }
 
@@ -4675,6 +4721,7 @@ export function registerDocTools(
     let removedCount = 0;
     let removedEmptyParagraphCount = 0;
     const blockIds: string[] = [];
+    let verifyAttachments: (() => void) | undefined;
 
     if (replaceExisting) {
       replaceParentId = ensureNoteBlock(blocks);
@@ -4685,6 +4732,7 @@ export function registerDocTools(
       const noteChildren = ensureChildrenArray(noteBlock);
       const existingChildren = childIdsFrom(noteChildren);
       const descendantBlockIds = collectDescendantBlockIds(blocks, existingChildren);
+      verifyAttachments = protectDatabaseAttachmentSources(blocks, descendantBlockIds);
       for (const id of descendantBlockIds) {
         const flavour = findBlockById(blocks, id)?.get("sys:flavour");
         if (flavour === "affine:page" || flavour === "affine:surface" || flavour === "affine:note") {
@@ -4770,6 +4818,7 @@ export function registerDocTools(
       }
     };
     appendOperations(parsed.operations, replaceParentId ? { parentId: replaceParentId } : parsed.placement);
+    verifyAttachments?.();
     return {
       appendedCount: blockIds.length,
       skippedCount,
@@ -4779,20 +4828,13 @@ export function registerDocTools(
     };
   }
 
-  async function applyMarkdownOperationsInternal(parsed: {
+  async function applyMarkdownOperationsInternal<T extends { operations: MarkdownOperation[] }>(parsed: {
     workspaceId: string;
     docId: string;
-    operations: MarkdownOperation[];
     strict?: boolean;
     placement?: AppendPlacement;
     replaceExisting?: boolean;
-  }): Promise<{
-    appendedCount: number;
-    skippedCount: number;
-    removedCount: number;
-    removedEmptyParagraphCount: number;
-    blockIds: string[];
-  }> {
+  }, prepareMarkdown: (doc: Y.Doc) => T) {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
     const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
@@ -4806,15 +4848,16 @@ export function registerDocTools(
       }
 
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      const parsedMarkdown = prepareMarkdown(doc);
       const pendingUpdate = captureDocUpdate(doc);
       const databaseRows: Y.Map<any>[] = [];
-      const result = applyMarkdownOperationsToDoc(doc, parsed, databaseRows);
+      const result = applyMarkdownOperationsToDoc(doc, { ...parsed, operations: parsedMarkdown.operations }, databaseRows);
       await setNewDatabaseRowCreators(databaseRows);
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(socket, parsed.workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
 
-      return result;
+      return { ...result, parsedMarkdown };
     } finally {
       socket.disconnect();
     }
@@ -7110,7 +7153,8 @@ export function registerDocTools(
     const blocks = parentDoc.getMap("blocks") as Y.Map<any>;
     let removedCount = 0;
     parentDoc.transact(() => {
-      removedCount = removeEmbeddedLinkedDocumentBlocks(blocks, docId)
+      removedCount = removeEmbeddedLinkedDocumentBlocks(blocks, docId, blockIds =>
+        protectDatabaseAttachmentSources(blocks, collectDescendantBlockIds(blocks, [...blockIds])))
         + removeInlineLinkedDocumentReferences(blocks, docId);
     });
     if (removedCount === 0) return false;
@@ -7459,8 +7503,7 @@ export function registerDocTools(
     // sit next to a stale one-paragraph echo.
     const shouldApplyMarkdown = parsed.type.trim().toLowerCase() === "note" && !!parsed.markdown;
     const coreParsed = shouldApplyMarkdown ? { ...parsed, text: undefined } : parsed;
-    const parsedMarkdown = shouldApplyMarkdown ? parseMarkdownToOperations(parsed.markdown!) : undefined;
-    const result = await appendBlockInternal(coreParsed, parsedMarkdown);
+    const result = await appendBlockInternal(coreParsed, shouldApplyMarkdown ? parsed.markdown : undefined);
 
     return receipt("doc.append_block", {
       workspaceId: parsed.workspaceId || defaults.workspaceId || null,
@@ -7755,8 +7798,8 @@ export function registerDocTools(
     strict?: boolean;
     parentDocId?: string;
     folderId?: string;
-  }) => {
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
+  }, sourceDoc?: Y.Doc) => {
+    const parsedMarkdown = parseMarkdownWithSource(parsed.markdown, sourceDoc);
     let operations = [...parsedMarkdown.operations];
     let title = (parsed.title ?? "").trim();
     if (!title && operations.length > 0) {
@@ -7799,9 +7842,8 @@ export function registerDocTools(
         applied = await applyMarkdownOperationsInternal({
           workspaceId: created.workspaceId,
           docId: created.docId,
-          operations,
           strict: parsed.strict,
-        });
+        }, () => ({ operations }));
       } catch (error) {
         throw documentCreationMaterializationError(
           {
@@ -7934,7 +7976,10 @@ export function registerDocTools(
         return match;
       });
       socket.disconnect();
-      const created = await createDocFromMarkdownCore({ workspaceId, title: parsed.title, markdown, parentDocId: parsed.parentDocId });
+      const created = await createDocFromMarkdownCore(
+        { workspaceId, title: parsed.title, markdown, parentDocId: parsed.parentDocId },
+        doc,
+      );
       return {
         workspaceId,
         sourceTemplateDocId: parsed.templateDocId,
@@ -7943,8 +7988,8 @@ export function registerDocTools(
         parentDocId: created.parentDocId,
         linkedToParent: created.linkedToParent,
         cloneMode: "markdown-roundtrip",
-        lossy: Boolean(created.lossy ?? (created.warnings?.length ?? 0) > 0),
-        warnings: created.warnings ?? [],
+        lossy: rendered.lossy || created.lossy,
+        warnings: mergeWarnings(rendered.warnings, created.warnings),
         stats: created.stats ?? null,
         unfilledVariables: unfilled,
       };
@@ -7966,14 +8011,13 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
     const applied = await applyMarkdownOperationsInternal({
       workspaceId,
       docId: parsed.docId,
-      operations: parsedMarkdown.operations,
       strict: parsed.strict,
       placement: parsed.placement,
-    });
+    }, doc => parseMarkdownWithSource(parsed.markdown, doc));
+    const { parsedMarkdown } = applied;
 
     const applyWarnings =
       applied.skippedCount > 0
@@ -8034,8 +8078,14 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const parsedMarkdown = parseMarkdownToOperations(parsed.markdown);
-    if (parsedMarkdown.operations.length === 0 && parsed.allowEmpty !== true) {
+    // Reject empty replacements before authentication or a document read.
+    // Only an existing blob image needs a second pass against the snapshot.
+    let needsImageSource = false;
+    const preview = parseMarkdownToOperations(parsed.markdown, () => {
+      needsImageSource = true;
+      return undefined;
+    });
+    if (preview.operations.length === 0 && parsed.allowEmpty !== true) {
       throw new Error(
         "Refusing to replace the document with empty Markdown. Pass allowEmpty=true to confirm clearing the main note.",
       );
@@ -8043,10 +8093,10 @@ export function registerDocTools(
     const applied = await applyMarkdownOperationsInternal({
       workspaceId,
       docId: parsed.docId,
-      operations: parsedMarkdown.operations,
       strict: parsed.strict,
       replaceExisting: true,
-    });
+    }, doc => needsImageSource ? parseMarkdownWithSource(parsed.markdown, doc) : preview);
+    const { parsedMarkdown } = applied;
 
     const applyWarnings = [
       ...(applied.skippedCount > 0
@@ -8822,8 +8872,7 @@ export function registerDocTools(
   type DatabaseColumnLookup = {
     columnDefs: DatabaseColumnDef[];
     colById: Map<string, DatabaseColumnDef>;
-    colByName: Map<string, DatabaseColumnDef>;
-    colByNameLower: Map<string, DatabaseColumnDef>;
+    colsByName: Map<string, DatabaseColumnDef[]>;
     titleCol: DatabaseColumnDef | null;
   };
 
@@ -9039,27 +9088,40 @@ export function registerDocTools(
 
   function buildDatabaseColumnLookup(columnDefs: DatabaseColumnDef[]): DatabaseColumnLookup {
     const colById = new Map<string, DatabaseColumnDef>();
-    const colByName = new Map<string, DatabaseColumnDef>();
-    const colByNameLower = new Map<string, DatabaseColumnDef>();
+    const colsByName = new Map<string, DatabaseColumnDef[]>();
     let titleCol: DatabaseColumnDef | null = null;
     for (const col of columnDefs) {
       colById.set(col.id, col);
-      if (col.name) {
-        colByName.set(col.name, col);
-        colByNameLower.set(col.name.trim().toLowerCase(), col);
+      const name = col.name.trim().toLowerCase();
+      if (name) {
+        const matches = colsByName.get(name);
+        if (matches) matches.push(col);
+        else colsByName.set(name, [col]);
       }
       if (!titleCol && col.type === "title") {
         titleCol = col;
       }
     }
-    return { columnDefs, colById, colByName, colByNameLower, titleCol };
+    return { columnDefs, colById, colsByName, titleCol };
   }
 
   function findDatabaseColumn(key: string, lookup: DatabaseColumnLookup): DatabaseColumnDef | null {
-    return lookup.colByName.get(key)
-      || lookup.colById.get(key)
-      || lookup.colByNameLower.get(key.trim().toLowerCase())
-      || null;
+    const byId = lookup.colById.get(key);
+    if (byId) return byId;
+    const matches = lookup.colsByName.get(key.trim().toLowerCase());
+    if (matches && matches.length > 1) {
+      throw new Error(`Column name '${key}' is ambiguous. Use a column ID: ${matches.map(col => col.id).join(", ")}.`);
+    }
+    return matches?.[0] ?? null;
+  }
+
+  function databaseColumnOutputKey(col: DatabaseColumnDef, lookup: DatabaseColumnLookup): string {
+    const name = col.name.trim().toLowerCase();
+    const idMatch = lookup.colById.get(col.name);
+    // Keep the ordinary name-keyed response and reserve actual IDs for columns
+    // that cannot be addressed unambiguously by their display name.
+    return name && lookup.colsByName.get(name)?.length === 1 && (!idMatch || idMatch.id === col.id)
+      ? col.name : col.id;
   }
 
   function availableDatabaseColumns(lookup: DatabaseColumnLookup): string {
@@ -9106,23 +9168,67 @@ export function registerDocTools(
     }
   }
 
+  function databaseAttachmentSources(blocks: Y.Map<any>, blockIds: Iterable<string>): Set<string> {
+    const sources = new Set<string>();
+    for (const blockId of blockIds) {
+      const block = findBlockById(blocks, blockId);
+      const flavour = block?.get("sys:flavour");
+      const key = block?.get("prop:sourceId");
+      if ((flavour === "affine:attachment" || flavour === "affine:image") && typeof key === "string") {
+        sources.add(key);
+      }
+    }
+    return sources;
+  }
+
+  function reachableDatabaseAttachmentSources(blocks: Y.Map<any>): Set<string> {
+    const pageId = findBlockIdByFlavour(blocks, "affine:page");
+    // Keep references reachable from the page for source-scoped downloads as well as cleanup.
+    return databaseAttachmentSources(blocks, pageId ? collectDescendantBlockIds(blocks, [pageId]) : []);
+  }
+
   function databaseAttachmentSourceCheck(blocks: Y.Map<any>): (sourceId: string) => boolean {
     let sources: Set<string> | undefined;
-    return sourceId => {
-      if (!sources) {
-        sources = new Set<string>();
-        const pageId = findBlockIdByFlavour(blocks, "affine:page");
-        // Keep references reachable from the page for source-scoped downloads as well as cleanup.
-        for (const id of pageId ? collectDescendantBlockIds(blocks, [pageId]) : []) {
-          const block = findBlockById(blocks, id);
-          const flavour = block?.get("sys:flavour");
-          const key = block?.get("prop:sourceId");
-          if ((flavour === "affine:attachment" || flavour === "affine:image") && typeof key === "string") {
-            sources.add(key);
+    return sourceId => (sources ??= reachableDatabaseAttachmentSources(blocks)).has(sourceId);
+  }
+
+  /** Check the edited snapshot before pushing it, preserving existing cell-only references. */
+  function protectDatabaseAttachmentSources(blocks: Y.Map<any>, affectedBlockIds: Iterable<string>) {
+    const candidates = databaseAttachmentSources(blocks, affectedBlockIds);
+    if (!candidates.size) return undefined;
+    const before = reachableDatabaseAttachmentSources(blocks);
+    const protectedKeys = [...candidates].filter(key => before.has(key));
+    if (!protectedKeys.length) return undefined;
+
+    return () => {
+      const after = reachableDatabaseAttachmentSources(blocks);
+      const lost = new Set(protectedKeys.filter(key => !after.has(key)));
+      if (!lost.size) return;
+
+      for (const [databaseId, block] of blocks) {
+        if (!(block instanceof Y.Map) || block.get("sys:flavour") !== "affine:database") continue;
+        const columns = readColumnDefs(block).filter(column => column.type === "attachment");
+        if (!columns.length) continue;
+        const cells = block.get("prop:cells");
+        for (const rowId of childIdsFrom(block.get("sys:children"))) {
+          if (!findBlockById(blocks, rowId)) continue;
+          const row = databaseRecordValue(cells, rowId);
+          for (const column of columns) {
+            const value = databaseRecordValue(databaseRecordValue(row, column.id), "value");
+            const entries = Array.isArray(value) || value instanceof Y.Array
+              ? databaseArrayValues(value).map(entry => databaseRecordValue(entry, "sourceId"))
+              : mapEntries(value).map(([, entry]) => databaseRecordValue(entry, "id"));
+            const key = entries.find(entry => typeof entry === "string" && lost.has(entry));
+            if (key !== undefined) {
+              throw new Error(
+                `Cannot remove the last reachable attachment or image block for blob '${String(key)}': ` +
+                `database '${databaseId}', row '${rowId}', column '${column.name || column.id}' still uses it. ` +
+                "Keep another reachable block for the blob or clear the cell first.",
+              );
+            }
           }
         }
       }
-      return sources.has(sourceId);
     };
   }
 
@@ -9213,12 +9319,18 @@ export function registerDocTools(
     }));
   }
 
+  function isDatabaseTitleColumn(col: DatabaseColumnDef, lookup: DatabaseColumnLookup): boolean {
+    return col.type === "title" || (col.type !== "attachment" && isTitleAliasKey(col.name) &&
+      databaseColumnOutputKey(col, lookup) === col.name);
+  }
+
   function resolveDatabaseTitleValue(
     cells: Record<string, unknown>,
     lookup: DatabaseColumnLookup,
   ): string | TextDelta[] {
     if (lookup.titleCol) {
-      const value = databaseRecordValue(cells, lookup.titleCol.name) ?? databaseRecordValue(cells, lookup.titleCol.id);
+      const outputKey = databaseColumnOutputKey(lookup.titleCol, lookup);
+      const value = databaseRecordValue(cells, outputKey) ?? databaseRecordValue(cells, lookup.titleCol.id);
       if (value !== undefined) {
         return normalizeDatabaseRichTextValue(value);
       }
@@ -9226,15 +9338,7 @@ export function registerDocTools(
 
     for (const [key, value] of Object.entries(cells)) {
       const col = findDatabaseColumn(key, lookup);
-      if (isTitleAliasKey(key) && col?.type !== "attachment") {
-        return normalizeDatabaseRichTextValue(value);
-      }
-    }
-
-    const namedTitleColumn = lookup.colByNameLower.get("title");
-    if (namedTitleColumn && namedTitleColumn.type !== "attachment") {
-      const value = databaseRecordValue(cells, namedTitleColumn.name) ?? databaseRecordValue(cells, namedTitleColumn.id);
-      if (value !== undefined) {
+      if (col ? isDatabaseTitleColumn(col, lookup) : isTitleAliasKey(key)) {
         return normalizeDatabaseRichTextValue(value);
       }
     }
@@ -9720,11 +9824,13 @@ export function registerDocTools(
         throw new Error(`Row block '${parsed.rowBlockId}' is not present in database '${parsed.databaseBlockId}' children`);
       }
 
+      const verifyAttachments = protectDatabaseAttachmentSources(ctx.blocks, descendantBlockIds);
       dbChildren.delete(rowIndex, 1);
       ctx.cellsMap.delete(parsed.rowBlockId);
       for (const blockId of descendantBlockIds) {
         ctx.blocks.delete(blockId);
       }
+      verifyAttachments?.();
 
       const delta = ctx.pendingUpdate.finish();
       await pushPageDocUpdate(ctx.socket, workspaceId, parsed.docId, Buffer.from(delta).toString("base64"));
@@ -9828,14 +9934,14 @@ export function registerDocTools(
             const value = col.type === "created-by"
               ? (typeof rawValue === "string" && rawValue.trim().length > 0 ? rawValue : null)
               : (typeof rawValue === "number" && Number.isFinite(rawValue) ? rawValue : null);
-            cells[col.name || col.id] = { columnId: col.id, type: col.type, value };
+            cells[col.id] = { columnId: col.id, type: col.type, value };
             continue;
           }
           const cellEntry = databaseRecordValue(rowCells, col.id);
           if (cellEntry === undefined) {
             continue;
           }
-          cells[col.name || col.id] = decodeDatabaseCellValue(col, cellEntry);
+          cells[col.id] = decodeDatabaseCellValue(col, cellEntry);
         }
 
         return {
@@ -9850,15 +9956,15 @@ export function registerDocTools(
       const rowValue = (row: typeof rows[number], col: DatabaseColumnDef) => {
         if (col.id === ctx.titleCol?.id) return row.title;
         if (col.type === "created-time" || col.type === "created-by") {
-          return displayCell(row.cells[col.name || col.id]);
+          return displayCell(row.cells[col.id]);
         }
         const rawCells = ctx.cellsMap.get(row.rowBlockId);
         const entry = databaseRecordValue(rawCells, col.id);
         const rawValue = databaseRecordValue(entry, "value");
-        return displayCell(row.cells[col.name || col.id], rawValue);
+        return displayCell(row.cells[col.id], rawValue);
       };
       if (filters.length) rows = rows.filter(row => filters.every(({ filter, col }) =>
-        !row.cells[col.name || col.id]?.warning &&
+        !row.cells[col.id]?.warning &&
         matchesDatabaseFilter(rowValue(row, col), filter, col.type === "date" || col.type === "created-time")));
       if (sorting.length) rows.sort((left, right) => {
         for (const { col, dir } of sorting) {
@@ -9874,16 +9980,19 @@ export function registerDocTools(
         return 0;
       });
       if (parsed.limit !== undefined) rows = rows.slice(0, parsed.limit);
+      const outputColumns = (parsed.compact ? [...new Set(requestedColumns)] : ctx.columnDefs)
+        .filter(col => requestedColumnIds.has(col.id) && col.id !== ctx.titleCol?.id)
+        .map(col => ({ col, key: databaseColumnOutputKey(col, ctx) }));
       if (parsed.compact) {
         return text({ rows: rows.map(row => {
-          const cells = Object.fromEntries(requestedColumns
-            .filter(col => col.id !== ctx.titleCol?.id && Object.hasOwn(row.cells, col.name || col.id))
-            .map(col => {
-              const cell = row.cells[col.name || col.id];
+          const cells = Object.fromEntries(outputColumns
+            .filter(({ col }) => Object.hasOwn(row.cells, col.id))
+            .map(({ col, key }) => {
+              const cell = row.cells[col.id];
               const value = rowValue(row, col);
               const display = cell.warning ? { value, warning: cell.warning }
                 : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
-              return [col.name || col.id, display];
+              return [key, display];
             }));
           return {
             rowBlockId: row.rowBlockId, title: row.title,
@@ -9894,11 +10003,11 @@ export function registerDocTools(
         }) });
       }
       // Query-only columns never leak into the selected output.
-      if (filters.length || sorting.length) rows = rows.map(row => ({
-        ...row, cells: Object.fromEntries(Object.entries(row.cells).filter(([key]) =>
-          requestedColumns.some(col => (col.name || col.id) === key))),
-      }));
-      return text({ rows });
+      return text({ rows: rows.map(row => ({
+        ...row, cells: Object.fromEntries(outputColumns
+          .filter(({ col }) => Object.hasOwn(row.cells, col.id))
+          .map(({ col, key }) => [key, row.cells[col.id]])),
+      })) });
     } finally {
       ctx.socket.disconnect();
     }
@@ -9913,8 +10022,8 @@ export function registerDocTools(
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockIds: z.array(z.string().min(1)).optional().describe("Optional row block ID filter. Omit to return all rows."),
-        columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter. Filtering and sorting may use unselected columns."),
-        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cells keyed by column name with display values (select labels, UTC ISO dates, numbers, text, and attachment references). Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}. Malformed attachment cells use {value: null, warning}."),
+        columns: z.array(z.string().min(1)).optional().describe("Optional column name or ID filter. Use IDs for ambiguous names. Filtering and sorting may use unselected columns."),
+        compact: z.boolean().optional().describe("Return rowBlockId, title, optional linkedDocId and cell display values (select labels, UTC ISO dates, numbers, text, and attachment references). Cell keys are column names when unambiguous and column IDs otherwise. Only reference-bearing titles keep titleDeltas; reference cells use {value, deltas}. Malformed attachment cells use {value: null, warning}."),
         where: z.array(z.object({
           column: z.string().min(1),
           op: z.enum(["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "empty"]),
@@ -10001,7 +10110,7 @@ export function registerDocTools(
 
       rowCells ??= ensureDatabaseRowCells(ctx.cellsMap, row.rowBlockId);
       writeDatabaseCellValue(rowCells, col, value, createOption, hasAttachmentSource);
-      if (col.type === "title" || (col.type !== "attachment" && isTitleAliasKey(col.name))) {
+      if (isDatabaseTitleColumn(col, ctx)) {
         titleValue = normalizeDatabaseRichTextValue(value);
       }
     }
@@ -10153,7 +10262,7 @@ export function registerDocTools(
 
       if (!custom) {
         const statusLookup = buildDatabaseColumnLookup(readColumnDefs(dbBlock));
-        const statusColumn = statusLookup.colByNameLower.get("status");
+        const statusColumn = findDatabaseColumn("status", statusLookup);
         if (statusColumn?.raw instanceof Y.Map) {
           replaceSelectColumnOptions(statusColumn.raw, preset.statusOptions);
         } else {
@@ -12317,6 +12426,7 @@ export function registerDocTools(
       }
 
       const descendants = new Set(collectDescendantBlockIds(blocks, [params.blockId]));
+      const verifyAttachments = protectDatabaseAttachmentSources(blocks, descendants);
       const targetIds = [placement.parentId, placement.afterBlockId, placement.beforeBlockId]
         .filter((value): value is string => typeof value === "string");
       const cyclicTarget = targetIds.find(id => descendants.has(id));
@@ -12369,6 +12479,7 @@ export function registerDocTools(
       }
       const preferStored = fromParent?.get("sys:flavour") !== "affine:surface";
       applySurfaceImageDefaultSize(block, target.parentBlock.get("sys:flavour"), preferStored);
+      verifyAttachments?.();
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(
@@ -12437,9 +12548,8 @@ export function registerDocTools(
       }
 
       const deleteRecursive = params.deleteChildren !== false;
-      const candidateIds = deleteRecursive
-        ? collectDescendantBlockIds(blocks, [params.blockId])
-        : [params.blockId];
+      const descendants = collectDescendantBlockIds(blocks, [params.blockId]);
+      const candidateIds = deleteRecursive ? descendants : [params.blockId];
       if (candidateIds.some(id => {
         const candidate = blocks.get(id);
         return candidate instanceof Y.Map && candidate.get("sys:flavour") === "affine:page";
@@ -12451,6 +12561,7 @@ export function registerDocTools(
         .filter((entry): entry is Record<string, unknown> => entry !== null);
       const deletedBlock = deletedBlocks.find(entry => entry.id === params.blockId) ?? null;
       const deletedIds = candidateIds.filter(id => blocks.get(id) instanceof Y.Map).reverse();
+      const verifyAttachments = protectDatabaseAttachmentSources(blocks, descendants);
       for (const id of deletedIds) blocks.delete(id);
       const deletedIdSet = new Set(deletedIds);
       removeDeletedBlockReferences(blocks, deletedIdSet);
@@ -12460,6 +12571,7 @@ export function registerDocTools(
       const prunedConnectors = ctx ? pruneBoundSurfaceConnectors(ctx.value, deletedIdSet) : [];
 
       pruneDeletedCanvasOwnership(blocks, [...deletedIds, ...prunedConnectors]);
+      verifyAttachments?.();
 
       const delta = pendingUpdate.finish();
       await pushPageDocUpdate(

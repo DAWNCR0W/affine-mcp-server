@@ -424,7 +424,7 @@ async function main() {
     const rowsAfterUnanchoredAdd = await call('read_database_cells', attachmentDatabase);
     expectEqual(rowsAfterUnanchoredAdd.rows.length, 0, 'unanchored attachment does not add a row');
 
-    await call('append_block', {
+    const firstAnchor = await call('append_block', {
       workspaceId: state.workspaceId,
       docId: state.docId,
       type: 'attachment',
@@ -432,6 +432,12 @@ async function main() {
     });
     const attachmentRow = await call('add_database_row', attachmentRowInput);
     await settle();
+    const removeAnchor = {
+      workspaceId: state.workspaceId,
+      docId: state.docId,
+      blockId: firstAnchor.blockId,
+    };
+    await expectToolFailure('delete_block', removeAnchor, 'last reachable attachment or image block');
     const attachmentAfterAdd = await call('read_database_cells', {
       workspaceId: state.workspaceId,
       docId: state.docId,
@@ -515,6 +521,8 @@ async function main() {
       rowBlockIds: [attachmentRow.rowBlockId],
     });
     expectArrayEqual(clearedAttachment.rows[0]?.cells.Attachments.value, [], 'cleared attachment cell');
+    const removedAnchor = await call('delete_block', removeAnchor);
+    expectEqual(removedAnchor.deleted, true, 'attachment block can be removed after clearing the cell');
 
     await call('delete_database_row', {
       workspaceId: state.workspaceId,

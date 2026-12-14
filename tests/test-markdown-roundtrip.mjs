@@ -537,6 +537,23 @@ function testExplicitUrlsAndEmailsStayLinked() {
   ]);
 }
 
+function testStandaloneRelativeLinksAndImages() {
+  const parsed = parseMarkdownToOperations([
+    '[README](./README.md)', '[Runbook](#runbook)', '![Architecture](./images/architecture.png)',
+  ].join('\n\n'));
+  assert.deepEqual(parsed.operations[0].deltas, [{ insert: 'README', attributes: { link: './README.md' } }]);
+  assert.deepEqual(parsed.operations[1].deltas, [{ insert: 'Runbook', attributes: { link: '#runbook' } }]);
+  assert.equal(parsed.operations[2].text, '![Architecture](./images/architecture.png)');
+  assert.equal(parsed.stats.unsupportedCount, 1);
+  assert.match(parsed.warnings[0], /relative.*plain text/);
+
+  const external = parseMarkdownToOperations('![Architecture](https://example.com/image.png)');
+  assert.deepEqual(external.operations, [
+    { type: 'bookmark', url: 'https://example.com/image.png', caption: 'Architecture' },
+  ]);
+  assert.match(external.warnings[0], /external image blobs are not auto-uploaded/);
+}
+
 testRenderCalloutAsAdmonition();
 testParseAdmonitionAsCallout();
 testOnlyUnformattedAdmonitionMarkersCreateCallouts();
@@ -558,4 +575,5 @@ testYTextDeltaCollection();
 testLinkedPageReferenceBoundaryExport();
 testFileNamesAndBareDomainsStayPlainText();
 testExplicitUrlsAndEmailsStayLinked();
+testStandaloneRelativeLinksAndImages();
 console.log('Markdown round-trip tests passed');

@@ -6,6 +6,7 @@ import {
   isInlineEmbedDelta,
 } from "./richText.js";
 import { markdownItMath } from "./math.js";
+import { isSafeUrlInput, normalizeBlockUrl } from "../urlSafety.js";
 
 type TokenLike = {
   type: string;
@@ -40,7 +41,12 @@ type ParseState = {
   warnings: string[];
   warningSet: Set<string>;
   unsupportedCount: number;
+  resolveSourceImage?: (url: string) => string | undefined;
 };
+
+function isRelativeLink(href: string): boolean {
+  return !/^(?:[a-z][a-z0-9+.-]*:|[/\\]{2})/i.test(href);
+}
 
 function addWarning(state: ParseState, warning: string): void {
   if (!state.warningSet.has(warning)) {
@@ -273,6 +279,7 @@ function renderInline(children: TokenLike[]): TextDelta[] {
       const token = children[i];
       switch (token.type) {
         case "text":
+        case "text_special":
         case "html_inline":
           output.push({ insert: token.content });
           break;
@@ -709,12 +716,14 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
 
         const children = inline.children ?? [];
         const singleLink = extractSingleLink(children);
-        if (singleLink && linkedPageIdFromHref(singleLink.href) === null) {
-          state.operations.push({
-            type: "bookmark",
-            url: singleLink.href,
-            caption: singleLink.text,
-          });
+        if (singleLink && linkedPageIdFromHref(singleLink.href) === null && !isRelativeLink(singleLink.href)) {
+          if (isSafeUrlInput(singleLink.href)) {
+            state.operations.push({ type: "bookmark", url: singleLink.href, caption: singleLink.text });
+          } else {
+            state.unsupportedCount += 1;
+            addWarning(state, "Standalone Markdown links with unsupported destinations were imported as plain text.");
+            state.operations.push({ type: "paragraph", text: singleLink.text });
+          }
           i = close + 1;
           break;
         }
@@ -722,14 +731,24 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
         if (children.length === 1 && children[0].type === "image") {
           const imageToken = children[0];
           const src = getAttr(imageToken, "src");
-          const alt = imageToken.content || undefined;
-          if (src) {
-            state.unsupportedCount += 1;
-            addWarning(state, "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
-            state.operations.push({ type: "bookmark", url: src, caption: alt });
+          const alt = deltaToString(renderInline(imageToken.children ?? [])) || imageToken.content || undefined;
+          if (isSafeUrlInput(src)) {
+            const url = normalizeBlockUrl(src, "bookmark");
+            const sourceId = url.startsWith("affine://blob/") ? state.resolveSourceImage?.(url) : undefined;
+            if (sourceId) {
+              state.operations.push({ type: "image", sourceId, caption: alt });
+            } else {
+              state.unsupportedCount += 1;
+              addWarning(state, url.startsWith("affine://blob/")
+                ? "Markdown images with AFFiNE blob references unavailable from the source document were imported as bookmarks."
+                : "Markdown images were imported as bookmark blocks (external image blobs are not auto-uploaded).");
+              state.operations.push({ type: "bookmark", url: src, caption: alt });
+            }
+            i = close + 1;
+            break;
           }
-          i = close + 1;
-          break;
+          state.unsupportedCount += 1;
+          addWarning(state, "Markdown images with relative, empty, or unsupported destinations were imported as plain text.");
         }
 
         const paragraphDeltas = renderInline(children);
@@ -853,12 +872,16 @@ function parseTokens(tokens: TokenLike[], start: number, end: number, state: Par
   }
 }
 
-export function parseMarkdownToOperations(markdown: string): MarkdownParseResult {
+export function parseMarkdownToOperations(
+  markdown: string,
+  resolveSourceImage?: (url: string) => string | undefined,
+): MarkdownParseResult {
   const state: ParseState = {
     operations: [],
     warnings: [],
     warningSet: new Set<string>(),
     unsupportedCount: 0,
+    resolveSourceImage,
   };
 
   const source = markdown ?? "";
