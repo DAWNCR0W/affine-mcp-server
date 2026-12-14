@@ -4786,6 +4786,7 @@ export function registerDocTools(
           const context = resolveInsertContext(blocks, normalized);
           const { blockId, block, flavour, extraBlocks } = createBlock(normalized, blocks, context.parentBlock.get("sys:flavour"));
           blocks.set(blockId, block);
+          applySurfaceImageDefaultSize(block, context.parentBlock.get("sys:flavour"));
           for (const extra of extraBlocks ?? []) {
             blocks.set(extra.blockId, extra.block);
           }

@@ -317,6 +317,8 @@ remain inline links. Relative images stay as text with a warning.
 Markdown exports report image references as lossy because the files are
 external to the Markdown. For a standalone `![caption](affine://blob/<key>)`,
 append and replace can reuse an image block reachable in the original document.
+When `append_markdown` targets the edgeless surface, the image starts at
+100 × 100, the same default as `append_block` without dimensions.
 A template's Markdown fallback can reuse an image from the source template in
 the same workspace. Fresh imports and unknown blob references produce bookmarks
 with a warning. External images are never downloaded automatically.
