@@ -80,7 +80,7 @@ export function coordinateTool(
     inputSchema: schema,
     handler: async (args: Record<string, any>, extra: any) => {
       const syncRows = name === "upsert_database_rows" || name === "import_database_csv";
-      const preview = (syncRows || name === "revert_doc_snapshot") ? args.dryRun !== false
+      const preview = (syncRows || name === "revert_doc_snapshot" || name === "restore_workspace_backup") ? args.dryRun !== false
         : (name === "auto_layout_canvas" || name === "mermaid_to_canvas") && args.mode !== "apply";
       if (write && !preview) assertToolSyncWritable(name);
       if (syncRows && !preview && !args.expectedRevision) {

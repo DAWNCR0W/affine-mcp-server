@@ -63,7 +63,7 @@ function knownAccessError(error: unknown): boolean {
 }
 
 /** Distinguish missing/denied docs from a broken upstream auth or permission API. */
-async function hasDocumentAccess(gql: SearchGraphQL, workspaceId: string, docId: string): Promise<boolean> {
+export async function hasDocumentAccess(gql: SearchGraphQL, workspaceId: string, docId: string): Promise<boolean> {
   try {
     const data = await gql.request<{ workspace?: { id?: string; pageMeta?: { __typename?: string } | null } }>(
       ACCESS_QUERY, { workspaceId, docId },

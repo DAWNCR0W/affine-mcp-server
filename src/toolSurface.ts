@@ -19,7 +19,9 @@ export const ALL_TOOLS = [
   "append_block",
   "append_markdown",
   "append_semantic_section",
+  "audit_workspace",
   "auto_layout_canvas",
+  "backup_workspace",
   "cleanup_blobs",
   "clear_doc_property",
   "compose_database_from_intent",
@@ -94,6 +96,7 @@ export const ALL_TOOLS = [
   "native_read_document",
   "native_search",
   "patch_doc_markdown",
+  "prepare_external_import",
   "preview_doc_changes",
   "publish_doc",
   "read_all_notifications",
@@ -108,10 +111,12 @@ export const ALL_TOOLS = [
   "replace_section",
   "resolve_comment",
   "restore_doc",
+  "restore_workspace_backup",
   "revert_doc_snapshot",
   "revoke_doc",
   "search_docs",
   "search_workspace",
+  "semantic_search",
   "set_doc_journal",
   "set_doc_property",
   "set_mindmap_layout",
@@ -143,6 +148,7 @@ export const ALL_TOOLS = [
   "update_workspace",
   "upload_blob",
   "upsert_database_rows",
+  "validate_workspace_backup",
   "verify_doc_changes",
 ] as const;
 
@@ -296,6 +302,12 @@ const TOOL_GROUPS: Record<ToolName, readonly string[]> = {
   create_doc_snapshot: ["docs", "docs.read", "read"],
   revert_doc_snapshot: ["docs", "docs.write", "write", "destructive"],
   get_operation_status: ["operations", "read"],
+  semantic_search: ["docs", "docs.read", "read"],
+  audit_workspace: ["docs", "docs.read", "read"],
+  backup_workspace: ["portability", "docs", "docs.read", "read"],
+  validate_workspace_backup: ["portability", "read"],
+  restore_workspace_backup: ["portability", "docs", "docs.write", "write"],
+  prepare_external_import: ["portability", "read"],
 };
 
 const READ_ONLY_TOOLS = new Set<ToolName>([
@@ -344,6 +356,11 @@ const READ_ONLY_TOOLS = new Set<ToolName>([
   "export_database_csv",
   "create_doc_snapshot",
   "get_operation_status",
+  "semantic_search",
+  "audit_workspace",
+  "backup_workspace",
+  "validate_workspace_backup",
+  "prepare_external_import",
 ]);
 
 const CORE_TOOLS = new Set<ToolName>([
@@ -422,7 +439,8 @@ const FOCUSED_PROFILES = {
     "get_capabilities", "list_docs", "search_workspace", "search_docs",
     "read_doc", "find_blocks", "get_doc_revision", "read_database_cells",
     "get_edgeless_canvas", "export_doc_markdown", "list_comments", "native_capabilities",
-    "native_read_document", "native_search", "verify_doc_changes",
+    "native_read_document", "native_search", "verify_doc_changes", "semantic_search",
+    "audit_workspace",
   ],
   project: [
     "get_capabilities", "list_docs", "search_workspace", "read_doc",
@@ -430,7 +448,7 @@ const FOCUSED_PROFILES = {
     "read_database_columns", "add_database_rows", "update_database_rows", "add_database_column",
     "add_database_view", "update_database_view", "list_tags", "add_tag_to_doc",
     "list_comments", "create_comment", "upsert_database_rows", "import_database_csv",
-    "export_database_csv", "get_operation_status",
+    "export_database_csv", "get_operation_status", "prepare_external_import",
   ],
   canvas: [
     "get_capabilities", "list_docs", "search_workspace", "read_doc",
@@ -447,13 +465,15 @@ const FOCUSED_PROFILES = {
     "read_database_columns", "add_database_rows", "update_database_rows", "preview_doc_changes",
     "patch_doc_markdown", "replace_section", "verify_doc_changes", "upsert_database_rows",
     "import_database_csv", "export_database_csv", "get_operation_status", "create_doc_snapshot",
-    "revert_doc_snapshot",
+    "revert_doc_snapshot", "prepare_external_import", "audit_workspace", "semantic_search",
   ],
   migration: [
     "get_capabilities", "list_docs", "search_workspace", "read_doc",
     "get_doc_revision", "create_doc_from_markdown", "export_with_fidelity_report", "analyze_doc_fidelity",
     "export_doc_markdown", "get_blob", "upload_blob", "list_workspace_tree",
     "import_database_csv", "export_database_csv", "upsert_database_rows", "get_operation_status",
+    "prepare_external_import", "audit_workspace", "backup_workspace", "validate_workspace_backup",
+    "restore_workspace_backup",
   ],
 } as const satisfies Record<string, readonly ToolName[]>;
 

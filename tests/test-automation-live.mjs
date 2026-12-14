@@ -91,9 +91,13 @@ async function verifyPersistedOperations(workspaceId) {
   const replayed = await call('create_doc', request, 'operation_already_applied');
   assert.equal(replayed.operation.receipt.docId, created.docId);
   await call('create_doc', { ...request, content: 'Conflicting request' }, 'operation_id_conflict');
-  const documents = await call('list_docs', { workspaceId });
-  assert.deepEqual(documents.edges.filter(edge => edge.node?.title === request.title).map(edge => edge.node.id),
-    [created.docId], 'Repeated requests must preserve the one native document');
+  // Inspect the committed workspace metadata directly. The GraphQL list can
+  // still be indexing this page immediately after the socket acknowledgement.
+  const documents = await call('search_docs', { workspaceId, query: request.title, matchMode: 'exact' });
+  assert.equal(documents.totalCount, 1);
+  assert.deepEqual(documents.results.map(page => page.docId), [created.docId],
+    'Repeated requests must preserve the one native document');
+  assert.match((await readDoc({ workspaceId, docId: created.docId })).markdown, /One authoring request/);
   console.log('PASS operation status survives reconnect and prevents repeated or conflicting writes');
 }
 
@@ -320,11 +324,13 @@ try {
   connection = await connect();
   ({ id: workspaceId } = await call('create_workspace', { name: testResourceName('automation-live') }));
   assert.ok(workspaceId, 'Expected an isolated automation workspace');
-  await verifyPersistedOperations(workspaceId);
-  await verifyTextAuthoring(workspaceId);
-  await verifyDatabaseAutomation(workspaceId);
-  await verifyCanvasAutomation(workspaceId);
-  await verifySnapshotAutomation(workspaceId);
+  for (const verify of [
+    verifyPersistedOperations, verifyTextAuthoring, verifyDatabaseAutomation,
+    verifyCanvasAutomation, verifySnapshotAutomation,
+  ]) {
+    try { await verify(workspaceId); }
+    catch (error) { errors.push(error); }
+  }
 } catch (error) {
   errors.push(error);
 } finally {

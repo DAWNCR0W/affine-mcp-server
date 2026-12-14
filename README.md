@@ -191,6 +191,10 @@ workspaces require the protocol-2 override. Writes require a separate
 
 ## Tool Surface
 
+For ongoing workspace maintenance, [audit broken references and duplicate pages](docs/workspace-audit.md), [rank matching passages locally](docs/semantic-search.md), or [back up and restore selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. The bundle contains private document data, so store it with the same protections as the originals.
+
+Use `prepare_external_import` with [document exports](docs/integration-documents.md) from Obsidian, Notion, Google Docs or Confluence, or [record exports](docs/integration-rows.md) from GitHub, Sheets, Jira or Notion. It converts caller-provided data locally. Review the warnings and preview the destination changes before writing.
+
 For repeated writes, enable [operation receipts](docs/operations.md). Use a new operation ID for each intended write and check the original receipt after an interrupted request. [Temporary snapshots](docs/snapshots.md) support an explicit, revision-checked revert within a running server.
 
 - [Patch selected text blocks](docs/markdown-patch.md) without replacing the surrounding page.

@@ -57,6 +57,12 @@ const documentCreationFailureFields: OutputSpec["fields"] = {
  * fields remain backward compatible until they are promoted into this map.
  */
 const OUTPUT_SPECS = {
+  prepare_external_import: fallible(spec({ kind: "string", provider: "string", nextTool: "string", count: "number", warnings: "stringArray" }), { documents: "unknownArray", rows: "unknownArray", keyColumn: "string" }),
+  restore_workspace_backup: fallible(spec({ ok: "boolean", status: "string", workspaceId: "string", sourceWorkspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", documents: "unknownArray", warnings: "stringArray" })),
+  validate_workspace_backup: fallible(spec({ ok: "boolean", sourceWorkspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", sizeBytes: "number" })),
+  backup_workspace: fallible(spec({ ok: "boolean", workspaceId: "string", manifestSha256: "string", documentCount: "number", blobCount: "number", sizeBytes: "number", bundle: "object" })),
+  audit_workspace: fallible(spec({ workspaceId: "string", coverage: "object", documents: "unknownArray", duplicateTitles: "unknownArray", duplicateContent: "unknownArray", incomingBacklinks: "unknownArray", referenceIssues: "unknownArray", orphanCandidates: "unknownArray", cleanupPlan: "stringArray", warnings: "stringArray" })),
+  semantic_search: fallible(spec({ workspaceId: "string", model: "object", coverage: "object", results: "unknownArray", warnings: "stringArray" })),
   get_operation_status: fallible(spec({ operationId: "string", state: "string" }), { tool: "string", startedAt: "string", finishedAt: "string", receipt: "object", recoveryGuidance: "string" }),
   revert_doc_snapshot: fallible(spec({ ok: "boolean", status: "string", workspaceId: "string", docId: "string", snapshotId: "string", revision: "string", snapshotRevision: "string", changed: "boolean" })),
   create_doc_snapshot: fallible(spec({ ok: "boolean", snapshotId: "string", workspaceId: "string", docId: "string", revision: "string", sha256: "string", sizeBytes: "number", expiresAt: "string" })),

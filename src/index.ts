@@ -1,5 +1,9 @@
 import "./nodeRuntime.js";
 import { createHash, randomUUID } from "node:crypto";
+import { registerAuditTools } from "./tools/audit.js";
+import { registerSemanticTools } from "./tools/semantic.js";
+import { registerBackupTools } from "./tools/backup.js";
+import { registerIntegrationTools } from "./tools/integrations.js";
 import { registerPatchTools } from "./tools/patch.js";
 import { registerOperationTools } from "./tools/operations.js";
 import { registerSnapshotTools } from "./tools/snapshots.js";
@@ -257,6 +261,10 @@ async function buildServer(beginToolCall?: () => () => void, callerPolicy?: Acce
   console.error(`[affine-mcp] Enabled tools: ${enabledTools.length}/${toolFilter.totalToolCount}`);
 
   if (toolFilter.mode !== "extended") registerNativeTools(server, gql, nativeDefaults);
+  registerSemanticTools(server, gql, { workspaceId: config.defaultWorkspaceId });
+  registerAuditTools(server, gql, { workspaceId: config.defaultWorkspaceId });
+  registerBackupTools(server, gql, { workspaceId: config.defaultWorkspaceId });
+  registerIntegrationTools(server);
   registerPatchTools(server, gql, { workspaceId: config.defaultWorkspaceId });
   registerOperationTools(server, operations);
   registerSnapshotTools(server, gql, { workspaceId: config.defaultWorkspaceId, scope });

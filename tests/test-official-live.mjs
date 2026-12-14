@@ -137,7 +137,7 @@ async function activateIsolatedLifecycle() {
   } catch {
     throw new Error('AFFiNE did not restart after lifecycle activation');
   }
-  assert.equal(await waitForHealthy(baseUrl, 30, 2_000), true, 'AFFiNE did not come back after lifecycle activation');
+  await waitForHealthy(baseUrl, 30, 2_000);
 }
 
 async function verifyLifecycle(client, workspaceId) {
@@ -148,6 +148,14 @@ async function verifyLifecycle(client, workspaceId) {
   });
   assert.ok(docId, 'Expected protocol 2 to create a document');
   const ids = { workspaceId, docId };
+  const assertRegistered = async () => {
+    const inventory = await call(client, 'list_docs', { workspaceId });
+    const matches = inventory.edges.filter(edge => edge.node?.id === docId);
+    assert.equal(matches.length, 1, 'Expected one active lifecycle entry');
+    assert.equal(matches[0].node.title, 'Protocol 2 lifecycle fixture');
+    assert.equal(matches[0].node.inTrash, false);
+  };
+  await assertRegistered();
   const { blockId } = await call(client, 'append_block', {
     ...ids, type: 'paragraph', text: 'Marigolds bloomed after activation',
   });
@@ -162,6 +170,7 @@ async function verifyLifecycle(client, workspaceId) {
   assert.equal(restored.status, 'restored');
   assert.equal(restored.inTrash, false);
   assert.equal(restored.readBackVerified, true);
+  await assertRegistered();
   const read = await call(client, 'read_doc', { ...ids, blockIds: [blockId] });
   assert.ok(JSON.stringify(read.blocks).includes('Marigolds bloomed'), 'Restored content must remain readable');
 

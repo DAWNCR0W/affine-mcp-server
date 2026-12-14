@@ -49,8 +49,19 @@ IDs, linked-document row targets, internal document links, and links parsed from
 Markdown and database imports. Block placements still refer to blocks inside their target document.
 Opaque embeds with HTML, design payloads, or an explicit iframe URL are
 unavailable under document scope. Direct `append_block` calls also reject raw
-image and attachment keys because the keys have workspace scope. Callers cannot use future unclassified tools
-to expand the scope.
+image and attachment keys because the keys have workspace scope. Callers
+cannot use future unclassified tools to expand the scope.
+
+The audit and semantic search tools require explicit permitted `docIds` when
+the connection is document-scoped. Semantic search always requires selected
+documents. Backup includes referenced blobs and requires explicit document IDs.
+A document allowlist disables it. A restore creates new pages,
+so it is unavailable with a document allowlist. An actual restore requires
+`dryRun: false` and `confirmWorkspaceId` matching the selected workspace.
+
+Backup validation and external import preparation work entirely with data
+supplied by the caller. They do not read local files or call AFFiNE. A valid
+backup still requires separate authorization to restore it.
 
 Use AFFiNE credentials with the permissions needed for the job. These filters
 narrow MCP operations and cannot grant AFFiNE permissions. Client OAuth
@@ -61,7 +72,6 @@ settings.
 
 See [configuration and deployment](configuration-and-deployment.md) for
 transport and credential setup.
-
 
 ### Scope by OAuth caller
 

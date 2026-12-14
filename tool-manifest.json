@@ -16,7 +16,9 @@
     "append_block",
     "append_markdown",
     "append_semantic_section",
+    "audit_workspace",
     "auto_layout_canvas",
+    "backup_workspace",
     "cleanup_blobs",
     "clear_doc_property",
     "compose_database_from_intent",
@@ -91,6 +93,7 @@
     "native_read_document",
     "native_search",
     "patch_doc_markdown",
+    "prepare_external_import",
     "preview_doc_changes",
     "publish_doc",
     "read_all_notifications",
@@ -105,10 +108,12 @@
     "replace_section",
     "resolve_comment",
     "restore_doc",
+    "restore_workspace_backup",
     "revert_doc_snapshot",
     "revoke_doc",
     "search_docs",
     "search_workspace",
+    "semantic_search",
     "set_doc_journal",
     "set_doc_property",
     "set_mindmap_layout",
@@ -140,6 +145,7 @@
     "update_workspace",
     "upload_blob",
     "upsert_database_rows",
+    "validate_workspace_backup",
     "verify_doc_changes"
   ]
 }

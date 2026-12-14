@@ -161,6 +161,8 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_ALLOWED_WORKSPACES` | Optional comma-separated workspace IDs. See [access policy](access-policy.md). |
 | `AFFINE_ALLOWED_DOCUMENTS` | Comma-separated workspaceId/docId pairs. Hides unscoped operations. |
 | `AFFINE_ALLOWED_TOOLS` | Comma-separated tool names, further restricted by profile and denied groups. |
+| `AFFINE_SEMANTIC_OLLAMA_URL` | Optional loopback Ollama URL for [semantic search](semantic-search.md). Used only when explicitly requested. |
+| `AFFINE_SEMANTIC_OLLAMA_MODEL` | Local embedding model served by that Ollama instance. |
 | `AFFINE_OPERATION_DIR` | Absolute private directory for [durable operation receipts](operations.md). Required for operation IDs and status lookups. |
 | `AFFINE_CALLER_POLICIES_JSON` | Optional [per-subject restrictions](caller-policies.md) for verified HTTP OAuth callers. |
 | `AFFINE_WS_PROTOCOL_2_WRITES` | Opt in to verified lifecycle writes on a compatible deployment. |
@@ -507,7 +509,18 @@ Example:
 }
 ```
 
-Available profiles:
+The connection mode sets the upper bound on available tools. The default `extended` mode excludes official MCP calls. Choose `hybrid` to expose both sets, or `native` with the `knowledge` profile to use the official reads alone. See [setup](setup.md).
+
+| Focused profile | Intended workflow |
+| --- | --- |
+| `essentials` | Search, inspect and patch selected document blocks |
+| `knowledge` | Read, search and audit documents without granting writes |
+| `project` | Manage databases, import keyed rows, and discuss tasks |
+| `canvas` | Create and arrange native diagrams and mindmaps |
+| `automation` | Run repeatable document and database changes with receipts |
+| `migration` | Prepare external exports, transfer selected native pages and verify backups |
+
+Existing profiles remain available.
 
 - `full`: expose the complete public tool surface; this is the default outside OAuth mode
 - `compact`: expose the capabilities and permissions of `full`, using the batch tools for the single-item calls documented below

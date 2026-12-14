@@ -32,7 +32,7 @@ const documentIdAliases = new Map([
 ]);
 
 const workspaceTools = new Set([
-  "add_doc_to_collection", "add_organize_link", "add_tag_to_doc", "cleanup_blobs",
+  "add_doc_to_collection", "add_organize_link", "add_tag_to_doc", "backup_workspace", "cleanup_blobs",
   "clear_doc_property", "create_collection", "create_comment", "create_custom_property",
   "create_doc", "create_doc_from_markdown", "create_folder", "create_mindmap",
   "create_semantic_page", "create_tag", "create_workspace_blueprint", "delete_blob",
@@ -41,8 +41,8 @@ const workspaceTools = new Set([
   "get_orphan_docs", "instantiate_template_native", "list_children", "list_collections",
   "list_doc_properties", "list_docs", "list_docs_by_tag", "list_organize_nodes", "list_tags",
   "list_workspace_tree", "move_doc", "move_organize_node", "publish_doc",
-  "remove_doc_from_collection", "remove_tag_from_doc", "rename_folder", "revoke_doc",
-  "search_docs", "search_workspace", "set_doc_journal", "set_doc_property", "update_collection",
+  "remove_doc_from_collection", "remove_tag_from_doc", "rename_folder", "restore_workspace_backup", "revoke_doc",
+  "search_docs", "set_doc_journal", "set_doc_property", "update_collection",
   "update_collection_rules", "update_folder_icon", "upload_blob",
 ]);
 
@@ -55,7 +55,9 @@ const accountTools = new Set([
   "update_settings",
 ]);
 
-const localTools = new Set(["get_capabilities"]);
+const localTools = new Set(["get_capabilities", "prepare_external_import", "validate_workspace_backup"]);
+const selectedDocumentTools = new Set(["search_workspace", "native_search", "semantic_search", "audit_workspace"]);
+const requiresSelectedDocuments = new Set(["backup_workspace", "semantic_search"]);
 
 // The native endpoint has separately configured credentials and workspace.
 // Federated search may use that endpoint as well as ordinary workspace tools.
@@ -92,12 +94,12 @@ function readList(env: NodeJS.ProcessEnv, name: string): string[] | undefined {
 function knownTool(name: string): boolean {
   return localTools.has(name) || documentTools.has(name) || documentIdAliases.has(name)
     || workspaceTools.has(name) || workspaceIdAliases.has(name) || accountTools.has(name)
-    || nativeTools.has(name);
+    || nativeTools.has(name) || selectedDocumentTools.has(name);
 }
 
 function workspaceTool(name: string): boolean {
   return documentTools.has(name) || documentIdAliases.has(name)
-    || workspaceTools.has(name) || workspaceIdAliases.has(name) || nativeTools.has(name);
+    || workspaceTools.has(name) || workspaceIdAliases.has(name) || nativeTools.has(name) || selectedDocumentTools.has(name);
 }
 
 function deny(): never {
@@ -233,8 +235,7 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
     if (allowedTools && !allowedTools.has(name)) return false;
     if (!allowedTools && !allowedWorkspaces && !documents) return true;
     if (localTools.has(name)) return true;
-    if (documents) return documentTools.has(name) || documentIdAliases.has(name)
-      || name === "search_workspace" || name === "native_search";
+    if (documents) return documentTools.has(name) || documentIdAliases.has(name) || selectedDocumentTools.has(name);
     if (allowedWorkspaces) return workspaceTool(name);
     return knownTool(name);
   }
@@ -252,6 +253,9 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
       if (!validId(workspaceId) || (allowedWorkspaces && !allowedWorkspaces.has(workspaceId))) deny();
       // Native AFFiNE auth is bound to the server's configured default workspace.
       if (nativeTools.has(name) && workspaceId !== defaultWorkspaceId) deny();
+      if ((requiresSelectedDocuments.has(name) || (documents && selectedDocumentTools.has(name)))
+        && (!Array.isArray(args.docIds) || !args.docIds.length)) deny();
+      if (name === "restore_workspace_backup" && args.dryRun === false && args.confirmWorkspaceId !== workspaceId) deny();
       if (!documents) {
         const alias = documentIdAliases.get(name);
         if (alias && !ordinaryDocumentId(args[alias], workspaceId)) deny();
@@ -261,10 +265,8 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
       const allowedDocs = documents.get(workspaceId);
       if (!allowedDocs) deny();
       if (name === "append_block" && args.sourceId !== undefined) deny();
-      if (name === "search_workspace" || name === "native_search") {
-        if (!Array.isArray(args.docIds) || !args.docIds.length) deny();
-        if (name === "search_workspace" && args.mode !== undefined && args.mode !== "scan") deny();
-      } else {
+      if (name === "search_workspace" && args.mode !== undefined && args.mode !== "scan") deny();
+      if (!selectedDocumentTools.has(name)) {
         const primaryDoc = args[documentIdAliases.get(name) ?? "docId"];
         if (typeof primaryDoc !== "string" || !allowedDocs.has(primaryDoc)) deny();
       }

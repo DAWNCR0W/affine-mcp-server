@@ -692,6 +692,8 @@ node ownership is rejected before persistence.
 
 ## Additional workflows
 
+For [workspace audits](workspace-audit.md), [semantic search](semantic-search.md), [native backups](workspace-backup.md) and external imports, start with the selection and size limits. Import guides cover [record providers](integration-rows.md) and [document providers](integration-documents.md).
+
 See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [Mermaid](mermaid.md), [canvas layout](diagrams.md), [snapshot recovery](snapshots.md) and [operation receipt](operations.md) guides.
 
 | Tool | Purpose | Notes |
@@ -712,3 +714,9 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
 | `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Requires revision and confirmation to apply |
 | `get_operation_status` | Check a durable write receipt | Requires local storage and the same caller identity |
+| `semantic_search` | Rank passages from selected documents | Local corpus model by default. Optional loopback Ollama embeddings |
+| `audit_workspace` | Audit document links and duplicates | Read-only diagnosis with a bounded cleanup plan |
+| `backup_workspace` | Export selected native documents with Markdown and blobs | Returns a portable bundle and digest |
+| `validate_workspace_backup` | Check an inline backup without restoring it | Verifies the manifest and its contents |
+| `restore_workspace_backup` | Restore native pages into a target workspace | Creates new documents after preview and confirmation |
+| `prepare_external_import` | Normalize external exports into Markdown or keyed records | Local conversion only. Inspect warnings before writing |

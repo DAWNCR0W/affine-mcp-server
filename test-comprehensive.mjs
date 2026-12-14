@@ -19,9 +19,31 @@ const XDG_CONFIG_HOME = testTempPath('comprehensive-config');
 const BLOB_UPLOAD_ROOT = testTempPath('comprehensive-blob-upload');
 const TOOL_TIMEOUT_MS = Number(process.env.MCP_TOOL_TIMEOUT_MS || '60000');
 const MANIFEST_PATH = path.join(process.cwd(), 'tool-manifest.json');
-const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools;
+// This runner verifies extended mode. The official tools use a separate
+// workspace credential exercised in the isolated MCP integration suite.
+const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools
+  .filter(name => !name.startsWith('native_'));
 const ASSUME_FOCUSED_COVERAGE = process.env.AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE === 'true';
 const FOCUSED_TOOL_COVERAGE = new Map([
+  ['search_workspace', 'test-workspace-search.mjs'],
+  ['get_operation_status', 'test-automation-live.mjs'],
+  ['preview_doc_changes', 'test-automation-live.mjs'],
+  ['patch_doc_markdown', 'test-automation-live.mjs'],
+  ['replace_section', 'test-automation-live.mjs'],
+  ['verify_doc_changes', 'test-automation-live.mjs'],
+  ['upsert_database_rows', 'test-automation-live.mjs'],
+  ['import_database_csv', 'test-automation-live.mjs'],
+  ['export_database_csv', 'test-automation-live.mjs'],
+  ['mermaid_to_canvas', 'test-automation-live.mjs'],
+  ['auto_layout_canvas', 'test-automation-live.mjs'],
+  ['create_doc_snapshot', 'test-automation-live.mjs'],
+  ['revert_doc_snapshot', 'test-automation-live.mjs'],
+  ['semantic_search', 'test-portability-live.mjs'],
+  ['audit_workspace', 'test-portability-live.mjs'],
+  ['backup_workspace', 'test-portability-live.mjs'],
+  ['validate_workspace_backup', 'test-portability-live.mjs'],
+  ['restore_workspace_backup', 'test-portability-live.mjs'],
+  ['prepare_external_import', 'test-portability-live.mjs'],
   ['add_database_rows', 'test-database-batch.mjs'],
   ['add_doc_to_collection', 'test-organize-tools.mjs'],
   ['add_organize_link', 'test-organize-tools.mjs'],

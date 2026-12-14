@@ -55,6 +55,21 @@ workspace.assertAllowed("read_doc", { workspaceId: "beta", docId: "draft" });
 workspace.assertAllowed("get_workspace", { id: "beta" });
 workspace.assertAllowed("update_workspace", { id: "alpha", public: false });
 workspace.assertAllowed("search_workspace", { query: "needle" });
+workspace.assertAllowed("audit_workspace", { workspaceId: "beta" });
+workspace.assertAllowed("backup_workspace", { workspaceId: "beta", docIds: ["draft"] });
+workspace.assertAllowed("semantic_search", { query: "needle", docIds: ["draft"] });
+workspace.assertAllowed("restore_workspace_backup", { workspaceId: "beta", dryRun: true });
+workspace.assertAllowed("restore_workspace_backup", {
+  workspaceId: "beta", dryRun: false, confirmWorkspaceId: "beta",
+});
+rejected(workspace, "backup_workspace", { workspaceId: "beta" });
+rejected(workspace, "backup_workspace", { workspaceId: "beta", docIds: ["beta"] });
+rejected(workspace, "semantic_search", { query: "needle" });
+rejected(workspace, "restore_workspace_backup", { workspaceId: "outside", dryRun: true });
+rejected(workspace, "restore_workspace_backup", { workspaceId: "beta", dryRun: false });
+rejected(workspace, "restore_workspace_backup", {
+  workspaceId: "beta", dryRun: false, confirmWorkspaceId: "alpha",
+});
 workspace.assertAllowed("native_search", { workspaceId: "alpha", query: "needle" });
 rejected(workspace, "read_doc", { workspaceId: "outside", docId: "draft" });
 rejected(workspace, "read_doc", { workspaceId: "alpha ", docId: "draft" });
@@ -86,6 +101,15 @@ const restricted = createAccessPolicy({
 restricted.assertAllowed("read_doc", { docId: "draft" });
 restricted.assertAllowed("find_blocks", { workspaceId: "beta", docId: "other", query: "needle" });
 restricted.assertAllowed("get_capabilities", { view: "summary" });
+restricted.assertAllowed("validate_workspace_backup", {
+  bundle: { sourceWorkspaceId: "outside", documents: [{ docId: "outside-document" }] },
+});
+restricted.assertAllowed("prepare_external_import", { content: "supplied by the caller" });
+restricted.assertAllowed("audit_workspace", { docIds: ["draft", "reference"] });
+restricted.assertAllowed("semantic_search", { query: "needle", docIds: ["draft"] });
+rejected(restricted, "audit_workspace", { maxDocuments: 3 });
+rejected(restricted, "audit_workspace", { docIds: ["draft", "outside"] });
+rejected(restricted, "semantic_search", { query: "needle", docIds: ["reference", "outside"] });
 restricted.assertAllowed("native_read_document", { docId: "reference" });
 restricted.assertAllowed("native_search", { query: "needle", docIds: ["draft", "reference"] });
 rejected(restricted, "native_search", { query: "needle" });
@@ -108,11 +132,11 @@ rejected(restricted, "search_workspace", { query: "needle", mode: "scan", docIds
 rejected(restricted, "native_read_document", { workspaceId: "beta", docId: "other" });
 
 for (const name of [
-  "add_tag_to_doc", "create_comment", "create_doc", "create_workspace_blueprint", "find_doc_by_title",
+  "add_tag_to_doc", "backup_workspace", "create_comment", "create_doc", "create_workspace_blueprint", "find_doc_by_title",
   "get_blob", "get_collection", "get_orphan_docs", "get_workspace", "instantiate_template_native",
   "list_children", "list_doc_properties", "list_docs", "list_docs_by_tag", "list_organize_nodes",
   "list_tags", "list_workspace_tree", "move_doc", "native_capabilities",
-  "publish_doc", "read_all_notifications", "search_docs", "upload_blob",
+  "publish_doc", "read_all_notifications", "restore_workspace_backup", "search_docs", "upload_blob",
 ]) {
   assert.equal(restricted.isVisible(name), false, name);
   rejected(restricted, name, { workspaceId: "alpha", docId: "draft" });

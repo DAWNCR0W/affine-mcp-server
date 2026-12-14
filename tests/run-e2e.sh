@@ -340,6 +340,33 @@ echo "=== Building MCP server ==="
 cd "$PROJECT_DIR"
 npm run build
 
+# Lifecycle activation applies to the whole database. CI uses a separate,
+# disposable Compose stack. Local and canary runs exercise both phases.
+case "${AFFINE_E2E_PHASE:-all}" in
+  lifecycle)
+    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" != 1 || "$AFFINE_REVISION" != "0.27.5-beta.6" ]]; then
+      echo "Lifecycle verification requires the isolated beta test stack." >&2
+      exit 1
+    fi
+    AFFINE_E2E_PROTOCOL_2=1 node "$SCRIPT_DIR/test-official-live.mjs"
+    exit 0
+    ;;
+  extended)
+    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" != 1 ]]; then
+      echo "Extended verification requires an isolated Compose project." >&2
+      exit 1
+    fi
+    ensure_affine_ui_ready
+    node "$SCRIPT_DIR/test-database-schema.mjs"
+    node "$SCRIPT_DIR/test-database-ui-rows.mjs"
+    node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive
+    AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE=true node "$PROJECT_DIR/test-comprehensive.mjs"
+    exit 0
+    ;;
+  standard|all) ;;
+  *) echo "Unknown E2E test phase." >&2; exit 1 ;;
+esac
+
 # --- Step 4: Run the manifest-defined release integration suite ---
 echo ""
 echo "=== Running release integration suite ==="
@@ -355,7 +382,7 @@ npx playwright test --config "$SCRIPT_DIR/playwright/playwright.config.ts"
 # (including browser tests) have finished and only on the isolated stack.
 case "$AFFINE_REVISION" in
   0.27.5-beta.6|2026.12.12-canary.905)
-    if [[ "${AFFINE_E2E_OFFICIAL_MCP:-0}" == "1" ]]; then
+    if [[ "${AFFINE_E2E_PHASE:-all}" == all && "${AFFINE_E2E_OFFICIAL_MCP:-0}" == "1" ]]; then
       echo "=== Verifying protocol 2 workspace lifecycle writes ==="
       AFFINE_E2E_PROTOCOL_2=1 node "$SCRIPT_DIR/test-official-live.mjs"
     fi
