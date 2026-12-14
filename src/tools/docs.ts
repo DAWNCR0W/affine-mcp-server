@@ -5722,28 +5722,48 @@ export function registerDocTools(
     socket: WorkspaceSocket, workspaceId: string, ids: string[], allowUnavailable = false,
   ): Promise<Map<string, string | null>> {
     const titles = new Map<string, string | null>();
-    for (let offset = 0; offset < ids.length; offset += 8) {
-      const reads = ids.slice(offset, offset + 8).map(async docId => {
-        const snapshot = await loadDoc(socket, workspaceId, docId);
-        if (snapshot.notFound === true) return;
-        if (typeof snapshot.missing !== "string") {
-          throw new ToolFailure("AFFiNE did not return an authoritative document snapshot.", "doc_lifecycle_unconfirmed");
+    const ackTimeoutMs = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS);
+    // A list page should keep its inventory even when upstream title reads stall.
+    const budgetMs = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
+    const deadline = allowUnavailable ? performance.now() + budgetMs : Infinity;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let complete = false;
+    const timeRemaining = () => !complete && performance.now() < deadline;
+    const budget = allowUnavailable
+      ? new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs); })
+      : undefined;
+    try {
+      for (let offset = 0; offset < ids.length && timeRemaining(); offset += 8) {
+        const reads = ids.slice(offset, offset + 8).map(async docId => {
+          const snapshot = await loadDoc(socket, workspaceId, docId);
+          if (!timeRemaining() || snapshot.notFound === true) return;
+          if (typeof snapshot.missing !== "string") {
+            throw new ToolFailure("AFFiNE did not return an authoritative document snapshot.", "doc_lifecycle_unconfirmed");
+          }
+          const doc = new Y.Doc();
+          try {
+            Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+            const blocks = doc.getMap("blocks");
+            const pageId = findBlockIdByFlavour(blocks, "affine:page");
+            const page = pageId ? findBlockById(blocks, pageId) : null;
+            const title = asBlockText(page?.get("prop:title")) || null;
+            if (timeRemaining()) titles.set(docId, title);
+          } finally {
+            doc.destroy();
+          }
+        });
+        if (budget) {
+          const done = await Promise.race([Promise.allSettled(reads), budget]);
+          if (done === undefined) break;
+        } else {
+          await Promise.all(reads);
         }
-        const doc = new Y.Doc();
-        try {
-          Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-          const blocks = doc.getMap("blocks");
-          const pageId = findBlockIdByFlavour(blocks, "affine:page");
-          const page = pageId ? findBlockById(blocks, pageId) : null;
-          titles.set(docId, asBlockText(page?.get("prop:title")) || null);
-        } finally {
-          doc.destroy();
-        }
-      });
-      if (allowUnavailable) await Promise.allSettled(reads);
-      else await Promise.all(reads);
+      }
+      return titles;
+    } finally {
+      complete = true;
+      clearTimeout(timer);
     }
-    return titles;
   }
 
   async function readWorkspaceSearchPages(socket: WorkspaceSocket, workspaceId: string, meta: Y.Map<any>) {

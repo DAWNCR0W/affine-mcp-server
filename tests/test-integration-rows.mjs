@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { z } from "zod/v3";
 import { convertExternalRows } from "../dist/integrations/rows.js";
-import { prepareExternalImport } from "../dist/tools/integrations.js";
+import { prepareExternalImport, registerIntegrationTools } from "../dist/tools/integrations.js";
 import { createResponseFixture, databaseDocId, databaseBlockId } from "./support/response-fixture.mjs";
 
 const issue = {
@@ -125,6 +126,33 @@ assert.throws(() => convertExternalRows("notion_database", [notion, { ...notion,
 assert.throws(() => convertExternalRows("notion_database", [{ ...notion, id: "No UUID" }]), /valid page UUID/);
 assert.throws(() => convertExternalRows("unsupported", []), /Unsupported external row provider/);
 
+const registered = new Map();
+registerIntegrationTools({
+  registerTool(name, definition, handler) { registered.set(name, { schema: z.object(definition.inputSchema), handler }); },
+});
+const externalImport = registered.get("prepare_external_import");
+const callImport = async request => externalImport.handler(externalImport.schema.parse(request));
+await assert.rejects(callImport({
+  provider: "github_issues",
+  payload: [issue],
+  options: { mapping: { title: "Title", " title": "Other" } },
+}), /Unsupported source field ' title'/);
+assert.equal((await callImport({
+  provider: "github_issues", payload: [issue], options: { mapping: { title: " Name " } },
+})).structuredContent.rows[0].Name, issue.title);
+
+const wideSheet = (count, prefix = "") => {
+  const headers = ["K", ...Array.from({ length: 98 }, (_, index) => prefix + "Field " + index)];
+  const records = Array.from({ length: count }, (_, index) => [String(index), ...Array(98).fill("x")]);
+  return { provider: "google_sheets", payload: { values: [headers, ...records] }, options: { sourceId: "wide", keyField: "K" } };
+};
+const nearNodeLimit = prepareExternalImport(wideSheet(198));
+assert.equal(nearNodeLimit.count, 198);
+assert.equal(Object.keys(nearNodeLimit.rows[197]).length, 100);
+assert.equal(nearNodeLimit.rows[197]["External ID"], "google_sheets:wide:197");
+assert.throws(() => prepareExternalImport(wideSheet(199)), { code: "external_import_limit" });
+assert.throws(() => prepareExternalImport(wideSheet(198, "h".repeat(120))), /2 MiB/);
+
 const fixture = await createResponseFixture();
 try {
   const columns = fixture.docs.get(databaseDocId).getMap("blocks").get(databaseBlockId).get("prop:columns");
@@ -150,6 +178,22 @@ try {
   assert.equal(reopened.rows[0].cells.Notes.value, "첫 줄\n두 번째 줄, \"인용\"");
   assert.equal(reopened.rows[1].title, "=1+1");
   assert.equal((await fixture.call(prepared.nextTool, args)).unchanged, 2);
+
+  const preparedClear = prepareExternalImport({
+    provider: "google_sheets",
+    payload: { values: [["External ID", "Memo"], ["ID 1", ""], ["ID 2"]] },
+    options: { ...sheetOptions, keyColumn: "external", mapping: { Memo: "notes" } },
+  });
+  assert.equal(preparedClear.rows[0].notes, "");
+  assert.equal(Object.hasOwn(preparedClear.rows[1], "notes"), false);
+  const clearArgs = { ...args, rows: preparedClear.rows };
+  const clearPreview = await fixture.call(preparedClear.nextTool, clearArgs);
+  assert.deepEqual(clearPreview.rows.map(row => row.changedColumns), [["notes"], []]);
+  await fixture.call(preparedClear.nextTool, { ...clearArgs, dryRun: false, expectedRevision: clearPreview.revision });
+  const cleared = await fixture.call("read_database_cells", {
+    docId: databaseDocId, databaseBlockId, rowBlockIds: [save.rows[0].rowBlockId],
+  });
+  assert.equal(cleared.rows[0].cells.Notes.value, null);
 } finally {
   await fixture.close();
 }

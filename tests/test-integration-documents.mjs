@@ -24,6 +24,24 @@ assert.match(obsidian.documents[0].markdown, /```md\n\[\[Design\]\]\n```/);
 assert.match(obsidian.documents[0].markdown, /``` ?yaml\ntitle: 'Project start'\ntags: \[planning\]\n```/);
 assert.match(obsidian.warnings.join(" "), /Unresolved wiki reference.*Missing/);
 assert.match(obsidian.warnings.join(" "), /heading, block, or embed/);
+const containers = convertExternalDocuments("obsidian", { files: [
+  { path: "Notes/Containers.md", markdown: [
+    "", "  ", "    const x = '[[Design]]';", "",
+    "> > ~~~md", "> > [[Design]]", "> > ~~~", "",
+    "> See [[Design]].", "",
+    "- Example", "  ~~~md", "  [[Design]]", "  ~~~", "",
+    "> ~~~md", "> [[Design]]", "", "Outside [[Design]].", "",
+  ].join("\r") },
+] }, { linkedPages });
+const containerMarkdown = containers.documents[0].markdown;
+assert.equal(containerMarkdown.split("\n")[0], "    const x = '[[Design]]';");
+assert.deepEqual(parseMarkdownToOperations(containerMarkdown).operations[0],
+  { type: "code", text: "const x = '[[Design]]';", language: undefined });
+assert.match(containerMarkdown, /> > ~~~md\n> > \[\[Design\]\]\n> > ~~~/);
+assert.match(containerMarkdown, /> See \[Design\]\(LinkedPage:affine-design\)\./);
+assert.match(containerMarkdown, /- Example\n  ~~~md\n  \[\[Design\]\]\n  ~~~/);
+assert.match(containerMarkdown, /> ~~~md\n> \[\[Design\]\]\n\nOutside \[Design\]\(LinkedPage:affine-design\)\./);
+
 const ambiguous = convertExternalDocuments("obsidian", { files: [
   { path: "Start.md", markdown: "[[Design]]" },
   { path: "Team A/Design.md", markdown: "A" },
@@ -40,6 +58,22 @@ assert.deepEqual(notion.documents.map(doc => doc.sourceId), ["111111111111111111
 assert.equal(notion.documents[0].title, "Plan");
 assert.match(notion.documents[0].markdown, /\[Linked page\]\(LinkedPage:affine-notion\)/);
 assert.match(notion.documents[0].markdown, /- \[x\] Action/);
+
+const nestedNotionId = "abcdef0123456789abcdef0123456789";
+const nestedNotionPath = 'Folder/' + nestedNotionId + '.md';
+const nestedNotionInput = { files: [
+  { path: "Index.md", markdown: "[Nested](./" + nestedNotionPath + ")" },
+  { path: nestedNotionPath, markdown: "Nested page." },
+] };
+const nestedNotionById = convertExternalDocuments("notion", nestedNotionInput, {
+  linkedPages: { [nestedNotionId]: "by-id" },
+});
+assert.equal(nestedNotionById.documents[1].sourceId, nestedNotionId);
+assert.equal(nestedNotionById.documents[0].markdown, "[Nested](LinkedPage:by-id)");
+const nestedNotionByPath = convertExternalDocuments("notion", nestedNotionInput, {
+  linkedPages: { [nestedNotionId]: "by-id", [nestedNotionPath]: "by-path" },
+});
+assert.equal(nestedNotionByPath.documents[0].markdown, "[Nested](LinkedPage:by-path)");
 
 const paragraph = (content, paragraphStyle = {}, textStyle = {}) => ({
   paragraph: { paragraphStyle, elements: [{ textRun: { content: content + "\n", textStyle } }] },
@@ -65,10 +99,28 @@ const google = convertExternalDocuments("google_docs", {
 assert.equal(google.documents[0].sourceId, "google-doc-1");
 assert.match(google.documents[0].markdown, /## Overview/);
 assert.match(google.documents[0].markdown, /\*\*strong\*\* \[\*link\*\]\(https:\/\/example\.com\/\)/);
-assert.match(google.documents[0].markdown, /1\. First\n {4}- Nested/);
+assert.match(google.documents[0].markdown, /1\. First\n {3}- Nested/);
 const googleBlocks = parseMarkdownToOperations(google.documents[0].markdown).operations;
 assert.ok(googleBlocks.some(block => block.type === "table" && block.tableData[1][0] === "Q|A"));
 assert.match(google.warnings.join(" "), /separately uploaded asset/);
+
+const googleLongMarker = convertExternalDocuments("google_docs", {
+  documentId: "google-doc-list", title: "Numbered",
+  lists: { numbered: { listProperties: { nestingLevels: [
+    { glyphType: "DECIMAL", startNumber: 1000 }, { glyphSymbol: "•" }, { glyphSymbol: "◦" },
+  ] } } },
+  body: { content: [
+    paragraph("Parent", { bullet: { listId: "numbered" } }),
+    paragraph("Child", { bullet: { listId: "numbered", nestingLevel: 1 } }),
+    paragraph("Grandchild", { bullet: { listId: "numbered", nestingLevel: 2 } }),
+    paragraph("Sibling", { bullet: { listId: "numbered", nestingLevel: 1 } }),
+  ] },
+}).documents[0].markdown;
+assert.match(googleLongMarker, /1000\. Parent\n {6}- Child\n {8}- Grandchild\n {6}- Sibling/);
+const numberedRoot = parseMarkdownToOperations(googleLongMarker).operations[0];
+assert.equal(numberedRoot.type, "list");
+assert.deepEqual(numberedRoot.children.map(child => child.text), ["Child", "Sibling"]);
+assert.equal(numberedRoot.children[0].children[0].text, "Grandchild");
 
 const node = (type, content, attrs) => ({ type, content, ...(attrs ? { attrs } : {}) });
 const adf = node("doc", [
@@ -95,6 +147,17 @@ assert.match(confluence.documents[0].markdown, /``` ?js\nlet x = 1;\n```/);
 assert.match(confluence.documents[0].markdown, /Panel body/);
 assert.match(confluence.warnings.join(" "), /embedded Confluence asset/);
 assert.match(confluence.warnings.join(" "), /panel or expandable section/);
+
+for (const [provider, payload] of [
+  ["obsidian", { files: [{ path: "Empty.md", markdown: " \n  " }] }],
+  ["notion", { files: [{ path: "Empty.md", markdown: "" }] }],
+  ["google_docs", { documentId: "empty-google", body: { content: [] } }],
+  ["confluence", { id: "empty-confluence", adf: { type: "doc", content: [] } }],
+]) {
+  const blank = convertExternalDocuments(provider, payload).documents[0].markdown;
+  assert.equal(blank, "\n");
+  assert.deepEqual(parseMarkdownToOperations(blank).operations, []);
+}
 
 assert.throws(() => convertExternalDocuments("obsidian", { files: [{ path: "../escape.md", markdown: "a" }] }), /relative Markdown paths/);
 assert.throws(() => convertExternalDocuments("obsidian", { files: [{ path: "a.md", markdown: "a" }] }, { linkedPages: { a: "bad document id" } }), /Mapped AFFiNE/);

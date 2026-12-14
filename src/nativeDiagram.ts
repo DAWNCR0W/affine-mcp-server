@@ -106,13 +106,25 @@ function surfaceChildren(blocks: Values): Set<string> {
   return new Set();
 }
 
-function canvasObstacles(values: Values | undefined, blocks: Values, excluded: ReadonlySet<string>): DiagramLayoutBounds[] {
+function canvasObstacles(
+  values: Values | undefined, blocks: Values, excluded: ReadonlySet<string>, includeConnectorLabels = false,
+): DiagramLayoutBounds[] {
   const result: DiagramLayoutBounds[] = [];
   const add = (bounds: DiagramLayoutBounds | null) => {
     if (bounds) result.push(bounds);
   };
   for (const [id, value] of values?.entries() ?? []) {
-    if (!(value instanceof Y.Map) || excluded.has(id) || value.get("type") === "connector") continue;
+    if (!(value instanceof Y.Map) || excluded.has(id)) continue;
+    if (value.get("type") === "connector") {
+      if (includeConnectorLabels && value.get("labelDisplay") !== false) {
+        const labelBounds = xywhArray(value.get("labelXYWH"));
+        if (labelBounds) {
+          const [x, y, width, height] = labelBounds;
+          add({ x, y, width, height });
+        }
+      }
+      continue;
+    }
     const bounds = positiveBounds(value.get("xywh"));
     if (bounds) add(rotatedBounds(bounds, value.get("rotate")));
   }
@@ -345,19 +357,73 @@ export function planCanvasLayout(
   return { direction, nodes, edges, warnings, patches };
 }
 
-/** Derive only an initial label box. The editor routes native connector endpoints itself. */
-export function sizeNewConnectorLabel(element: Values, source: DiagramNode, target: DiagramNode, label: string) {
-  const start = connectorAnchor(endpoint(element.get("source")), source);
-  const end = connectorAnchor(endpoint(element.get("target")), target);
-  if (!start || !end) return;
-  const bounds = connectorLabelBounds(label, 16, 280, {
-    x: (start.x + end.x) / 2, y: (start.y + end.y) / 2,
-  });
-  // Mermaid self-loops connect the right and top ports. Their midpoint
-  // falls inside the shape, so place the label by the exterior corner.
-  if (source.id === target.id) {
-    bounds[0] = Math.ceil(source.x + source.width + 8);
-    bounds[1] = Math.floor(source.y - bounds[3] - 8);
+type LabelBounds = [number, number, number, number];
+type NewConnectorLabel = { elementId: string; source: DiagramNode; target: DiagramNode; label: string };
+
+function shiftLabelPastObstacles(
+  bounds: LabelBounds, obstacles: readonly DiagramLayoutBounds[], axis: "x" | "y",
+): LabelBounds | null {
+  const [x, y, w, h] = bounds;
+  const horizontal = axis === "x";
+  const alignStart = horizontal ? y : x;
+  const alignEnd = alignStart + (horizontal ? h : w);
+  const shiftSize = horizontal ? w : h;
+  const positionIndex = horizontal ? 0 : 1;
+  const intervals = obstacles.flatMap(obstacle => {
+    const fixedStart = horizontal ? obstacle.y : obstacle.x;
+    const fixedSize = horizontal ? obstacle.height : obstacle.width;
+    if (alignStart >= fixedStart + fixedSize || alignEnd <= fixedStart) return [];
+    const start = obstacle[axis];
+    const end = start + (horizontal ? obstacle.width : obstacle.height);
+    return [{ start, end }];
+  }).sort((left, right) => left.start - right.start);
+
+  let position = bounds[positionIndex];
+  for (const { start, end } of intervals) {
+    if (position + shiftSize <= start) break;
+    if (position < end) position = Math.ceil(end) + 8;
   }
-  element.set("labelXYWH", bounds);
+  if (!Number.isFinite(position) || position > MAX_DIAGRAM_COORDINATE) return null;
+  const placed: LabelBounds = [...bounds];
+  placed[positionIndex] = position;
+  return placed;
+}
+
+/** Place editable connector labels before sending the document update. */
+export function sizeNewConnectorLabels(
+  values: Values, blocks: Values, labels: readonly NewConnectorLabel[],
+): void {
+  const isSelfLoop = ({ source, target }: NewConnectorLabel) => source.id === target.id;
+  const hasLoops = labels.some(isSelfLoop);
+  const obstacles = hasLoops ? canvasObstacles(values, blocks, new Set(labels.map(label => label.elementId)), true) : [];
+  // Reserve ordinary labels first, then reserve each exterior loop label as it is placed.
+  const ordered = hasLoops ? [...labels.filter(label => !isSelfLoop(label)), ...labels.filter(isSelfLoop)] : labels;
+  for (const { elementId, source, target, label } of ordered) {
+    const element = values.get(elementId);
+    if (!(element instanceof Y.Map)) throw new Error("Could not size a native connector label.");
+    const start = connectorAnchor(endpoint(element.get("source")), source);
+    const end = connectorAnchor(endpoint(element.get("target")), target);
+    if (!start || !end) continue;
+    let bounds = connectorLabelBounds(label, 16, 280, {
+      x: (start.x + end.x) / 2, y: (start.y + end.y) / 2,
+    });
+    if (source.id === target.id) {
+      // Imported self-loops use the right and top ports. Either corridor
+      // from the exterior corner keeps the label outside the node.
+      bounds[0] = Math.ceil(source.x + source.width + 8);
+      bounds[1] = Math.floor(source.y - bounds[3] - 8);
+      const right = shiftLabelPastObstacles(bounds, obstacles, "x");
+      const down = shiftLabelPastObstacles(bounds, obstacles, "y");
+      const best = right && down
+        ? right[0] - bounds[0] <= down[1] - bounds[1] ? right : down
+        : right ?? down;
+      if (!best) throw new RangeError("No free canvas space for the self-loop label. Choose a different origin.");
+      bounds = best;
+    }
+    if (hasLoops) {
+      const [x, y, width, height] = bounds;
+      obstacles.push({ x, y, width, height });
+    }
+    element.set("labelXYWH", bounds);
+  }
 }

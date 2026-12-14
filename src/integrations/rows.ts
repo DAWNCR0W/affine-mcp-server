@@ -235,7 +235,7 @@ function sheetSource(input: unknown, opts: ExternalRowOptions, warnings: Set<str
         key: stableKey("google_sheets", sourceId, key),
         fields: Object.fromEntries(names.flatMap((name, field) => {
           const value = row[field];
-          return value === "" || value == null ? [] : [[name, cell(value, name)]];
+          return value == null ? [] : [[name, cell(value, name)]];
         })),
       };
     },

@@ -145,11 +145,28 @@ try {
   assert.equal(creates(), 1);
   assert.equal((await call("list_docs")).edges[0].node.title, "Lifecycle title");
   const readable = await call("create_doc", { title: "Readable peer" });
+  const overflowIds = Array.from({ length: 8 }, (_, index) => `title-budget-${index}`);
+  const readableSnapshot = Y.encodeStateAsUpdate(docs.get(readable.docId).doc);
+  for (const id of overflowIds) {
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, readableSnapshot);
+    docs.set(id, { doc, lifecycle: null, lifecycleChangedAt: null, timestamp: ++time });
+  }
   unavailableReadId = docId;
+  const firstTitleEvent = events.length;
   const titles = await call("list_docs");
-  assert.equal(titles.totalCount, 2);
+  assert.equal(titles.totalCount, 2 + overflowIds.length);
   assert.equal(titles.edges.find(edge => edge.node.id === docId)?.node.title, null);
   assert.equal(titles.edges.find(edge => edge.node.id === readable.docId)?.node.title, "Readable peer");
+  for (const id of overflowIds.slice(6)) {
+    assert.equal(titles.edges.find(edge => edge.node.id === id)?.node.title, null);
+    assert.ok(!events.slice(firstTitleEvent).some(({ event, params }) => event === "space:load-doc" && params.docId === id),
+      "the budget must stop a second batch after a stalled read");
+  }
+  for (const id of overflowIds) {
+    docs.get(id).doc.destroy();
+    docs.delete(id);
+  }
   unavailableReadId = undefined;
   process.env.AFFINE_WS_JOIN_MODE = "legacy";
   try {

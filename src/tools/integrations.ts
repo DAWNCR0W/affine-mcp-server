@@ -10,11 +10,12 @@ import { text, ToolFailure } from "../util/mcp.js";
 
 const field = z.string().trim().min(1).max(512);
 const providers = [...EXTERNAL_ROW_PROVIDERS, ...EXTERNAL_DOCUMENT_PROVIDERS] as const;
+const EXPORT_NODE_LIMIT = 20_000;
 const options = z.object({
   keyColumn: field.optional().describe("Destination column for the stable external ID."),
   keyField: field.optional().describe("Source column containing unique keys in a Google Sheets range."),
   sourceId: field.optional().describe("Stable source namespace, such as the spreadsheet ID and sheet ID."),
-  mapping: z.record(field, field).optional().describe("Provider field or header to AFFiNE column name or ID."),
+  mapping: z.record(z.string().min(1).max(512), field).optional().describe("Exact provider field or header to AFFiNE column name or ID."),
   linkedPages: z.record(field, z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)).optional()
     .describe("Source paths or references to known AFFiNE document IDs."),
 }).strict();
@@ -26,9 +27,9 @@ const schema = {
 type Request = z.infer<z.ZodObject<typeof schema>>;
 type DocumentProvider = typeof EXTERNAL_DOCUMENT_PROVIDERS[number];
 
-function validateData(value: unknown) {
+function validateData(value: unknown, nodeBudget = EXPORT_NODE_LIMIT) {
   const stack = [{ value, depth: 0 }];
-  let remaining = 20_000;
+  let remaining = nodeBudget;
   while (stack.length) {
     const { value: entry, depth } = stack.pop()!;
     if (depth > 36 || --remaining < 0) throw new ToolFailure("Split the export into smaller batches.", "external_import_limit");
@@ -83,7 +84,9 @@ export function prepareExternalImport(request: Request) {
       kind: "rows", provider, nextTool: "upsert_database_rows", count: converted.rows.length,
       ...converted,
     };
-    validateData(result);
+    // Allow one generated key per row and the result envelope while keeping
+    // the request's byte and depth limits on the converted data.
+    validateData(result, EXPORT_NODE_LIMIT + converted.rows.length + converted.warnings.length + 16);
     return result;
   } catch (error) {
     if (error instanceof ToolFailure) throw error;

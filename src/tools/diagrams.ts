@@ -7,7 +7,7 @@ import { DIAGRAM_LAYOUT_LIMITS, MAX_DIAGRAM_COORDINATE } from "../diagramLayout.
 import type { GraphQLClient } from "../graphqlClient.js";
 import { MermaidParseError, parseMermaid } from "../mermaid.js";
 import {
-  type DiagramBatchItem, type DiagramPlan, mermaidBatch, planCanvasLayout, planMermaidDiagram, sizeNewConnectorLabel,
+  type DiagramBatchItem, type DiagramPlan, mermaidBatch, planCanvasLayout, planMermaidDiagram, sizeNewConnectorLabels,
 } from "../nativeDiagram.js";
 import { staleDocumentRevision } from "../toolCoordination.js";
 import { documentRevision, isDocumentRegistered } from "../util/documentRevision.js";
@@ -77,6 +77,10 @@ function addMermaidToCanvas(
 ) {
   const positions = new Map(plan.nodes.map(node => [node.id, node]));
   const added = addBatch(mermaidBatch(plan), item => helpers.addSurfaceElementTo(surface, blocks, item as DiagramBatchItem));
+  sizeNewConnectorLabels(surface.value, blocks, plan.edges.flatMap((edge, i) => edge.label ? [{
+    elementId: added[plan.nodes.length + i].elementId,
+    source: positions.get(edge.source)!, target: positions.get(edge.target)!, label: edge.label,
+  }] : []));
   for (const [i, { elementId }] of added.entries()) {
     const el = surface.value.get(elementId);
     if (!(el instanceof Y.Map)) throw new Error("Could not construct a native diagram element.");
@@ -91,7 +95,6 @@ function addMermaidToCanvas(
     }
     const edge = plan.edges[i - plan.nodes.length];
     edge.elementId = elementId;
-    if (edge.label) sizeNewConnectorLabel(el, positions.get(edge.source)!, positions.get(edge.target)!, edge.label);
     expectation.set(elementId, {
       ...availableFields(el, ["type", "source", "target", "labelXYWH", "rearEndpointStyle"]),
       ...(edge.label === undefined ? {} : { text: edge.label }),

@@ -1,3 +1,4 @@
+import MarkdownIt from "markdown-it";
 import {
   escapeMarkdownPlainText,
   hasUnsafeMarkdownLinkScheme,
@@ -18,6 +19,8 @@ const MAX_INPUT_CHARS = 750_000;
 const MAX_INPUT_NODES = 75_000;
 const MAX_DEPTH = 50;
 const MAX_WARNINGS = 80;
+const markdownBlockOptions = { html: false, maxNesting: 100 };
+const markdownBlockParser = new MarkdownIt(markdownBlockOptions);
 
 function invalid(message: string): never {
   throw new ToolFailure(message, "invalid_integration_document");
@@ -109,6 +112,10 @@ function baseName(path: string): string {
   return path.split("/").at(-1)!.replace(/\.md$/i, "");
 }
 
+function notionPageId(path: string): string | undefined {
+  return /(?:^| )([a-f0-9]{32})$/i.exec(baseName(path))?.[1]?.toLowerCase();
+}
+
 function linkTarget(destination: string): boolean {
   if (!destination || hasUnsafeMarkdownLinkScheme(destination) || /[\u0000-\u0020\u007f-\u009f]/.test(destination)) return false;
   const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(destination)?.[0].toLowerCase();
@@ -165,7 +172,7 @@ function linkedPages(options: DocumentConverterOptions): Map<string, string> {
 }
 
 function frontMatter(markdown: string): { markdown: string; title?: string; metadata?: string } {
-  const source = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const source = markdown.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const match = /^---[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(source);
   if (!match) return { markdown: source };
   const metadata = match[1]!;
@@ -182,17 +189,23 @@ function frontMatter(markdown: string): { markdown: string; title?: string; meta
 }
 
 function mapMarkdownLinks(markdown: string, transform: (line: string) => string): string {
-  let fence: string | undefined;
-  return markdown.split("\n").map(line => {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (marker) {
-      if (fence === undefined) fence = marker[1];
-      else if (marker[1]?.[0] === fence[0] && marker[1].length >= fence.length && !marker[2]?.trim()) fence = undefined;
-      return line;
+  const lines = markdown.split("\n");
+  const codeLines = new Uint8Array(lines.length);
+  for (const token of markdownBlockParser.parse(markdown, {})) {
+    if ((token.type === "fence" || token.type === "code_block") && token.map) {
+      codeLines.fill(1, token.map[0], token.map[1]);
     }
-    if (fence || /^(?: {4}|\t)/.test(line)) return line;
-    return transform(line);
-  }).join("\n");
+  }
+  return lines.map((line, index) => codeLines[index] ? line : transform(line)).join("\n");
+}
+
+function trimBlankLines(markdown: string): string {
+  const lines = markdown.split("\n");
+  let first = 0;
+  let end = lines.length;
+  while (first < end && /^[ \t]*$/.test(lines[first]!)) first++;
+  while (end > first && /^[ \t]*$/.test(lines[end - 1]!)) end--;
+  return lines.slice(first, end).join("\n");
 }
 
 function resolveWikiTarget(target: string, path: string, sources: string[], mappings: Map<string, string>) {
@@ -252,7 +265,7 @@ function markdownExport(
         try { decoded = decodeURIComponent(rawPath); } catch { return original; }
         if (!/\.md$/i.test(decoded)) return original;
         const path = relativePath(entry.path, decoded);
-        const notionId = /(?: |^)([a-f0-9]{32})\.md$/i.exec(decoded)?.[1]?.toLowerCase();
+        const notionId = notionPageId(decoded);
         const pageId = (path === null ? undefined : mappings.get(path)) ?? (notionId ? mappings.get(notionId) : undefined);
         if (!pageId) {
           localWarn(`Unmapped Notion page '${compact(decoded).slice(0, 160)}' kept its original link.`);
@@ -263,16 +276,16 @@ function markdownExport(
       },
     ));
     const slug = baseName(entry.path);
-    const notionId = provider === "notion" ? /(?:^| )([a-f0-9]{32})$/i.exec(slug)?.[1]?.toLowerCase() : undefined;
+    const notionId = provider === "notion" ? notionPageId(entry.path) : undefined;
     const heading = /^# (.+)$/m.exec(meta.markdown)?.[1];
     if (meta.metadata !== undefined) localWarn("Front matter was preserved as YAML text and was not imported as native metadata.");
     const body = meta.metadata === undefined
       ? converted
-      : [converted.trimEnd(), renderFencedCodeBlock(meta.metadata, "yaml").join("\n")].filter(Boolean).join("\n\n");
+      : [trimBlankLines(converted), renderFencedCodeBlock(meta.metadata, "yaml").join("\n")].filter(Boolean).join("\n\n");
     return {
       sourceId: notionId ?? entry.path,
       title: documentTitle(entry.title || meta.title || heading || (notionId ? slug.slice(0, -33) || slug : slug), localWarn),
-      markdown: body.trim(),
+      markdown: trimBlankLines(body),
     };
   });
 }
@@ -325,6 +338,7 @@ function googleBlocks(elements: unknown[], lists: RecordValue, warn: Warn): stri
   const output: string[] = [];
   let inList = false;
   let lastList: string | undefined;
+  const contentColumns: number[] = [];
   for (const raw of elements) {
     const node = object(raw);
     const paragraph = object(node.paragraph);
@@ -345,7 +359,11 @@ function googleBlocks(elements: unknown[], lists: RecordValue, warn: Warn): stri
         const start = Number(format.startNumber);
         const marker = ordered ? `${Number.isInteger(start) && start >= 1 && start <= 999_999_999 ? start : 1}.` : "-";
         if (inList && lastList !== bullet.listId && depth === 0) output.push("");
-        const indent = " ".repeat(depth * 4);
+        if (!inList) contentColumns.length = 0;
+        const column = depth === 0 ? 0 : (contentColumns[depth - 1] ?? depth * 4);
+        const indent = " ".repeat(column);
+        contentColumns[depth] = column + marker.length + 1;
+        contentColumns.length = depth + 1;
         output.push(indent + marker + " " + rendered.replace(/\n/g, "\n" + indent + " ".repeat(marker.length + 1)));
         inList = true;
         lastList = bullet.listId;
@@ -542,6 +560,10 @@ export function convertExternalDocuments(
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_DOCUMENTS) invalid(`Provide 1–${MAX_DOCUMENTS} source documents.`);
     const convert = provider === "google_docs" ? googleDoc : confluenceDoc;
     documents = raw.map(document => convert(document, warn));
+  }
+  // The create tool accepts a nonempty string and imports a blank line as an empty body.
+  for (const document of documents) {
+    if (/^[ \t\r\n]*$/.test(document.markdown)) document.markdown = "\n";
   }
   if (new Set(documents.map(document => document.sourceId)).size !== documents.length) invalid("The export includes duplicate document IDs.");
   if (documents.reduce((sum, document) => sum + document.markdown.length, 0) > MAX_INPUT_CHARS * 2) {

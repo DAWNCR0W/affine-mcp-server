@@ -156,6 +156,25 @@ try {
   assert.equal(refused.structuredContent.details.elementIds.length, 1);
   assert(!values.has(refused.structuredContent.details.elementIds[0]));
   assert.equal((await fixture.call("get_doc_revision")).revision, nearby.revision);
+
+  fixture.accepted = true;
+  const obstacle = { x: 144, y: -40, width: 100, height: 40 };
+  await fixture.call("add_surface_element", { type: "shape", ...obstacle });
+  const loops = {
+    source: "flowchart LR\nB[B] -->|again| B\nB -->|second loop| B",
+    origin: { x: 0, y: 0 },
+  };
+  const loopsPreview = await fixture.call("mermaid_to_canvas", loops);
+  assert.deepEqual(box(loopsPreview.nodes[0]), [0, 0, 136, 68]);
+  const loopsWritten = await write("mermaid_to_canvas", loops, loopsPreview);
+  const rectangles = [box(obstacle), box(loopsWritten.nodes[0])];
+  const overlap = ([x, y, w, h], [ox, oy, ow, oh]) =>
+    x < ox + ow && ox < x + w && y < oy + oh && oy < y + h;
+  for (const edge of loopsWritten.edges) {
+    const labelBounds = values.get(edge.elementId).get("labelXYWH");
+    assert.ok(rectangles.every(rectangle => !overlap(labelBounds, rectangle)), "loop label collides with existing canvas content");
+    rectangles.push(labelBounds);
+  }
   console.log("PASS: native diagram previews, optimistic revisions, apply/readback, locks, labels, and canvas preservation");
 } finally {
   await fixture.close();
