@@ -134,7 +134,7 @@ for (const version of ['0.27.4', '2026.8.17-canary.914', undefined, 'invalid']) 
     assert.equal(infoRequests(), 1);
   }, { legacyOnly: true }));
 }
-for (const version of ['0.27.5-beta.3', '0.27.5', '0.28.0', '1.0.0', '2026.11.25-canary.905']) {
+for (const version of ['0.27.5-beta.3', '0.27.5-beta.6', '0.27.5', '0.28.0', '1.0.0', '2026.11.25-canary.905']) {
   test(`batch selection and document subscriptions for ${version}`, () => fixture(version, async ({ connect, events, infoRequests }) => {
     const socket = await connect();
     await joinWorkspace(socket, 'workspace');

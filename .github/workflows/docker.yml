@@ -27,10 +27,21 @@ env:
 jobs:
   validate-pr-image:
     if: github.event_name == 'pull_request'
-    name: Build & Smoke Test
-    runs-on: ubuntu-latest
+    name: Build & Smoke Test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     permissions:
       contents: read
+    strategy: &native_image_matrix
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout pull request merge commit
@@ -45,22 +56,24 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
           tags: affine-mcp-server:pr-smoke
           cache-from: type=gha
 
       - name: Smoke test image
-        run: |
+        env:
+          SMOKE_IMAGE: affine-mcp-server:pr-smoke
+        run: &smoke_test_image |
           EXPECTED_VERSION="$(node -p 'require("./package.json").version')"
-          ACTUAL_VERSION="$(docker run --rm affine-mcp-server:pr-smoke --version)"
+          ACTUAL_VERSION="$(docker run --rm "$SMOKE_IMAGE" --version)"
           test "$ACTUAL_VERSION" = "$EXPECTED_VERSION"
-          CONTAINER_UID="$(docker run --rm --entrypoint id affine-mcp-server:pr-smoke -u)"
+          CONTAINER_UID="$(docker run --rm --entrypoint id "$SMOKE_IMAGE" -u)"
           test -n "$CONTAINER_UID"
           test "$CONTAINER_UID" != "0"
           SMOKE_TOKEN=$(openssl rand -hex 32)
-          CONTAINER_ID="$(docker run -d -e "AFFINE_MCP_HTTP_TOKEN=$SMOKE_TOKEN" affine-mcp-server:pr-smoke)"
+          CONTAINER_ID="$(docker run -d -e "AFFINE_MCP_HTTP_TOKEN=$SMOKE_TOKEN" "$SMOKE_IMAGE")"
           trap 'docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true' EXIT
           for attempt in {1..40}; do
             STATE="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_ID")"
@@ -154,16 +167,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
+    strategy: *native_image_matrix
 
     steps:
       - name: Checkout verified release commit
@@ -193,6 +197,11 @@ jobs:
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+
+      - name: Smoke test native release image by digest
+        env:
+          SMOKE_IMAGE: ${{ needs.prepare-release.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: *smoke_test_image
 
       - name: Export image digest
         env:

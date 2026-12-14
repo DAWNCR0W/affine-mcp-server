@@ -327,6 +327,27 @@ try {
   });
   assert.deepEqual(inserted.rows.map(row => row.title), [null, "A title"]);
 
+  const pointsDbId = "points-database";
+  const pointsDb = seedBlock(pointsDbId, "affine:database", []);
+  pointsDb.set("prop:columns", Y.Array.from([
+    yMap({ id: "row-name", name: "Name", type: "title" }),
+    yMap({ id: "title", name: "Points", type: "number" }),
+  ]));
+  pointsDb.set("prop:cells", new Y.Map());
+  const pointsRow = await call("add_database_row", { databaseBlockId: pointsDbId, cells: { title: 5 } });
+  const readPoints = async () => (await call("read_database_cells", {
+    databaseBlockId: pointsDbId, rowBlockIds: [pointsRow.rowBlockId],
+  })).rows[0];
+  const initialPoints = await readPoints();
+  assert.equal(initialPoints.title, null, "a non-title column ID must not also populate the row title");
+  assert.equal(initialPoints.cells.Points.value, 5);
+  await call("update_database_row", {
+    databaseBlockId: pointsDbId, rowBlockId: pointsRow.rowBlockId, cells: { Name: "Keep", title: 6 },
+  });
+  const updatedPoints = await readPoints();
+  assert.equal(updatedPoints.title, "Keep");
+  assert.equal(updatedPoints.cells.Points.value, 6);
+
   const attachmentDbId = "attachment-database";
   const attachmentDb = seedBlock(attachmentDbId, "affine:database", []);
   attachmentDb.set("prop:columns", Y.Array.from([
@@ -537,6 +558,61 @@ try {
   const updatedLinkRow = await readLinkTitleRow();
   assert.equal(updatedLinkRow.title, updatedLinkTitle);
   assert.equal(updatedLinkRow.cells.Title.value, updatedLinkTitle);
+
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: [attachment, secondAttachment] },
+  });
+  const requiresReachableBlock = /last reachable attachment or image block.*still uses it/;
+  await rejects("delete_block", { blockId: "attachment-ref" }, requiresReachableBlock);
+  await rejects("delete_block", { blockId: "image-ref" }, requiresReachableBlock);
+  seedBlock("orphan-note-for-move", "affine:note");
+  await rejects("move_block", {
+    blockId: "attachment-ref", placement: { parentId: "orphan-note-for-move" },
+  }, requiresReachableBlock);
+
+  seedBlock("attachment-wrapper", "affine:note", ["duplicate-attachment"]);
+  seedBlock("duplicate-attachment", "affine:attachment").set("prop:sourceId", attachment.sourceId);
+  blocks.get("page").get("sys:children").push(["attachment-wrapper"]);
+  assert.equal((await call("delete_block", { blockId: "attachment-ref" })).deleted, true);
+  await rejects("delete_block", { blockId: "attachment-wrapper" }, requiresReachableBlock);
+  await rejects("delete_block", {
+    blockId: "attachment-wrapper", deleteChildren: false,
+  }, requiresReachableBlock);
+
+  const owner = await call("add_database_row", { databaseBlockId: attachmentDbId, cells: {} });
+  const ownedAttachment = { sourceId: "row-owned-attachment", name: "row-file.txt" };
+  seedBlock("row-owned-attachment-block", "affine:image").set("prop:sourceId", ownedAttachment.sourceId);
+  blocks.get(owner.rowBlockId).get("sys:children").push(["row-owned-attachment-block"]);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: ownedAttachment },
+  });
+  await rejects("delete_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+  }, requiresReachableBlock);
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: titledAttachmentRow.rowBlockId,
+    cells: { Title: [] },
+  });
+  await call("update_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+    cells: { Title: ownedAttachment },
+  });
+  assert.equal((await call("delete_database_row", {
+    databaseBlockId: attachmentDbId, rowBlockId: owner.rowBlockId,
+  })).deleted, true);
+
+  // Isolate the original database in a second note. Replacing the main note
+  // must not remove its surviving rows' image anchor.
+  const mainNoteChildren = attachmentNote.get("sys:children");
+  mainNoteChildren.delete(mainNoteChildren.toArray().indexOf(attachmentDbId), 1);
+  const secondNote = seedBlock("surviving-attachment-db-note", "affine:note", [attachmentDbId]);
+  blocks.get("page").get("sys:children").push(["surviving-attachment-db-note"]);
+  await rejects("replace_doc_with_markdown", { markdown: "Replacement" }, requiresReachableBlock);
+  secondNote.get("sys:children").delete(0, 1);
+  mainNoteChildren.push([attachmentDbId]);
+  assert.equal((await call("replace_doc_with_markdown", { markdown: "Replacement" })).replaced, true);
 
   console.log("PASS: database maintenance, select options, view columns, persisted deltas and stale writes");
 } finally {

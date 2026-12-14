@@ -17,6 +17,7 @@ const docs = new Map([[workspaceId, root]]);
 let pushes = 0;
 let timestamp = 1;
 let identityQueries = 0;
+let connectionRequests = 0;
 
 function seedDocument(docId, nestedDepth = 0) {
   const doc = new Y.Doc();
@@ -81,7 +82,7 @@ wss.on("connection", socket => {
 await new Promise((resolve, reject) => { wss.once("listening", resolve); wss.once("error", reject); });
 const tools = new Map();
 registerDocTools({ registerTool(name, definition, handler) { tools.set(name, { definition, handler }); } }, {
-  async getConnectionAuth() { return { endpoint: `http://127.0.0.1:${wss.address().port}/graphql` }; },
+  async getConnectionAuth() { connectionRequests++; return { endpoint: `http://127.0.0.1:${wss.address().port}/graphql` }; },
   async request(query) {
     assert.match(query, /currentUser\s*\{\s*id\s*\}/);
     identityQueries++;
@@ -224,6 +225,49 @@ try {
   for (const id of previousContentIds) assert.equal(replacementBlocks.has(id), false, "replacement removes old nested descendants");
   assert.deepEqual(replacementTree.note.childIds, [replacementTree.first.id, replacementTree.second.id, replacementTree.after.id]);
 
+  const relativeMarkdown = "[README](./README.md)\n\n[Runbook](#runbook)\n\n![Architecture](./images/architecture.png)";
+  const relative = await call("create_doc_from_markdown", { markdown: relativeMarkdown });
+  assert.equal(relative.stats.appliedBlocks, 3);
+  assert.match(relative.warnings.join(" "), /relative.*plain text/);
+  const relativeDoc = await call("read_doc", { docId: relative.docId });
+  const readme = relativeDoc.blocks.find(block => block.text === "README");
+  assert.deepEqual(readme.deltas, [{ insert: "README", attributes: { link: "./README.md" } }]);
+
+  const templateId = "markdown-template-with-image";
+  const templateDoc = seedDocument(templateId);
+  const sourceId = "folder/architecture (v2).png";
+  const caption = "Architecture [v2]";
+  await call("append_block", { docId: templateId, type: "image", sourceId, caption });
+  const templateBlocks = templateDoc.getMap("blocks");
+  templateBlocks.get("anchor").set("sys:flavour", "fixture:unsupported-template-block");
+  templateBlocks.get("anchor").set("prop:xml", new Y.XmlFragment());
+  const copy = await call("instantiate_template_native", { templateDocId: templateId });
+  assert.equal(copy.mode, "markdown_fallback");
+  const copyDoc = await call("read_doc", { docId: copy.docId });
+  const copiedImage = copyDoc.blocks.find(block => block.flavour === "affine:image");
+  assert.equal(copiedImage?.sourceId, sourceId);
+  assert.equal(copiedImage.caption, caption);
+  assert.match(copy.warnings.join(" "), /unsupported-template-block/);
+
+  const exportWithImage = await call("export_doc_markdown", { docId: templateId });
+  assert.equal(exportWithImage.lossy, true, "a portable Markdown export cannot embed the original image");
+  assert.match(exportWithImage.warnings.join(" "), /image references without embedding/);
+  const unverifiedCopy = await call("create_doc_from_markdown", { markdown: exportWithImage.markdown });
+  assert.match(unverifiedCopy.warnings.join(" "), /blob references unavailable.*bookmarks/);
+  const unverifiedDoc = await call("read_doc", { docId: unverifiedCopy.docId });
+  assert.ok(unverifiedDoc.blocks.some(block => block.flavour === "affine:bookmark"));
+  assert.ok(!unverifiedDoc.blocks.some(block => block.flavour === "affine:image"));
+
+  const appendedImage = await call("append_markdown", { docId: templateId, markdown: exportWithImage.markdown });
+  const appendedImageBlock = appendedImage.blockIds.map(id => templateBlocks.get(id))
+    .find(block => block.get("sys:flavour") === "affine:image");
+  assert.equal(appendedImageBlock?.get("prop:sourceId"), sourceId);
+  assert.equal(appendedImageBlock?.get("prop:caption"), caption);
+  await call("replace_doc_with_markdown", { docId: templateId, markdown: exportWithImage.markdown });
+  const imageBlocks = [...templateBlocks.values()].filter(block => block.get("sys:flavour") === "affine:image");
+  assert.equal(imageBlocks.length, 1);
+  assert.equal(imageBlocks[0].get("prop:sourceId"), sourceId);
+
   // A late invalid operation follows valid nested content: preflight and local
   // materialization must fail before any part of the hierarchy reaches AFFiNE.
   const invalidMarkdown = `${markdown}\n\n\`\`\`${"x".repeat(65)}\ninvalid language\n\`\`\``;
@@ -234,7 +278,11 @@ try {
 
   const clearId = "empty-markdown";
   const clearedDocument = seedDocument(clearId);
-  await rejectedWithoutWrite("replace_doc_with_markdown", { docId: clearId, markdown: "" }, /allowEmpty/);
+  const beforeEmpty = connectionRequests;
+  for (const empty of ["", "  \n", "[unused]: ./guide.md"]) {
+    await rejectedWithoutWrite("replace_doc_with_markdown", { docId: clearId, markdown: empty }, /allowEmpty/);
+  }
+  assert.equal(connectionRequests, beforeEmpty, "reject empty replacements before authentication");
   const cleared = await call("replace_doc_with_markdown", { docId: clearId, markdown: "", allowEmpty: true });
   assert.equal(cleared.stats.removedBlocks, 2);
   assert.equal(cleared.stats.appliedBlocks, 0);

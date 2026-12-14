@@ -570,7 +570,7 @@ function renderBlock(
         addWarning(state, `Image block '${blockId}' had no sourceId and was skipped.`);
         return { lines: [], isList: false };
       }
-      const alt = (block.caption ?? "").trim() || "image";
+      const alt = block.caption ?? "";
       let sourceUrl: string;
       try {
         sourceUrl = blobSourceIdToUrl(source);
@@ -584,6 +584,13 @@ function renderBlock(
         state.unsupportedCount += 1;
         addWarning(state, `Image block '${blockId}' had an unsafe source URL and was skipped.`);
         return { lines: [], isList: false };
+      }
+      // The exported reference alone cannot restore the native image in a new document.
+      state.unsupportedCount += 1;
+      if (container) {
+        addWarning(state, `Image block '${blockId}' is inside a ${container} and cannot be restored as a native image through Markdown.`);
+      } else {
+        addWarning(state, "Markdown exports image references without embedding their files. Re-import can restore native images from the current document or a template source in the same workspace. Fresh imports use bookmarks.");
       }
       return { lines: [markdownImage], isList: false };
     }

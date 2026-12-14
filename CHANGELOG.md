@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
+- Protect attachment cells when removing or detaching the last image or attachment block that keeps a file reachable.
+- Keep columns with duplicate names or conflicting IDs distinct in database reads, filters, sorting and edits. Ambiguous names now return candidate IDs.
+- Preserve standalone relative links and anchors during Markdown import. Report image portability limits and reuse native images when the original document or template provides the matching block.
+- Limit the realtime check in `doctor` to the selected workspace and report specific sync version and protocol errors.
+
+### Changed
+- Use Node.js 24 for local development and Docker images. Keep CLI compatibility from Node.js 20.18.1.
+- Test stable and beta AFFiNE servers and both native Docker architectures in CI.
+- Raise the minimum runtime versions of `form-data` to 4.0.7, `jose` to 6.3.1 and `undici` to 7.30.5, and verify installed package dependencies.
 
 ## [3.18.0] - 2026-12-10
 

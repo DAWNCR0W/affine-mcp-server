@@ -28,6 +28,12 @@ const MARKDOWN = [
   "",
   "Intro **paragraph** text",
   "",
+  "README.md",
+  "",
+  "[Guide](./guide.md)",
+  "",
+  "[Runbook](#runbook)",
+  "",
   "> A **bold** blockquote",
   "",
   "> [!NOTE]",
@@ -128,6 +134,13 @@ function listBlockDeltas(blocks) {
     deltas.push(text.toDelta());
   }
   return deltas;
+}
+
+function expectLocalLinks(deltas, flow) {
+  const runs = deltas.flat();
+  expect(runs.some(run => run.insert === "README.md" && !run.attributes?.link), `${flow} linked a bare file name`);
+  expect(runs.some(run => run.insert === "Guide" && run.attributes?.link === "./guide.md"), `${flow} lost a relative link`);
+  expect(runs.some(run => run.insert === "Runbook" && run.attributes?.link === "#runbook"), `${flow} lost an anchor`);
 }
 
 function expectNativeNestedLists(blocks, flow) {
@@ -344,6 +357,7 @@ async function main() {
     // --- Paragraph ---
     const createdParagraphDeltas = paragraphBlockDeltas(createdBlocks, "text");
     expect(createdParagraphDeltas.some(delta => hasBoldRun(delta, "paragraph")), "paragraph did not preserve bold");
+    expectLocalLinks(createdParagraphDeltas, "create_doc_from_markdown");
     const createdReferences = createdParagraphDeltas
       .flat()
       .filter(delta => delta.attributes?.reference?.type === "LinkedPage");
@@ -432,6 +446,7 @@ async function main() {
     // --- Paragraph ---
     const replacedParagraphDeltas = paragraphBlockDeltas(replacedBlocks, "text");
     expect(replacedParagraphDeltas.some(delta => hasBoldRun(delta, "paragraph")), "replace_doc_with_markdown paragraph lost bold");
+    expectLocalLinks(replacedParagraphDeltas, "replace_doc_with_markdown");
     const replacedReferences = replacedParagraphDeltas
       .flat()
       .filter(delta => delta.attributes?.reference?.type === "LinkedPage");

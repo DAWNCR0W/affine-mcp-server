@@ -135,10 +135,16 @@ test.describe('Native property and comment contracts', () => {
       await page.goto(`${baseUrl}/workspace/${workspaceId}/journals?date=${date}`);
       await page.reload();
     }
+    // Both server versions expose the same control, with different English copy.
+    const createJournal = page.getByTestId('confirm-create-journal-button');
     async function expectNoJournal(date: string) {
       await openDate(date);
-      await expect(page.getByRole('button', { name: 'Create Daily Journal', exact: true })).toBeVisible();
-      await expect(page.getByText('No Journal', { exact: true })).toBeVisible();
+      await expect(createJournal).toBeVisible();
+      await expect(createJournal).toHaveAccessibleName(/^(?:Create Daily Journal|Create journal)$/);
+      await expect(page.getByText(/^(?:No Journal|No journal for this day)$/)).toBeVisible();
+      await expect(page).toHaveURL(url =>
+        url.pathname === `/workspace/${workspaceId}/journals` && url.searchParams.get('date') === date
+      );
       await expect(page.getByText(content, { exact: true })).toHaveCount(0);
     }
     async function expectJournal(date: string) {
@@ -147,7 +153,7 @@ test.describe('Native property and comment contracts', () => {
       await expect(page.getByTestId('page-info-collapse')).toBeVisible();
       await expect(page.getByRole('button', { name: date, exact: true })).toBeVisible();
       await expect(page.getByText(content, { exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: 'Create Daily Journal', exact: true })).toHaveCount(0);
+      await expect(createJournal).toHaveCount(0);
     }
 
     await expectNoJournal('2026-10-06');

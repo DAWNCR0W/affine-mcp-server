@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_ENTRY = process.env.AFFINE_CLI_TEST_ENTRY || path.join(ROOT, "dist", "index.js");
@@ -85,8 +86,14 @@ const workspaces = [
   },
 ];
 let discoveryMode = "success";
+let syncCompatibility;
 
 const upstream = createServer(async (request, response) => {
+  if (request.url === "/info" && syncCompatibility) {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ compatibility: syncCompatibility }));
+    return;
+  }
   if (request.method === "POST" && request.url === "/api/auth/sign-in") {
     for await (const _chunk of request) {}
     response.writeHead(200, {
@@ -261,6 +268,51 @@ try {
   const realtimeDoctorJson = JSON.parse(realtimeDoctor.stdout);
   expect(realtimeDoctorJson.checks.some(check => check.name === "realtime-root-read" && !check.ok), "doctor reported unavailable realtime root as healthy");
 
+  const syncFixture = new WebSocketServer({ server: upstream });
+  const probedWorkspaces = [];
+  const upstreamError = "synthetic upstream response detail";
+  syncFixture.on("connection", peer => {
+    peer.send('0{"sid":"doctor-fixture","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}');
+    peer.on("message", data => {
+      const packet = data.toString();
+      if (packet === "40") {
+        peer.send('40{"sid":"doctor-socket"}');
+        return;
+      }
+      const match = /^42(\d+)(\[.*)$/.exec(packet);
+      if (!match) return;
+      const [event, payload] = JSON.parse(match[2]);
+      if (event !== "space:join-batch") return;
+      probedWorkspaces.push(...payload.spaces.map(space => space.spaceId));
+      peer.send(`43${match[1]}${JSON.stringify([{ error: { code: "WORKSPACE_SYNC_UNAVAILABLE", message: upstreamError } }])}`);
+    });
+  });
+  try {
+    const syncEnv = cleanEnvironment(savedHome, { AFFINE_WS_CONNECT_TIMEOUT_MS: "500" });
+    syncCompatibility = "0.27.5-beta.2";
+    const unsupported = await runCli(["doctor", "--json"], syncEnv);
+    expect(!unsupported.timedOut && unsupported.code !== 0, "doctor should reject an unsupported sync version");
+    const versionCheck = JSON.parse(unsupported.stdout).checks.find(check => check.name === "realtime-root-read");
+    assert.deepEqual(versionCheck, {
+      name: "realtime-root-read",
+      ok: false,
+      detail: "Upgrade the AFFiNE server to 0.27.5-beta.3 or later.",
+      code: "sync_version_unsupported",
+    });
+
+    syncCompatibility = "0.27.5-beta.3";
+    const lifecycle = await runCli(["doctor", "--json"], syncEnv);
+    expect(!lifecycle.timedOut && lifecycle.code !== 0, "doctor should report a workspace lifecycle mismatch");
+    const lifecycleCheck = JSON.parse(lifecycle.stdout).checks.find(check => check.name === "realtime-root-read");
+    expect(lifecycleCheck?.code === "WORKSPACE_SYNC_UNAVAILABLE" && lifecycleCheck.detail.includes("AFFINE_WS_PROTOCOL_VERSION"), "doctor omitted the lifecycle diagnosis");
+    expect(!lifecycle.stdout.includes(upstreamError) && !lifecycle.stderr.includes(upstreamError), "doctor exposed raw upstream detail");
+    assert.deepEqual(probedWorkspaces, ["workspace-two"], "doctor should probe only the selected workspace");
+  } finally {
+    syncCompatibility = undefined;
+    for (const peer of syncFixture.clients) peer.terminate();
+    await new Promise(resolve => syncFixture.close(resolve));
+  }
+
   const invalidProfileDoctor = await runCli(
     ["doctor", "--json"],
     cleanEnvironment(savedHome, { AFFINE_TOOL_PROFILE: "invalid-profile" }),
@@ -327,6 +379,7 @@ try {
       "workspace switch membership and config preservation",
       "workspace URL normalization and different deployment safety",
       "workspace invalid selector and environment override safety",
+      "selected-workspace doctor sync diagnostics and upstream detail redaction",
       "snippet snapshot warning",
       "strict auth-method retry",
       "piped login EOF recovery",

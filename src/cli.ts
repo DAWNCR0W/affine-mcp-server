@@ -30,6 +30,7 @@ import {
   withoutAuthenticationHeaders,
 } from "./util/configuredAuth.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
+import { ToolFailure } from "./util/mcp.js";
 
 const CLI_FETCH_TIMEOUT_MS = 30_000;
 
@@ -61,7 +62,7 @@ type WorkspaceRecord = {
   name?: string | null;
   avatar?: string | null;
   profileStatus?: "available" | "unavailable" | "skipped";
-  profileError?: string;
+  profileError?: { code: string; detail: string };
 };
 
 type WorkspaceDiscovery = {
@@ -518,10 +519,27 @@ function actionableCliError(error: unknown, context: string): CliError {
   return new CliError(`${context}: ${message}`);
 }
 
+function workspaceSyncDiagnostic(error: unknown): WorkspaceRecord["profileError"] {
+  if (!(error instanceof ToolFailure)) return;
+
+  // Use fixed guidance because server errors can carry upstream response data.
+  const { code } = error;
+  switch (code) {
+    case "sync_version_unsupported":
+      return { code, detail: "Upgrade the AFFiNE server to 0.27.5-beta.3 or later." };
+    case "sync_version_rejected":
+      return { code, detail: "Check the server's minimum sync client version and AFFINE_WS_CLIENT_VERSION." };
+    case "sync_protocol_mismatch":
+      return { code, detail: "The server selected a different sync protocol. Check AFFINE_WS_PROTOCOL_VERSION and server compatibility." };
+    case "WORKSPACE_SYNC_UNAVAILABLE":
+      return { code, detail: "Confirm the workspace lifecycle state before changing AFFINE_WS_PROTOCOL_VERSION. Protocol 2 supports reads only." };
+  }
+}
+
 async function discoverWorkspaces(
   graphqlEndpoint: string,
   auth: CliAuth,
-  includeProfiles = true,
+  profileWorkspaceId?: string,
 ): Promise<WorkspaceDiscovery> {
   let data: any;
   try {
@@ -536,18 +554,21 @@ async function discoverWorkspaces(
   }
 
   const workspaces: WorkspaceRecord[] = Array.isArray(data?.workspaces)
-    ? data.workspaces.filter((workspace: any) => typeof workspace?.id === "string")
+    ? data.workspaces.filter((workspace: any) =>
+      typeof workspace?.id === "string" && (!profileWorkspaceId || workspace.id === profileWorkspaceId))
     : [];
-  if (!includeProfiles || workspaces.length === 0) {
-    return { workspaces: workspaces.map(workspace => ({ ...workspace, profileStatus: "skipped" })) };
-  }
+  if (workspaces.length === 0) return { workspaces };
 
   let socket: WorkspaceSocket;
   try {
     socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(graphqlEndpoint), auth.cookie, auth.token);
   } catch (error) {
     return {
-      workspaces: workspaces.map(workspace => ({ ...workspace, profileStatus: "unavailable" })),
+      workspaces: workspaces.map(workspace => ({
+        ...workspace,
+        profileStatus: "unavailable",
+        profileError: workspaceSyncDiagnostic(error),
+      })),
       profileError: error instanceof Error ? error.message : String(error),
     };
   }
@@ -563,8 +584,8 @@ async function discoverWorkspaces(
           avatar: profile.avatar || workspace.avatar || null,
           profileStatus: "available",
         });
-      } catch {
-        enriched.push({ ...workspace, profileStatus: "unavailable" });
+      } catch (error) {
+        enriched.push({ ...workspace, profileStatus: "unavailable", profileError: workspaceSyncDiagnostic(error) });
       }
     }
   } finally {
@@ -1398,7 +1419,7 @@ async function doctor(args: string[]) {
 
   const effective = loadConfig();
   const summary = buildEffectiveConfigSummary(effective);
-  const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
+  const checks: Array<{ name: string; ok: boolean; detail: string; code?: string }> = [];
 
   checks.push({
     name: "config-source",
@@ -1475,7 +1496,7 @@ async function doctor(args: string[]) {
     });
   } else if (doctorAuth) {
     try {
-      const discovery = await discoverWorkspaces(effective.graphqlEndpoint, doctorAuth);
+      const discovery = await discoverWorkspaces(effective.graphqlEndpoint, doctorAuth, effective.defaultWorkspaceId);
       const selected = discovery.workspaces.find(workspace => workspace.id === effective.defaultWorkspaceId);
       checks.push({
         name: "workspace-membership",
@@ -1484,13 +1505,14 @@ async function doctor(args: string[]) {
           ? `${workspaceDisplayName(selected)} (${selected.id}) is available to the authenticated account`
           : `Workspace '${effective.defaultWorkspaceId}' is not available to the authenticated account. Run affine-mcp workspaces.`,
       });
-      const realtimeReadable = selected?.profileStatus === "available";
+      const diagnostic = selected?.profileError;
       checks.push({
         name: "realtime-root-read",
-        ok: realtimeReadable,
-        detail: realtimeReadable && selected
+        ok: selected?.profileStatus === "available",
+        detail: selected?.profileStatus === "available"
           ? `Read workspace root metadata for ${workspaceDisplayName(selected)} (${selected.id})`
-          : "Could not read workspace root metadata over realtime. Check the workspace URL, membership, and session, then retry.",
+          : diagnostic?.detail ?? "Could not read workspace root metadata over realtime. Check the workspace URL, membership, and session, then retry.",
+        ...(diagnostic && { code: diagnostic.code }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

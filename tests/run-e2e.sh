@@ -296,6 +296,23 @@ echo ""
 echo "=== Verifying AFFiNE auth readiness ==="
 wait_for_auth_ready
 
+# Record the exact deployment behind mutable image tags, and verify pinned builds.
+image_id="$(docker inspect --format '{{.Image}}' "$(compose_container_id affine)")"
+docker image inspect --format '[e2e] AFFiNE image {{.Id}} {{json .RepoDigests}}' "$image_id"
+node --input-type=module <<'JS'
+const response = await fetch(new URL('/info', process.env.AFFINE_BASE_URL), {
+  redirect: 'error',
+  signal: AbortSignal.timeout(5000),
+});
+if (!response.ok) throw new Error(`AFFiNE /info returned HTTP ${response.status}`);
+const { compatibility } = await response.json();
+const revision = process.env.AFFINE_REVISION;
+console.log(`[e2e] AFFiNE tag ${revision}, compatibility ${compatibility}`);
+if (/^\d+\.\d+\.\d+(-[\w.-]+)?$/.test(revision) && compatibility?.split('+')[0] !== revision) {
+  throw new Error(`Expected AFFiNE ${revision}, received ${compatibility}`);
+}
+JS
+
 # Repeated test logins must not exhaust the disposable backend's rate limit.
 echo "=== Configuring isolated AFFiNE test instance ==="
 node "$SCRIPT_DIR/configure-test-instance.mjs"
