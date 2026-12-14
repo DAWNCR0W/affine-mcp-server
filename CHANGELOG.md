@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep file names such as `README.md`, `setup.py`, and `build.sh` as plain text in Markdown imports instead of storing them as links or bookmarks to `http://readme.md`. Text is now linked automatically only when it has a scheme, starts with `www.`, or is an email address, so a bare domain such as `example.com` also stays plain text. Write `https://example.com` or `[example.com](https://example.com)` to link it.
 - Protect attachment cells when removing or detaching the last image or attachment block that keeps a file reachable.
 - Keep columns with duplicate names or conflicting IDs distinct in database reads, filters, sorting and edits. Ambiguous names now return candidate IDs.
-- Preserve standalone relative links and anchors during Markdown import. Report image portability limits and reuse native images when the original document or template provides the matching block.
+- Preserve standalone relative links and anchors during Markdown import. Report image portability limits and reuse native images when the original document or template provides the matching block. Images appended to the edgeless surface start at a visible 100 × 100 size.
 - Limit the realtime check in `doctor` to the selected workspace and report specific sync version and protocol errors.
 
 ### Changed
