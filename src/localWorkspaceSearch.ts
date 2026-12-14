@@ -20,7 +20,6 @@ type LocalRequest = {
   signal?: AbortSignal;
 };
 
-
 function invalidCursor(): never {
   throw new ToolFailure("This continuation does not match the current workspace search.", "workspace_search_cursor_invalid",
     "Restart the same search without a cursor if the inventory, results, or server changed.");
@@ -55,12 +54,16 @@ export function createLocalWorkspaceSearch() {
     // A time-limited page can be smaller than the configured page size.
     // Re-read just that window when paginating within its matching excerpts.
     const page = ids.slice(offset, offset + (count || MAX_SEARCH_PAGE_DOCUMENTS));
-    const { entries, processedDocuments, coverage } = page.length
+    const { entries, processedDocuments, coverage, timedOut } = page.length
       ? await collectWorkspaceSearchCorpus(gql, workspaceId, page, { kinds, signal, workspacePage: true })
-      : { entries: [] as WorkspaceSearchCorpusEntry[], processedDocuments: 0,
+      : { entries: [] as WorkspaceSearchCorpusEntry[], processedDocuments: 0, timedOut: false,
           coverage: { scannedDocuments: 0, corpusTruncated: false } };
     if (page.length && !processedDocuments) {
       throw new ToolFailure("The search time budget expired before completing the first document.", "upstream_unavailable");
+    }
+    const nextOffset = offset + processedDocuments;
+    if (timedOut && !coverage.scannedDocuments && nextOffset >= ids.length) {
+      throw new ToolFailure("AFFiNE timed out before returning any readable documents.", "upstream_unavailable");
     }
     const { candidates, backend } = index(workspaceId, entries, query, signal);
     const { hits, rankingTruncated } = rank(workspaceId, entries, query, candidates, mode === "hybrid", signal);
@@ -76,12 +79,12 @@ export function createLocalWorkspaceSearch() {
       const { text: _text, ...source } = entries[position];
       return { ...source, ...match, deepLink: workspaceSearchDeepLink(gql.baseUrl, workspaceId, source.docId, source.locator) };
     });
-    const nextOffset = offset + processedDocuments;
     const nextCursor = resultLimitReached ? token(offset, processedDocuments, skip + limit, digest)
       : nextOffset < ids.length ? token(nextOffset) : undefined;
     const skippedDocuments = processedDocuments - coverage.scannedDocuments;
     const warnings = [];
-    if (skippedDocuments) warnings.push("Some documents could not be read. Only checked content is covered.");
+    if (timedOut) warnings.push("Some document reads timed out. Repeat the search to retry them.");
+    else if (skippedDocuments) warnings.push("Some documents could not be read. Only checked content is covered.");
     if (inventory.truncated) warnings.push("The workspace inventory contained incomplete metadata.");
     if (coverage.corpusTruncated) warnings.push("A size or time limit restricted the content checked on this page.");
     if (rankingTruncated) warnings.push("Only a sample of passages was ranked by topic. Literal matching covers all collected entries.");

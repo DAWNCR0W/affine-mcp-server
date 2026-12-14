@@ -17,6 +17,7 @@ const MAX_DOC_BYTES = 4 * 1024 * 1024;
 const MAX_CORPUS_BYTES = 16 * 1024 * 1024;
 const SCAN_DEADLINE_MS = 30_000;
 const INDEX_DEADLINE_MS = 30_000;
+const CAPABILITIES_DEADLINE_MS = 10_000;
 
 export type WorkspaceSearchLocator = {
   blockId?: string;
@@ -161,12 +162,21 @@ async function checkIndexCapability(gql: SearchGraphQL, workspaceId: string, sig
 
 export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: string, query: string, limit: number, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  // A slow capability probe must not consume the actual index query budget.
+  // A probe timeout alone cannot authorize a local scan. Try the index itself.
+  const probe = AbortSignal.timeout(CAPABILITIES_DEADLINE_MS);
+  try {
+    await checkIndexCapability(gql, workspaceId, signal ? AbortSignal.any([signal, probe]) : probe);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!probe.aborted || error !== probe.reason) throw error;
+  }
+  signal?.throwIfAborted();
   const deadline = AbortSignal.timeout(INDEX_DEADLINE_MS);
   const budget = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const candidateLimit = Math.min(MAX_INDEX_CANDIDATES, Math.max(20, limit * 3));
   let data: { workspace?: { id?: string; searchDocs?: unknown } };
   try {
-    await checkIndexCapability(gql, workspaceId, budget);
     data = await waitForSearch(gql.request(INDEX_QUERY, { workspaceId, input: { keyword: query, limit: candidateLimit } }, budget), budget);
   } catch (error) {
     signal?.throwIfAborted();
@@ -178,11 +188,14 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
       ? error.message.replace(/^GraphQL (?:error|HTTP 400): /, "").trim() : "";
     const provider = /^(?:SEARCH_PROVIDER_NOT_FOUND|SEARCH_PROVIDER_UNAVAILABLE|SEARCH_INDEX_FAILED|SEARCH_INDEX_NOT_READY|SEARCH_UNAVAILABLE)$/;
     const missingField = /^(?:Cannot query field ["']searchDocs["'] on type ["']\w+["']|Unknown type ["']SearchDocsInput["'])\.?$/i;
+    // GraphQL may report both the missing input type and field. Every
+    // validation error must be about search before local discovery can run.
+    const missingSearch = message.split(/;\s*/).every(part => missingField.test(part));
     const unavailable = /^Search provider (?:not found|is (?:temporarily )?unavailable|is disabled)\.?$/i;
     const notReady = /^Search index (?:for Space [\w-]+ )?is (?:not ready(?: yet)?|(?:temporarily )?unavailable|disabled)\.?$/i;
     if (error instanceof GraphQLResponseError
-      ? provider.test(error.identifier) || (error.identifier === "GRAPHQL_VALIDATION_FAILED" && missingField.test(message))
-      : provider.test(message) || unavailable.test(message) || notReady.test(message) || missingField.test(message)) {
+      ? provider.test(error.identifier) || (error.identifier === "GRAPHQL_VALIDATION_FAILED" && missingSearch)
+      : provider.test(message) || unavailable.test(message) || notReady.test(message) || missingSearch) {
       throw indexUnavailable();
     }
     throw error;
@@ -398,7 +411,7 @@ export async function collectWorkspaceSearchCorpus(
   workspaceId: string,
   docIds: readonly string[],
   options: { signal?: AbortSignal; kinds?: readonly SearchKind[]; deadlineMs?: number; workspacePage?: boolean } = {},
-): Promise<{ entries: WorkspaceSearchCorpusEntry[]; coverage: WorkspaceSearchCoverage; processedDocuments: number }> {
+): Promise<{ entries: WorkspaceSearchCorpusEntry[]; coverage: WorkspaceSearchCoverage; processedDocuments: number; timedOut: boolean }> {
   if (!docIds.length || docIds.length > (options.workspacePage ? MAX_SEARCH_PAGE_DOCUMENTS : MAX_SCAN_DOCUMENTS) || !validSearchId(workspaceId) ||
     docIds.some(id => !validSearchId(id) || id === workspaceId) || new Set(docIds).size !== docIds.length) {
     throw new ToolFailure("A scan requires distinct document IDs in the selected workspace.", "invalid_arguments");
@@ -492,7 +505,15 @@ export async function collectWorkspaceSearchCorpus(
           for (const entry of extractDocumentText(doc, docId, kinds)) {
             options.signal?.throwIfAborted();
             const remaining = Math.min(MAX_ENTRY_CHARS, MAX_CORPUS_CHARS - chars);
-            if (remaining <= 0 || entries.length >= MAX_CORPUS_ENTRIES || performance.now() >= deadline ||
+            if (performance.now() >= deadline) {
+              // Decoding can exhaust the deadline before the first entry.
+              // Never count an unchecked document or move the cursor past it.
+              coverage.corpusTruncated = true;
+              entries.length = firstEntry;
+              processedDocuments--;
+              break pages;
+            }
+            if (remaining <= 0 || entries.length >= MAX_CORPUS_ENTRIES ||
                 (options.workspacePage && firstEntry > 0 && remaining < MAX_ENTRY_CHARS && entry.text.trim().length > remaining)) {
               coverage.corpusTruncated = true;
               // Retry the whole document on a fresh page if earlier documents
@@ -524,11 +545,8 @@ export async function collectWorkspaceSearchCorpus(
     socket?.disconnect();
   }
   options.signal?.throwIfAborted();
-  if (timedOut && !coverage.scannedDocuments) {
-    throw new ToolFailure("AFFiNE timed out before returning any readable documents.", "upstream_unavailable");
-  }
   coverage.skippedDocuments -= coverage.scannedDocuments;
-  return { entries, coverage, processedDocuments };
+  return { entries, coverage, processedDocuments, timedOut };
 }
 
 export function workspaceSearchDeepLink(baseUrl: string, workspaceId: string, docId: string, locator: WorkspaceSearchLocator): string {
