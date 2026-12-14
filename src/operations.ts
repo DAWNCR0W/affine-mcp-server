@@ -6,6 +6,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod/v3";
 import { requiredApplyRevision } from "./toolCoordination.js";
 import { text, toolError, ToolFailure } from "./util/mcp.js";
+import { isWriteNotApplied } from "./util/writeOutcome.js";
 
 export const OPERATION_TOOLS = new Set([
   "create_doc", "create_doc_from_markdown", "create_semantic_page", "instantiate_template_native",
@@ -50,7 +51,7 @@ const RecordFormat = z.object({
   key: z.string().regex(DIGEST),
   fingerprint: z.string().regex(DIGEST),
   tool: z.string().min(1).max(64).regex(/^[a-z][a-z0-9_]*$/),
-  state: z.enum(["started", "applied", "uncertain"]),
+  state: z.enum(["started", "applied", "not_applied", "uncertain"]),
   startedAt: z.string().datetime(),
   finishedAt: z.string().datetime().optional(),
   receipt: SafeReceipt.optional(),
@@ -60,9 +61,11 @@ type OperationRecord = z.infer<typeof RecordFormat>;
 type JsonArgs = Record<string, unknown>;
 type Handler = (args: JsonArgs, extra: any) => CallToolResult | Promise<CallToolResult>;
 type Scope = string | ((extra: any) => string | undefined | Promise<string | undefined>);
-type PublicState = "unknown" | "in_progress" | "applied" | "uncertain";
+export const OPERATION_STATES = ["unknown", "in_progress", "applied", "not_applied", "uncertain"] as const;
+type PublicState = typeof OPERATION_STATES[number];
 
 const CHECK_TARGET = "Inspect the target in AFFiNE before retrying. Use a new ID only after confirming what still needs to be applied.";
+const RETRY_NOT_APPLIED = "Resolve the original rejection and use a new ID to submit the write.";
 const SCOPE_HELP = "Connect with a stable authenticated identity before using operation IDs.";
 
 function failure(code: string, message: string, recovery: string) {
@@ -159,7 +162,7 @@ function receivedAppliedResult(result: CallToolResult | undefined): boolean {
       payload.verified === false || payload.revisionMatches === false) return false;
   const status = payload.status;
   return typeof status !== "string" ||
-    !["preview", "partial", "failed", "pending", "unknown", "uncertain", "not_applied"].includes(status);
+    !["preview", "partial", "failed", "pending", "unknown", "uncertain", "unconfirmed", "not_applied"].includes(status.trim().toLowerCase());
 }
 
 async function validateDirectory(directory: string, create: boolean): Promise<string | undefined> {
@@ -262,11 +265,22 @@ function publicOperation(operationId: string, record?: OperationRecord, file?: s
     ...(record?.finishedAt ? { finishedAt: record.finishedAt } : {}),
     ...(record?.receipt ? { receipt: record.receipt } : {}),
     ...(state === "uncertain" ? { recoveryGuidance: CHECK_TARGET } : {}),
+    ...(state === "not_applied" ? { recoveryGuidance: RETRY_NOT_APPLIED } : {}),
   };
 }
 
 function withOperation(result: CallToolResult, operation: ReturnType<typeof publicOperation>): CallToolResult {
-  const payload = { ...result.structuredContent, operation };
+  const payload = {
+    ...result.structuredContent,
+    ...(operation.state === "not_applied" ? {
+      // Preserve the underlying failure code. Retrying an ID whose final
+      // state is recorded cannot dispatch a new write.
+      retryable: false,
+      recoveryGuidance: [result.structuredContent?.recoveryGuidance, RETRY_NOT_APPLIED]
+        .filter(value => typeof value === "string" && value).join(" "),
+    } : {}),
+    operation,
+  };
   const augmented = text(payload);
   return {
     ...result,
@@ -303,22 +317,27 @@ export function createOperationRegistry(options: {
       const bucket = key.slice(0, 2);
       // A fixed number of atomic record slots per bucket guarantees a bound
       // even if multiple server processes admit different operation IDs.
-      for (let i = 0; i < SLOTS_PER_BUCKET; i += 1) {
-        const file = path.join(directory, `operation-${bucket}-${i}.json`);
-        let record = await readRecord(file);
-        if (!record && reservation) {
-          if (await installRecord(file, reservation, false)) {
-            activeRecords.add(file);
-            return { file };
+      for (let attempt = 0; attempt <= SLOTS_PER_BUCKET; attempt += 1) {
+        let available: string | undefined;
+        // Search past empty slots. An earlier record may have been removed,
+        // but unrelated operation IDs still need their existing receipt.
+        for (let i = 0; i < SLOTS_PER_BUCKET; i += 1) {
+          const file = path.join(directory, `operation-${bucket}-${i}.json`);
+          const record = await readRecord(file);
+          if (!record) {
+            available ??= file;
+            continue;
           }
-          record = await readRecord(file);
-          if (!record) throw stateUnavailable();
+          if (!record.key.startsWith(bucket)) throw stateUnavailable();
+          if (record.key === key) return { file, record };
         }
-        if (!record) return {};
-        if (!record.key.startsWith(bucket)) throw stateUnavailable();
-        if (record.key === key) return { file, record };
+        if (!reservation) return {};
+        if (!available) break;
+        if (await installRecord(available, reservation, false)) {
+          activeRecords.add(available);
+          return { file: available };
+        }
       }
-      if (!reservation) return {};
       throw failure("operation_capacity_exceeded", "The operation store has no available slot for this ID.",
         "Keep this directory for recovery. Ask the operator to rotate the recorded operation window before resuming.");
     } catch (error) {
@@ -362,8 +381,10 @@ export function createOperationRegistry(options: {
             }
             const operation = publicOperation(operationId, record, file);
             const code = operation.state === "applied" ? "operation_already_applied"
+              : operation.state === "not_applied" ? "operation_not_applied"
               : operation.state === "in_progress" ? "operation_in_progress" : "operation_outcome_uncertain";
             const message = operation.state === "applied" ? "This write was already applied."
+              : operation.state === "not_applied" ? "The earlier request was rejected before writing."
               : operation.state === "in_progress" ? "This write is already running."
                 : "A previous attempt may have applied this write.";
             return toolError(message, {
@@ -371,20 +392,24 @@ export function createOperationRegistry(options: {
               recoveryGuidance: operation.state === "applied"
                 ? "Use the retained receipt or read the target for its current state."
                 : operation.state === "in_progress" ? "Check get_operation_status after the original write finishes."
-                  : CHECK_TARGET,
+                  : operation.recoveryGuidance ?? CHECK_TARGET,
             });
           }
 
           try {
             let result: CallToolResult;
+            let rejectedBeforeWrite: boolean;
             try {
               result = await handler(inputs, extra);
+              rejectedBeforeWrite = isWriteNotApplied(result?.structuredContent);
             } catch (error) {
+              rejectedBeforeWrite = isWriteNotApplied(error);
               result = toolError(error, { retryable: false }) as CallToolResult;
             }
             const finished: OperationRecord = {
               ...reservation,
-              state: receivedAppliedResult(result) ? "applied" : "uncertain",
+              state: rejectedBeforeWrite ? "not_applied"
+                : receivedAppliedResult(result) ? "applied" : "uncertain",
               finishedAt: new Date().toISOString(),
               receipt: safeReceipt(result?.structuredContent),
             };

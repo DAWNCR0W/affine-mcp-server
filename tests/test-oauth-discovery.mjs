@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { exportJWK, generateKeyPair } from "jose";
 
 import {
   OAUTH_DISCOVERY_TIMEOUT_MS,
@@ -28,10 +29,35 @@ const state = {
   issuerRequests: 0,
   timeoutRequests: 0,
   timeoutMode: "hang",
+  signingKeyRequests: 0,
+  signingKeysAvailable: false,
 };
+const publicKey = await exportJWK((await generateKeyPair("ES256")).publicKey);
 const sockets = new Set();
 let releaseIssuer;
 const server = createServer(async (request, response) => {
+  if (request.url?.endsWith("/jwks")) {
+    state.signingKeyRequests++;
+    const keys = request.url === "/unavailable/jwks" && !state.signingKeysAvailable ? [] : [publicKey];
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ keys }));
+    return;
+  }
+
+  if (request.url === "/.well-known/oauth-authorization-server/unavailable"
+      || request.url === "/.well-known/oauth-authorization-server/mismatch") {
+    const issuer = `http://127.0.0.1:${server.address().port}/unavailable`;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      issuer,
+      authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`,
+      response_types_supported: ["code"],
+      jwks_uri: `${issuer}/jwks`,
+    }));
+    return;
+  }
+
   if (request.url === "/.well-known/oauth-authorization-server/issuer") {
     state.issuerRequests += 1;
     if (state.issuerFailures > 0) {
@@ -128,6 +154,27 @@ try {
     clockSkewSeconds: 60,
   });
   assert(cached.issuer === issuerUrl && state.issuerRequests === 2, "successful discovery should remain cached");
+  assert(state.signingKeyRequests === 1, "concurrent readiness probes share one signing-key fetch");
+
+  const oauthConfig = path => ({
+    publicBaseUrl: "http://127.0.0.1:3100",
+    issuerUrl: `http://127.0.0.1:${port}/${path}`,
+    scopes: ["mcp"],
+    clockSkewSeconds: 60,
+  });
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("mismatch")),
+    "issuer does not match",
+    "mismatched issuer metadata",
+  );
+  assert(state.signingKeyRequests === 1, "mismatched issuer metadata cannot request signing keys");
+  await assertRejects(
+    probeOAuthReadiness(oauthConfig("unavailable")),
+    "signing-key set has no keys",
+    "metadata alone cannot make OAuth ready",
+  );
+  state.signingKeysAvailable = true;
+  await probeOAuthReadiness(oauthConfig("unavailable"));
 
   const timeoutStartedAt = Date.now();
   await assertRejects(

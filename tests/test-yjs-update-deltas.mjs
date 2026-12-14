@@ -9,6 +9,36 @@ import { setExplorerIcon, explorerIconDocId } from '../dist/util/explorerIcon.js
 import { setDocTrashState } from '../dist/tools/docs.js';
 import { addOrganizeLinkToFolder, collectOrganizeSubtreeIds } from '../dist/tools/organize.js';
 
+test('partial insertions and pending deletions cannot be used as mutation bases', () => {
+  for (const operation of ['insert', 'delete']) {
+    const base = new Y.Doc(), partial = new Y.Doc();
+    try {
+      const value = base.getText('body');
+      value.insert(0, 'prefix');
+      const initial = Y.encodeStateAsUpdate(base);
+      const vector = Y.encodeStateVector(base);
+      if (operation === 'insert') value.insert(6, ' suffix');
+      else value.delete(0, 6);
+      const capture = captureDocUpdate(partial);
+      partial.getMap('meta').set('saved', true);
+      Y.applyUpdate(base, Y.encodeStateAsUpdate(partial));
+      Y.applyUpdate(partial, Y.encodeStateAsUpdate(base, vector));
+      assert.throws(() => capture.finish(), /incomplete Yjs snapshot/);
+      capture.dispose();
+      assert.throws(() => captureDocUpdate(partial), /incomplete Yjs snapshot/);
+      Y.applyUpdate(partial, initial);
+      assert.equal(partial.getText('body').toString(), value.toString());
+      const complete = captureDocUpdate(partial);
+      partial.getMap('meta').set('saved', false);
+      Y.applyUpdate(base, complete.finish());
+      assert.equal(base.getMap('meta').get('saved'), false);
+    } finally {
+      base.destroy();
+      partial.destroy();
+    }
+  }
+});
+
 function copy(doc) {
   const result = new Y.Doc();
   Y.applyUpdate(result, Y.encodeStateAsUpdate(doc));
@@ -208,6 +238,23 @@ test('production timestamp retry reloads state and sends only its successful loc
 
 process.on('exit', () => historical.destroy());
 
+function folderSocket(folders) {
+  const connection = singleDocSocket(folders, 'db$workspace$folders');
+  const workspace = new Y.Doc();
+  const pages = new Y.Array();
+  pages.push(['page', 'docC'].map(id => new Y.Map([['id', id]])));
+  workspace.getMap('meta').set('pages', pages);
+  const missing = Buffer.from(Y.encodeStateAsUpdate(workspace)).toString('base64');
+  workspace.destroy();
+  const emit = connection.socket.emit;
+  connection.socket.emit = (event, payload, ack) => {
+    if (payload.docId !== 'workspace') return emit(event, payload, ack);
+    assert.equal(event, 'space:load-doc', 'organizing existing pages must not mutate the root');
+    ack({ data: { missing } });
+  };
+  return connection;
+}
+
 function singleDocSocket(doc, docId) {
   const updates = [];
   return {
@@ -291,7 +338,7 @@ test('production organize link writes use deltas rather than full folder snapsho
   const folders = copy(historical);
   const parent = folders.getMap('folder');
   for (const [key, value] of Object.entries({ id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' })) parent.set(key, value);
-  const { socket, updates } = singleDocSocket(folders, 'db$workspace$folders');
+  const { socket, updates } = folderSocket(folders);
   const result = await addOrganizeLinkToFolder(socket, 'workspace', { folderId: 'folder', type: 'doc', targetId: 'page' });
   assert.equal(folders.getMap(result.id).get('data'), 'page');
   assert.equal(updates.length, 1);
@@ -313,7 +360,7 @@ test('organize links append after the largest valid fractional index in ASCII or
     for (const record of records) {
       for (const [key, value] of Object.entries(record)) folders.getMap(record.id).set(key, value);
     }
-    const { socket } = singleDocSocket(folders, 'db$workspace$folders');
+    const { socket } = folderSocket(folders);
     const added = await addOrganizeLinkToFolder(socket, 'workspace', {
       folderId: 'folder', type: 'doc', targetId: 'docC',
     });
@@ -330,7 +377,7 @@ test('organize links reject malformed explicit indexes and accept long plain ind
   try {
     const parent = folders.getMap('folder');
     for (const [key, value] of Object.entries({ id: 'folder', type: 'folder', data: 'Folder', parentId: null, index: 'a0' })) parent.set(key, value);
-    const { socket, updates } = singleDocSocket(folders, 'db$workspace$folders');
+    const { socket, updates } = folderSocket(folders);
     const addLink = (index) => addOrganizeLinkToFolder(socket, 'workspace', {
       folderId: 'folder', type: 'doc', targetId: 'page', index,
     });

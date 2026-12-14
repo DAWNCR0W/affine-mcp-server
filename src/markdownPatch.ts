@@ -159,7 +159,7 @@ function stateHash(state: BlockState): string {
 }
 
 function parsePatch(markdown: string): MarkdownOperation[] {
-  const { operations, warnings, lossy } = parseMarkdownToOperations(markdown);
+  const { operations, warnings, lossy } = parseMarkdownToOperations(markdown, { preserveStandaloneLinks: true });
   if (lossy) throw new ToolFailure(`Markdown patch would lose content. ${warnings.join(" ")}`, "unsupported_patch");
   return operations;
 }

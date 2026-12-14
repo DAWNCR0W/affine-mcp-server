@@ -196,6 +196,7 @@ function decodeBackupBlobs(input: unknown, budgetBytes: number): Array<{ blob: B
   let remaining = blobBudget(budgetBytes);
   if (!Array.isArray(input) || input.length > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
   const seen = new Set<string>();
+  const mediaTypeByDigest = new Map<string, string>();
   return input.map(entry => {
     if (!entry || typeof entry !== "object") invalidBlob("Backup has invalid blob metadata.");
     const blob = entry as BackupBlob;
@@ -214,6 +215,11 @@ function decodeBackupBlobs(input: unknown, budgetBytes: number): Array<{ blob: B
     if (bytes.length !== blob.sizeBytes || bytes.toString("base64") !== blob.bytes || digest(bytes) !== blob.sha256) {
       invalidBlob("Backup blob failed byte integrity verification.");
     }
+    const knownMediaType = mediaTypeByDigest.get(blob.sha256);
+    if (knownMediaType !== undefined && knownMediaType !== blob.mimeType) {
+      invalidBlob("Backup blobs with identical bytes must use the same media type because they share one restored key.");
+    }
+    mediaTypeByDigest.set(blob.sha256, blob.mimeType);
     remaining -= bytes.length;
     return { blob, bytes };
   });
@@ -324,6 +330,35 @@ function assertMatchingBlob(result: Awaited<ReturnType<typeof readBackupBlob>>, 
 
 function requiresDocument(error: unknown): boolean {
   return error instanceof ToolFailure && error.code === "blob_source_required";
+}
+
+/** Verify blobs that a document revert would reference again without uploading anything. */
+export async function assertRevertBlobsAvailable(
+  gql: GraphQLClient, workspaceId: string, docId: string, source: Y.Doc, current: Y.Doc,
+): Promise<void> {
+  const wanted = collectNativeBackupBlobKeys(source);
+  if (!wanted.length) return;
+  const currentKeys = new Set(collectNativeBackupBlobKeys(current));
+  const signal = AbortSignal.timeout(MAX_BLOB_REQUEST_MS);
+  for (const key of wanted) {
+    if (currentKeys.has(key)) continue;
+    try {
+      const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
+      try {
+        if (response.status === 200) continue;
+      } finally {
+        cancelResponseBody(response);
+      }
+    } catch {
+      // Source-scoped AFFiNE may be unable to verify a blob once every current
+      // document reference is removed. Do not recreate a broken attachment.
+    }
+    throw new ToolFailure(
+      "AFFiNE could not verify an attachment referenced by this snapshot. The revert was not applied.",
+      "document_snapshot_blob_unavailable",
+      "Restore the file in AFFiNE or use a workspace backup that includes the attachment bytes.",
+    );
+  }
 }
 
 export async function restoreBackupBlobs(

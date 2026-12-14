@@ -1,11 +1,16 @@
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { isDeepStrictEqual } from "node:util";
+import * as Y from "yjs";
 
 import { GraphQLClient } from "../graphqlClient.js";
-import { receipt } from "../util/mcp.js";
+import { receipt, ToolFailure } from "../util/mcp.js";
+import { isDocumentRegistered } from "../util/documentRevision.js";
+import { requireOrganizeFolder } from "./organize.js";
 import {
   connectWorkspaceSocket,
   joinWorkspace,
+  loadDoc,
   wsUrlFromGraphQLEndpoint,
   type WorkspaceSocket,
 } from "../ws.js";
@@ -16,6 +21,8 @@ import {
   normalizeIconInput,
   setExplorerIcon,
   type ExplorerIconInput,
+  type ExplorerIconKey,
+  type ExplorerIconValue,
 } from "../util/explorerIcon.js";
 
 /**
@@ -82,6 +89,43 @@ export function registerIconTools(
     }
   }
 
+  async function requireIconDocument(socket: WorkspaceSocket, workspaceId: string, docId: string): Promise<void> {
+    const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (typeof snapshot.missing !== "string") {
+      throw new ToolFailure(`Workspace root document is unavailable for workspace ${workspaceId}.`, "workspace_root_unavailable");
+    }
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
+      if (!isDocumentRegistered(doc, docId)) {
+        throw new ToolFailure(`Document '${docId}' was not found in the workspace.`, "explorer_icon_target_not_found");
+      }
+    } finally {
+      doc.destroy();
+    }
+  }
+
+  async function setVerifiedIcon(
+    socket: WorkspaceSocket, workspaceId: string, key: ExplorerIconKey, icon: ExplorerIconValue | null,
+  ): Promise<ExplorerIconValue | null> {
+    try {
+      await setExplorerIcon(socket, workspaceId, key, icon);
+    } catch {
+      // An ACK failure does not tell us whether the update was persisted.
+    }
+    try {
+      const observed = await getExplorerIcon(socket, workspaceId, key);
+      if (isDeepStrictEqual(observed.icon, icon)) return observed.icon;
+    } catch {
+      // An unavailable read cannot confirm the requested value.
+    }
+    throw new ToolFailure(
+      "The explorer icon could not be verified after the write.",
+      "explorer_icon_write_unconfirmed",
+      "Check the document or folder icon in AFFiNE before retrying.",
+    );
+  }
+
   // ─── update_doc_icon ────────────────────────────────────────────────────────
   const updateDocIconHandler = async (parsed: {
     workspaceId?: string;
@@ -90,14 +134,15 @@ export function registerIconTools(
   }) => {
     const workspaceId = resolveWorkspaceId(parsed.workspaceId);
     const icon = normalizeIconInput(parsed.icon);
-    const result = await withSocket(workspaceId, (socket) =>
-      setExplorerIcon(socket, workspaceId, docIconKey(parsed.docId), icon),
-    );
+    const observed = await withSocket(workspaceId, async (socket) => {
+      await requireIconDocument(socket, workspaceId, parsed.docId);
+      return setVerifiedIcon(socket, workspaceId, docIconKey(parsed.docId), icon);
+    });
     return receipt("doc.update_icon", {
       workspaceId,
       docId: parsed.docId,
-      icon: result.icon,
-      cleared: result.icon === null,
+      icon: observed,
+      cleared: observed === null,
     });
   };
   server.registerTool(
@@ -109,7 +154,7 @@ export function registerIconTools(
         "Pass an emoji string, a full icon object, or null to remove it.",
       inputSchema: {
         workspaceId: z.string().optional(),
-        docId: z.string().describe("The document whose icon to update."),
+        docId: z.string().min(1).describe("The document whose icon to update."),
         icon: iconSchema,
       },
     },
@@ -124,14 +169,15 @@ export function registerIconTools(
   }) => {
     const workspaceId = resolveWorkspaceId(parsed.workspaceId);
     const icon = normalizeIconInput(parsed.icon);
-    const result = await withSocket(workspaceId, (socket) =>
-      setExplorerIcon(socket, workspaceId, folderIconKey(parsed.folderId), icon),
-    );
+    const observed = await withSocket(workspaceId, async (socket) => {
+      await requireOrganizeFolder(socket, workspaceId, parsed.folderId);
+      return setVerifiedIcon(socket, workspaceId, folderIconKey(parsed.folderId), icon);
+    });
     return receipt("folder.update_icon", {
       workspaceId,
       folderId: parsed.folderId,
-      icon: result.icon,
-      cleared: result.icon === null,
+      icon: observed,
+      cleared: observed === null,
     });
   };
   server.registerTool(
@@ -143,7 +189,7 @@ export function registerIconTools(
         "Pass an emoji string, a full icon object, or null to remove it. Experimental.",
       inputSchema: {
         workspaceId: z.string().optional(),
-        folderId: z.string().describe("The organize folder whose icon to update."),
+        folderId: z.string().min(1).describe("The organize folder whose icon to update."),
         icon: iconSchema,
       },
     },

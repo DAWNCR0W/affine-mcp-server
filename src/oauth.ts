@@ -1,6 +1,7 @@
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 
 import { discoverAuthorizationServerMetadata } from "@modelcontextprotocol/sdk/client/auth.js";
+import { isLoopbackHostname } from "./networkSecurity.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 
 export type OAuthConfig = {
@@ -19,7 +20,7 @@ export type OAuthAccessTokenInfo = {
 
 type AuthorizationServerMetadata = {
   issuer: string;
-  jwks_uri?: string;
+  jwks_uri: string;
 };
 
 const ALLOWED_JWT_ALGORITHMS = [
@@ -47,19 +48,17 @@ async function fetchOAuthMetadata(input: string | URL, init?: RequestInit): Prom
   const { response, body } = await fetchResponseBody(
     signal => fetch(input, {
       ...init,
+      redirect: "manual",
       signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     }),
     { label: "OAuth metadata discovery", timeoutMs: OAUTH_DISCOVERY_TIMEOUT_MS },
   );
-  return new Response(body, {
+  const hasBody = ![204, 205, 304].includes(response.status);
+  return new Response(hasBody ? body : null, {
     status: response.status,
     statusText: response.statusText,
     headers: response.headers,
   });
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
 }
 
 export function isLoopbackUrl(url: string): boolean {
@@ -68,6 +67,10 @@ export function isLoopbackUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+function permitsOAuthUrl(url: URL): boolean {
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostname(url.hostname));
 }
 
 export function getOAuthResourceUrl(publicBaseUrl: string): string {
@@ -105,10 +108,10 @@ export function validateOAuthConfig(config: OAuthConfig, opts: { allowAnyOrigin:
   const publicUrl = new URL(config.publicBaseUrl);
   const issuerUrl = new URL(config.issuerUrl);
 
-  if (publicUrl.protocol !== "https:" && !isLoopbackHostname(publicUrl.hostname)) {
+  if (!permitsOAuthUrl(publicUrl)) {
     throw new Error("AFFINE_MCP_PUBLIC_BASE_URL must use HTTPS for non-local OAuth deployments.");
   }
-  if (issuerUrl.protocol !== "https:" && !isLoopbackHostname(issuerUrl.hostname)) {
+  if (!permitsOAuthUrl(issuerUrl)) {
     throw new Error("AFFINE_OAUTH_ISSUER_URL must use HTTPS for non-local OAuth deployments.");
   }
 }
@@ -151,12 +154,20 @@ async function loadAuthorizationServerMetadata(issuerUrl: string): Promise<Autho
       if (!discovered?.issuer || typeof discovered.issuer !== "string") {
         throw new Error(`Could not discover authorization server metadata from ${issuerUrl}`);
       }
+      if (new URL(discovered.issuer).href !== new URL(issuerUrl).href) {
+        throw new Error("OAuth metadata issuer does not match the configured issuer.");
+      }
       if (!("jwks_uri" in discovered) || typeof discovered.jwks_uri !== "string" || !discovered.jwks_uri) {
         throw new Error(`Authorization server metadata from ${issuerUrl} did not provide jwks_uri`);
       }
+      const jwks = new URL(discovered.jwks_uri);
+      const localDiscovery = jwks.protocol === "http:" && isLoopbackUrl(issuerUrl) && isLoopbackHostname(jwks.hostname);
+      if ((jwks.protocol !== "https:" && !localDiscovery) || jwks.username || jwks.password) {
+        throw new Error("OAuth signing-key URL must use HTTPS outside loopback and contain no credentials.");
+      }
       return {
         issuer: discovered.issuer,
-        jwks_uri: discovered.jwks_uri,
+        jwks_uri: jwks.href,
       };
     })().catch((error) => {
       // Only evict this generation. A future retry must not remove a newer
@@ -171,8 +182,10 @@ async function loadAuthorizationServerMetadata(issuerUrl: string): Promise<Autho
 
 export async function probeOAuthReadiness(config: OAuthConfig): Promise<{ issuer: string; jwksUri: string }> {
   const metadata = await loadAuthorizationServerMetadata(config.issuerUrl);
-  if (!metadata.jwks_uri) {
-    throw new Error("Authorization server metadata is missing jwks_uri");
+  const keys = getJwks(metadata);
+  if (!keys.fresh || !keys.jwks()?.keys.length) await keys.reload();
+  if (!keys.jwks()?.keys.length) {
+    throw new Error("OAuth signing-key set has no keys.");
   }
   return {
     issuer: metadata.issuer,
@@ -181,9 +194,6 @@ export async function probeOAuthReadiness(config: OAuthConfig): Promise<{ issuer
 }
 
 function getJwks(metadata: AuthorizationServerMetadata) {
-  if (!metadata.jwks_uri) {
-    throw new Error("Authorization server metadata is missing jwks_uri");
-  }
   let jwks = jwksCache.get(metadata.jwks_uri);
   if (!jwks) {
     jwks = createRemoteJWKSet(new URL(metadata.jwks_uri));

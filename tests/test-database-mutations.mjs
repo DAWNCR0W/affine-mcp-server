@@ -1,5 +1,6 @@
 import "./require-destructive-test-safety.mjs";
 import assert from "node:assert/strict";
+import { observeToolInvocation } from "./support/observe-tool-invocations.mjs";
 import * as Y from "yjs";
 import { WebSocketServer } from "ws";
 import { generateKeyBetween } from "fractional-indexing";
@@ -75,6 +76,7 @@ async function call(name, args) {
   const result = await invoke(name, args);
   assert.ok(!result.isError, JSON.stringify(result.structuredContent));
   assert.ok(toolOutputSchemaFor(name).safeParse(result.structuredContent).success, name);
+  observeToolInvocation(name, result);
   return result.structuredContent;
 }
 async function unchanged(action) {
@@ -159,6 +161,52 @@ try {
   await rejects("update_database_row", {
     databaseBlockId, rowBlockId: "row-a", cells: { Estimate: "Infinity" },
   }, /expected a number/);
+  for (const invalid of [null, false, "", " ", [], [12]]) {
+    await rejects("update_database_row", {
+      databaseBlockId, rowBlockId: "row-a", cells: { Estimate: invalid },
+    }, /expected a number/);
+  }
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Estimate: 1, estimate: 2 },
+  }, /supplied more than once/);
+  await rejects("add_database_row", {
+    databaseBlockId, cells: { Estimate: 1, estimate: 2 },
+  }, /supplied more than once/);
+  await rejects("add_database_column", { databaseBlockId, name: "Malformed choices", type: "select", options: ["Todo", "Todo"] }, /nonblank and unique/);
+  const initialOptions = columns.get(1).get("data").get("options");
+  initialOptions.push([option("second-active", "Active")]);
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { status: "Active" },
+  }, /ambiguous/);
+  initialOptions.delete(initialOptions.length - 1, 1);
+  await rejects("update_database_row", {
+    databaseBlockId, rowBlockId: "row-a", cells: { Tags: ["Keep", "Keep"] },
+  }, /unique, nonblank option labels/);
+
+  const movedRow = seedBlock("moved-row", "affine:paragraph");
+  movedRow.set("sys:parent", databaseBlockId);
+  blocks.get("page").get("sys:children").push(["moved-row"]);
+  const movedTarget = { databaseBlockId, rowBlockId: "moved-row" };
+  await rejects("update_database_row", { ...movedTarget, cells: { title: "Must not modify" } }, /does not belong/);
+  await rejects("read_database_cells", { databaseBlockId, rowBlockIds: ["moved-row"] }, /does not belong/);
+  const rowChildren = blocks.get("row-a").get("sys:children");
+  rowChildren.push([databaseBlockId]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /references its database/);
+  rowChildren.delete(0, 1);
+  rowChildren.push(["moved-row"]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /another parent references block 'moved-row'/);
+  rowChildren.delete(0, 1);
+  const dbChildren = db.get("sys:children");
+  dbChildren.push(["row-a"]);
+  await rejects("delete_database_row", { databaseBlockId, rowBlockId: "row-a" }, /duplicate child references/);
+  dbChildren.delete(dbChildren.length - 1, 1);
+  columns.push([{ id: "estimate", name: "Duplicate ID", type: "number" }]);
+  await rejects("update_database_row", { databaseBlockId, rowBlockId: "row-a", cells: { Estimate: 5 } }, /duplicate column ID 'estimate'/);
+  await rejects("delete_database_column", { databaseBlockId, columnId: "estimate" }, /duplicate column ID 'estimate'/);
+  columns.delete(columns.length - 1, 1);
+  views.push([{ id: "board", name: "Duplicate view", mode: "kanban" }]);
+  await rejects("update_database_view", { databaseBlockId, viewId: "board", hiddenColumnIds: [] }, /duplicate view ID 'board'/);
+  views.delete(views.length - 1, 1);
 
   const [, initialBoard, implicitTable] = (await read()).views;
   assert.deepEqual(initialBoard.columnIds, ["title", "status", "estimate", "tags", "notes"]);
@@ -281,9 +329,15 @@ try {
   const rowTarget = { databaseBlockId, rowBlockId: "row-a" };
   await rejects("update_database_row", { ...rowTarget, cells: { [due.columnId]: 8_640_000_000_000_001 } },
     /expected a timestamp-compatible value/);
+  await rejects("update_database_row", { ...rowTarget, cells: { [due.columnId]: "2026-02-30" } },
+    /expected a timestamp-compatible value/);
   const validDate = "2025-05-20T12:34:56Z";
   await call("update_database_row", { ...rowTarget, cells: { [due.columnId]: validDate } });
   assert.equal((await readCells()).rows[0].cells["Due date"].value, Date.parse(validDate));
+  const approved = await call("add_database_column", { databaseBlockId, name: "Approval", type: "checkbox" });
+  await rejects("update_database_row", { ...rowTarget, cells: { [approved.columnId]: "unknown" } }, /expected true or false/);
+  await call("update_database_row", { ...rowTarget, cells: { [approved.columnId]: "YES" } });
+  assert.equal((await readCells()).rows[0].cells.Approval.value, true);
 
   const customName = "__proto__";
   const custom = await call("add_database_column", { databaseBlockId, name: customName, type: "number" });

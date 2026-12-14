@@ -23,6 +23,7 @@ import {
   registerBlobTools,
 } from "../dist/tools/blobStorage.js";
 import { createToolFilter } from "../dist/toolSurface.js";
+import { GraphQLClient } from "../dist/graphqlClient.js";
 import { normalizeBlobSourceId } from "../dist/urlSafety.js";
 
 function parseToolResult(result) {
@@ -528,6 +529,15 @@ async function testGetBlobContract() {
       res.writeHead(200, { "content-type": "image/png" });
       res.write(png.subarray(0, 4));
       res.end(png.subarray(4));
+    } else if (req.url === `${blobs}partial.bin`) {
+      res.writeHead(206, { "content-range": "bytes 0-1/10" });
+      res.end("ab");
+    } else if (req.url === `${blobs}range-on-ok.bin`) {
+      res.writeHead(200, { "content-range": "bytes 0-1/10" });
+      res.end("ab");
+    } else if (req.url === `${blobs}no-content.bin`) {
+      res.writeHead(204);
+      res.end();
     } else if (req.url === `${blobs}empty.bin`) {
       res.writeHead(200);
       res.end();
@@ -626,6 +636,15 @@ async function testGetBlobContract() {
     assert.equal(parseToolResult(textBlob).contentType, "text/plain");
     assert.equal(textBlob.content[1].type, "resource");
     assert.equal(Buffer.from(textBlob.content[1].resource.blob, "base64").toString("utf8"), "hello");
+
+    for (const [key, status] of [["partial.bin", 206], ["range-on-ok.bin", 200], ["no-content.bin", 204]]) {
+      for (const metadataOnly of [false, true]) {
+        expectToolFailure(await getBlob({ workspaceId: "workspace-1", key, metadataOnly }), {
+          code: "blob_read_failed", retryable: false, status: "failed",
+          error: new RegExp(`HTTP ${status} instead of a complete HTTP 200 blob`),
+        }, `incomplete response ${key} in ${metadataOnly ? "metadata" : "inline"} mode`);
+      }
+    }
 
     const binaryArgs = { workspaceId: "workspace-1", key: "large.bin" };
     const inlineBinary = await getBlob(binaryArgs);
@@ -768,12 +787,84 @@ async function testGetBlobContract() {
   }
 }
 
+async function testBlobCancellation() {
+  let notifyStarted;
+  let notifyClosed;
+  const affine = await listen((req, res) => {
+    req.resume();
+    req.once("end", () => {
+      res.once("close", notifyClosed);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"data":');
+      notifyStarted();
+    });
+  });
+  const sandbox = await realpath(await mkdtemp(path.join(tmpdir(), "affine-blob-cancel-")));
+  try {
+    const registry = new ToolRegistry();
+    const gql = new GraphQLClient({ endpoint: `${affine.baseUrl}/graphql`, baseUrl: affine.baseUrl });
+    registerBlobTools(registry, gql, undefined, {}, { fileRoots: [sandbox] });
+    const workspaceId = "workspace-1";
+    const outputPath = path.join(sandbox, "keep.bin");
+    await writeFile(outputPath, "original");
+    const inputs = [
+      ["get_blob", { workspaceId, key: "card.png", outputPath, overwrite: true }, "read", false],
+      ["upload_blob", { workspaceId, content: "ok" }, "upload", true],
+      ["delete_blob", { workspaceId, key: "delete-key" }, "delete", true],
+      ["cleanup_blobs", { workspaceId, confirmWorkspaceId: workspaceId }, "cleanup", true],
+    ];
+    for (const [name, input, operation, mutates] of inputs) {
+      const handler = registry.tools.get(name);
+      const requestCount = affine.requests.length;
+      const cancelled = AbortSignal.abort();
+      expectToolFailure(await handler(input, { signal: cancelled }), {
+        code: `blob_${operation}_cancelled`, retryable: false, status: "failed",
+      }, `${name} cancelled before starting`);
+      assert.equal(affine.requests.length, requestCount);
+
+      const started = new Promise(resolve => { notifyStarted = resolve; });
+      const closed = new Promise(resolve => { notifyClosed = resolve; });
+      const controller = new AbortController();
+      const call = handler(input, { signal: controller.signal });
+      await started;
+      controller.abort();
+      expectToolFailure(await call, {
+        code: `blob_${operation}_cancelled`, retryable: false, status: mutates ? "unconfirmed" : "failed",
+      }, `${name} cancelled during response`);
+      await closed;
+      assert.equal(affine.requests.length, requestCount + 1, "no cancellation retry");
+    }
+    const authController = new AbortController();
+    const authRegistry = new ToolRegistry();
+    registerBlobTools(authRegistry, {
+      baseUrl: affine.baseUrl,
+      getConnectionAuth() {
+        authController.abort();
+        return new Promise(() => {});
+      },
+    });
+    const beforeAuth = affine.requests.length;
+    expectToolFailure(await authRegistry.tools.get("get_blob")({ workspaceId, key: "card.png" }, { signal: authController.signal }), {
+      code: "blob_read_cancelled", retryable: false, status: "failed",
+    }, "cancellation raised while authentication starts");
+    assert.equal(affine.requests.length, beforeAuth);
+    assert.equal(await readFile(outputPath, "utf8"), "original");
+    assert.deepEqual(await readdir(sandbox), ["keep.bin"]);
+  } finally {
+    await affine.close();
+    await rm(sandbox, { recursive: true, force: true });
+  }
+}
+
 async function testGetBlobOutputPathContract() {
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
   const pngSha = createHash("sha256").update(png).digest("hex");
   const affine = await listen((req, res) => {
     const blobs = "/api/workspaces/workspace-1/blobs/";
-    if (req.url === `${blobs}card.png` || req.url === `${blobs}Folder%2Fcard.png`) {
+    if (req.url === `${blobs}partial.png`) {
+      res.writeHead(206, { "content-range": "bytes 0-1/10" });
+      res.end(png.subarray(0, 2));
+    } else if (req.url === `${blobs}card.png` || req.url === `${blobs}Folder%2Fcard.png`) {
       res.writeHead(200, { "content-type": "image/png" });
       res.end(png);
     } else if (req.url === `${blobs}notes.txt`) {
@@ -889,6 +980,13 @@ async function testGetBlobOutputPathContract() {
     failed(await getBlob({ workspaceId: "workspace-1", key: "Folder/card.png", outputPath: outside }), outsideError, "unusable key outside root");
     assert.deepEqual(await entries(outside), ["secret.txt"]);
     assert.equal(affine.requests.length, requests, "rejected destinations must not start a download");
+
+    expectToolFailure(await getBlob({
+      workspaceId: "workspace-1", key: "partial.png", outputPath: path.join(root, "kept.txt"), overwrite: true,
+    }), {
+      code: "blob_read_failed", retryable: false, status: "failed", error: /HTTP 206/,
+    }, "an incomplete blob cannot overwrite an existing local file");
+    assert.equal(await readFile(path.join(root, "kept.txt"), "utf8"), "kept");
 
     // A file path inside the root: missing parents are created and only metadata is returned.
     async function downloadWithPermissiveUmask(args) {
@@ -1390,6 +1488,7 @@ testContentDecoding();
 testConfiguration();
 await testToolContract();
 await testGetBlobContract();
+await testBlobCancellation();
 await testGetBlobOutputPathContract();
 await testFilePathContract();
 console.log("Blob upload contract tests passed");

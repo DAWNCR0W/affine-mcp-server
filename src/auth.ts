@@ -5,15 +5,6 @@ import { fetchResponseBody } from "./util/httpResponse.js";
 
 const AUTH_FETCH_TIMEOUT_MS = 30_000;
 
-function extractCookiePairs(setCookies: string[]): string {
-  const pairs: string[] = [];
-  for (const sc of setCookies) {
-    const first = sc.split(";")[0];
-    if (first) pairs.push(first.trim());
-  }
-  return pairs.join("; ");
-}
-
 function cookieExpiresAt(setCookies: string[]): number | undefined {
   const now = Date.now();
   const deadlines = setCookies.map(cookie => {
@@ -78,7 +69,7 @@ export async function loginWithPassword(
   if (!hasHeader(headers, "x-affine-version")) {
     headers["x-affine-version"] = AFFINE_CLIENT_VERSION;
   }
-  const { response: res, body } = await fetchResponseBody(
+  const { response: res } = await fetchResponseBody(
     signal => fetch(url, {
       method: "POST",
       headers,
@@ -92,9 +83,7 @@ export async function loginWithPassword(
     throw new Error(`Sign-in request returned an HTTP ${res.status} redirect. Check AFFINE_BASE_URL.`);
   }
   if (!res.ok) {
-    const sanitized = body.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
-    const truncated = sanitized.length > 200 ? sanitized.slice(0, 200) + "..." : sanitized;
-    throw new Error(`Sign-in failed: ${res.status} ${truncated}`);
+    throw new Error(`Sign-in failed: HTTP ${res.status}`);
   }
   const anyHeaders = res.headers as any;
   let setCookies: string[] = [];
@@ -107,7 +96,12 @@ export async function loginWithPassword(
   if (!setCookies.length) {
     throw new Error("Sign-in succeeded but no Set-Cookie received");
   }
-  const cookieHeader = extractCookiePairs(setCookies);
+  const usableCookies = setCookies.flatMap(raw => {
+    const pair = raw.split(";", 1)[0].trim();
+    return /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[^;\s]+$/.test(pair) ? [{ raw, pair }] : [];
+  });
+  if (!usableCookies.length) throw new Error("Sign-in succeeded but no usable cookies were received");
+  const cookieHeader = usableCookies.map(cookie => cookie.pair).join("; ");
   assertNoCRLF(cookieHeader, "Cookie header from sign-in");
-  return { cookieHeader, expiresAt: cookieExpiresAt(setCookies) };
+  return { cookieHeader, expiresAt: cookieExpiresAt(usableCookies.map(cookie => cookie.raw)) };
 }

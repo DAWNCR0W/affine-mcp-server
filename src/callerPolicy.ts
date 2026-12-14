@@ -45,6 +45,7 @@ export function loadCallerPolicies(
   env: NodeJS.ProcessEnv,
   authMode: "oauth" | "bearer",
   defaultWorkspaceId?: string,
+  baseUrl?: string,
 ): ReadonlyMap<string, Caller> | undefined {
   const raw = env[setting];
   if (raw === undefined) return;
@@ -80,7 +81,7 @@ export function loadCallerPolicies(
     try {
       callers.set(entry.subject, {
         subject: entry.subject,
-        policy: createAccessPolicy(scope, defaultWorkspaceId),
+        policy: createAccessPolicy(scope, defaultWorkspaceId, baseUrl),
       });
     } catch (error) {
       throw new Error(`${setting}: ${error instanceof Error ? error.message : "Invalid access policy."}`);

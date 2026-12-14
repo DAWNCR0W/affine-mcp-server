@@ -117,4 +117,24 @@ const invalidBooleanProcess = spawnSync(process.execPath, ["dist/index.js"], {
 assert.equal(invalidBooleanProcess.status, 1);
 assert.match(invalidBooleanProcess.stderr, /must be ['"]true['"] or ['"]false['"]/);
 
+const invalidCallerProcess = spawnSync(process.execPath, ["dist/index.js"], {
+  cwd: projectDirectory,
+  env: {
+    ...isolatedEnvironment,
+    AFFINE_BASE_URL: "http://127.0.0.1:1",
+    AFFINE_API_TOKEN: "",
+    AFFINE_COOKIE: "",
+    AFFINE_HEADERS_JSON: "{}",
+    AFFINE_EMAIL: "service@example.test",
+    AFFINE_PASSWORD: "example-test-password",
+    AFFINE_TOOL_PROFILE: "read_only",
+    AFFINE_CALLER_POLICIES_JSON: "invalid JSON",
+  },
+  encoding: "utf8",
+  timeout: 5_000,
+});
+assert.equal(invalidCallerProcess.status, 1);
+assert.match(invalidCallerProcess.stderr, /AFFINE_CALLER_POLICIES_JSON/);
+assert.doesNotMatch(invalidCallerProcess.stderr, /Authenticating with email\/password/);
+
 console.log("OAuth service-account policy tests passed");

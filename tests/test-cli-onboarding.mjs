@@ -366,6 +366,24 @@ try {
     "initialize", "notifications/initialized", "tools/list",
     "initialize", "notifications/initialized", "tools/list",
   ]);
+  const alternateLoopback = await runCli(["doctor", "--json"], {
+    ...setupEnv, MCP_TRANSPORT: "http", AFFINE_MCP_HTTP_HOST: "127.0.0.9",
+  });
+  expect(alternateLoopback.code === 0, "doctor rejected a loopback bind accepted by HTTP startup");
+  assert.ok(JSON.parse(alternateLoopback.stdout).checks.some(check => check.name === "http-exposure" && check.ok));
+  const explicitRemote = await runCli(["doctor", "--json"], {
+    ...setupEnv, MCP_TRANSPORT: "http", AFFINE_MCP_HTTP_HOST: "0.0.0.0",
+    AFFINE_MCP_HTTP_ALLOW_UNAUTHENTICATED: "true",
+  });
+  expect(explicitRemote.code === 0, "doctor rejected an explicitly enabled bind accepted by HTTP startup");
+  assert.match(JSON.parse(explicitRemote.stdout).checks.find(check => check.name === "http-exposure").detail, /unauthenticated/);
+  const incompatibleOAuth = await runCli(["doctor", "--json"], {
+    ...setupEnv, MCP_TRANSPORT: "http", AFFINE_MCP_AUTH_MODE: "oauth", AFFINE_MCP_HTTP_ALLOW_QUERY_TOKEN: "true",
+  });
+  expect(incompatibleOAuth.code !== 0, "doctor accepted OAuth with an incompatible HTTP flag");
+  const exposure = JSON.parse(incompatibleOAuth.stdout).checks.find(check => check.name === "http-exposure");
+  assert.equal(exposure.ok, false);
+  assert.match(exposure.detail, /AFFINE_MCP_HTTP_ALLOW_QUERY_TOKEN/);
 
   const snapshotDoctor = await runCli(["doctor", "--json"],
     cleanEnvironment(path.join(tempRoot, "independent-native-client"), snapshotEnv));

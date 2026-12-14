@@ -567,20 +567,26 @@ async function testEnvironmentCredentialsOverrideSavedAuthentication() {
         }),
       },
     },
+    {
+      label: "saved headers from a different AFFiNE deployment",
+      differentDeployment: true,
+      values: { AFFINE_API_TOKEN: "example-saved-token-for-another-deployment" },
+    },
   ];
 
   for (const [index, scenario] of scenarios.entries()) {
     const configHome = mkdtempSync(path.join(os.tmpdir(), "affine-mcp-env-auth-"));
+    const mock = await startMockAffine();
     const tenant = `saved-tenant-${index}`;
     const existingHeaders = scenario.values.AFFINE_HEADERS_JSON
       ? JSON.parse(scenario.values.AFFINE_HEADERS_JSON)
       : {};
     writeSavedConfig(configHome, {
       ...scenario.values,
+      AFFINE_BASE_URL: scenario.differentDeployment ? "https://saved-affine.example.test" : mock.baseUrl,
       AFFINE_HEADERS_JSON: JSON.stringify({ ...existingHeaders, "X-Tenant": tenant }),
     });
 
-    const mock = await startMockAffine();
     const mcp = await startMcpServer(mock.baseUrl, { configHome });
     let client;
     try {
@@ -597,7 +603,8 @@ async function testEnvironmentCredentialsOverrideSavedAuthentication() {
       );
       assertEqual(mock.state.graphqlHeaders[0]?.cookie, COOKIE, `${scenario.label} session cookie`);
       assertEqual(mock.state.graphqlHeaders[0]?.authorization, "", `${scenario.label} bearer header`);
-      assertEqual(mock.state.graphqlHeaders[0]?.tenant, tenant, `${scenario.label} non-auth header`);
+      assertEqual(mock.state.graphqlHeaders[0]?.tenant, scenario.differentDeployment ? "" : tenant,
+        scenario.label + " non-auth header");
     } finally {
       if (client) {
         try { await client.client.close(); } catch {}
@@ -704,6 +711,22 @@ async function testExplicitSignInUsesConfiguredHeaders() {
   }
 }
 
+async function testExplicitSignInPreservesAuthOnExpiredCookie() {
+  const mock = await startMockAffine({ cookieAttributes: "; Max-Age=0" });
+  try {
+    const gql = new GraphQLClient({
+      endpoint: `${mock.baseUrl}/graphql`,
+      bearer: "fixture-bearer",
+    });
+    let handler;
+    registerAuthTools({ registerTool(_name, _definition, action) { handler = action; } }, gql, mock.baseUrl);
+    await assertRejects(handler({ email: EMAIL, password: PASSWORD }), "expired session cookie", "explicit sign-in rejects an expired cookie");
+    assertEqual(gql.bearer, "fixture-bearer", "failed sign-in preserves the prior authentication");
+  } finally {
+    await mock.close();
+  }
+}
+
 async function main() {
   assert(existsSync(MCP_SERVER_PATH), "dist/index.js is missing; run npm run build first");
   await testSingleFlightPrimitive();
@@ -713,6 +736,7 @@ async function main() {
   await testExpiredCookieRenewal();
   await testExclusiveAuthState();
   await testExplicitSignInUsesConfiguredHeaders();
+  await testExplicitSignInPreservesAuthOnExpiredCookie();
   await testFailureNeverFallsBack();
   await testEnvironmentCredentialsOverrideSavedAuthentication();
   await testConcurrentHttpSessionsAndDirectMultipart();

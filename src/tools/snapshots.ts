@@ -10,6 +10,7 @@ import { staleDocumentRevision } from "../toolCoordination.js";
 import { documentRevision } from "../util/documentRevision.js";
 import { requireMatchingConfirmation } from "../util/inputSchemas.js";
 import { text, ToolFailure } from "../util/mcp.js";
+import { assertRevertBlobsAvailable } from "../workspaceBackupBlobs.js";
 import {
   assertLifecycleWritable, assertSyncWritable, connectWorkspaceSocket, getWorkspaceLifecycleDoc, joinWorkspace, loadDoc,
   loadDocForLifecycleVerification, pushPageDocUpdate, usesWorkspaceLifecycle, wsUrlFromGraphQLEndpoint,
@@ -148,7 +149,7 @@ export function registerSnapshotTools(
     "revert_doc_snapshot",
     {
       title: "Revert Document to Snapshot",
-      description: "Preview or revert one active AFFiNE page using a snapshot from this actor's MCP server. Requires the current document revision. Writes require dryRun=false and confirmDocId matching docId.",
+      description: "Preview or revert one active AFFiNE page using a snapshot from this actor's MCP server. Requires the current document revision and any previously removed attachments to remain readable. Writes require dryRun=false and confirmDocId matching docId.",
       inputSchema: {
         ...targetSchema,
         snapshotId: z.string().uuid(),
@@ -174,6 +175,7 @@ export function registerSnapshotTools(
             if (current.revision !== input.expectedRevision) {
               return staleRevision(workspaceId, docId, input.expectedRevision, current.revision);
             }
+            await assertRevertBlobsAvailable(gql, workspaceId, docId, source, current.doc);
             const delta = stageNativeSnapshotRevert(current.doc, source);
             const result = {
               ok: true, workspaceId, docId, snapshotId: input.snapshotId,

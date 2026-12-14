@@ -32,6 +32,16 @@ function parseToolResult(result) {
 
 async function startResponseServer() {
   let redirectedRequests = 0;
+  const workspaceActorCookies = [];
+  const graphqlResponses = new Map([
+    ["/graphql-null-data", { data: null }],
+    ["/graphql-null-errors", { data: {}, errors: null }],
+    ["/graphql-error-with-data", {
+      data: { update: true },
+      errors: [{ message: "Session check failed", extensions: { code: "BAD_REQUEST", name: "SESSION_EXPIRED" } }],
+    }],
+    ["/graphql-ok", { data: {} }],
+  ]);
   const server = createServer(async (request, response) => {
     for await (const _chunk of request) {
       // Consume request bodies so multipart callers can finish cleanly.
@@ -45,6 +55,30 @@ async function startResponseServer() {
       redirectedRequests += 1;
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ data: { currentUser: { name: "Fixture", email: "user@example.test" }, workspaces: [] } }));
+      return;
+    }
+    if (graphqlResponses.has(request.url)) {
+      response.writeHead(200, { "Content-Type": "application/graphql-response+json" });
+      response.end(JSON.stringify(graphqlResponses.get(request.url)));
+      return;
+    }
+    if (request.url === "/workspace-actor") {
+      workspaceActorCookies.push(request.headers.cookie);
+      const data = request.headers["content-type"]?.startsWith("multipart/form-data")
+        ? { createWorkspace: { id: "fixture-workspace" } }
+        : { currentUser: { id: "fixture-creator" } };
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data }));
+      return;
+    }
+    if (request.url === "/denied/api/auth/sign-in") {
+      response.writeHead(401, { "Content-Type": "text/plain" });
+      response.end("Sign-in rejected: fake-input-that-must-not-be-echoed");
+      return;
+    }
+    if (request.url === "/invalid/api/auth/sign-in") {
+      response.writeHead(200, { "Set-Cookie": ["bad-cookie", "invalid=; Max-Age=0"] });
+      response.end("{}");
       return;
     }
     if (request.url === "/workspace-redirect") {
@@ -98,6 +132,7 @@ async function startResponseServer() {
   const address = server.address();
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
+    workspaceActorCookies,
     redirectedRequests: () => redirectedRequests,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -224,6 +259,62 @@ try {
   await testSharedReader(server.baseUrl, undiciFetch, "Undici request");
   await testSharedReader(server.baseUrl, nodeFetch, "node-fetch request");
   await testCallersRejectDeclaredOversize(server.baseUrl);
+  for (const [path, error] of [
+    ["/graphql-null-data", /missing or invalid data/],
+    ["/graphql-null-errors", /invalid errors/],
+    ["/graphql-error-with-data", { code: "auth_required" }],
+  ]) {
+    const client = new GraphQLClient({ endpoint: server.baseUrl + path });
+    await assert.rejects(client.request("query { __typename }"), error);
+  }
+
+  let resolveAuth;
+  let authCalls = 0;
+  const cancellable = new GraphQLClient({
+    endpoint: server.baseUrl + "/graphql-ok",
+    authProvider() {
+      authCalls++;
+      return new Promise(resolve => { resolveAuth = resolve; });
+    },
+  });
+  const controller = new AbortController();
+  const cancelled = cancellable.request("query { __typename }", undefined, controller.signal);
+  const concurrent = cancellable.request("query { __typename }");
+  controller.abort(new Error("Cancelled without cancelling shared authentication"));
+  await assert.rejects(cancelled, /Cancelled without cancelling shared authentication/);
+  resolveAuth({ kind: "none" });
+  assert.deepEqual(await concurrent, {});
+  assert.equal(authCalls, 1);
+
+  const actorClient = new GraphQLClient({
+    endpoint: server.baseUrl + "/workspace-actor",
+    headers: { Cookie: "session=initial" },
+  });
+  const getConnection = actorClient.getConnectionAuth.bind(actorClient);
+  actorClient.getConnectionAuth = async () => {
+    const connection = await getConnection();
+    actorClient.setCookie("session=changed");
+    return connection;
+  };
+  const actorRegistry = new ToolRegistry();
+  let realtimeCookie;
+  registerWorkspaceTools(actorRegistry, actorClient, {
+    async connectWorkspaceSocket(_url, cookie) {
+      realtimeCookie = cookie;
+      throw new Error("Fixture stops before realtime initialization");
+    },
+  });
+  const created = await actorRegistry.tools.get("create_workspace")({ name: "Actor fixture" });
+  assert.equal(parseToolResult(created).status, "partial");
+  assert.deepEqual(server.workspaceActorCookies, ["session=initial", "session=initial"]);
+  assert.equal(realtimeCookie, "session=initial");
+
+  await assert.rejects(loginWithPassword(
+    server.baseUrl + "/denied", "fixture@example.test", "fake-input-that-must-not-be-echoed",
+  ), { message: "Sign-in failed: HTTP 401" });
+  await assert.rejects(loginWithPassword(
+    server.baseUrl + "/invalid", "fixture@example.test", "fixture-password",
+  ), /no usable cookies/i);
   assert.equal(server.redirectedRequests(), 0, "workspace creation must use the configured endpoint");
 } finally {
   await server.close();

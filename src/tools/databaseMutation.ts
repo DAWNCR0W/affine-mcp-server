@@ -40,8 +40,12 @@ function databaseArray(block: Y.Map<unknown>, name: "columns" | "views"): Y.Arra
 }
 
 function findIndex(list: Y.Array<unknown>, id: string, kind: string) {
-  const index = list.toArray().findIndex(entry => field(entry, "id") === id);
+  const entries = list.toArray();
+  const index = entries.findIndex(entry => field(entry, "id") === id);
   if (index < 0) throw new Error(`Database ${kind} '${id}' not found.`);
+  if (entries.some((entry, next) => next > index && field(entry, "id") === id)) {
+    throw new Error(`Database has a duplicate ${kind} ID '${id}'.`);
+  }
   return index;
 }
 
@@ -115,7 +119,7 @@ function updateColumn(block: Y.Map<unknown>, args: {
   if (name !== undefined) {
     const nameKey = name.toLowerCase();
     const otherColumns = columns.toArray().filter((_, i) => i !== index);
-    // Cell tools try an exact display name before an ID, then a normalized name.
+    // A display name that shadows another column's stable ID is ambiguous to callers.
     if (otherColumns.some(other => field(other, "id") === name)) {
       throw new Error(`Column name '${name}' matches another column's ID.`);
     }

@@ -20,6 +20,9 @@ const capField = parseDatabaseCsv(formatDatabaseCsv([["Notes"], [capText]]))[1][
 assert.equal(normalizeDatabaseSyncValue("rich-text", capField, true), capText);
 assert.equal(normalizeDatabaseSyncValue("rich-text", capText, false), capText);
 assert.throws(() => normalizeDatabaseSyncValue("rich-text", capText + '"', false), /32 KiB/);
+assert.equal(normalizeDatabaseSyncValue("date", 1.25, false), 1);
+assert.equal(normalizeDatabaseSyncValue("date", new Date(8_640_000_000_000_000).toISOString(), true), 8_640_000_000_000_000);
+assert.equal(normalizeDatabaseSyncValue("date", "2026-12-14T09:03+0900", true), Date.parse("2026-12-14T00:03Z"));
 
 const fixture = await createResponseFixture();
 const scope = { docId: databaseDocId, databaseBlockId };

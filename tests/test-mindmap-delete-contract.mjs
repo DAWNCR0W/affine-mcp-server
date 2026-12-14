@@ -176,6 +176,41 @@ try {
   assert.deepEqual(blocks.get("grouped-parent").get("sys:children").toArray(), [["paragraph"]], "legacy child grouping preserves the surviving member");
   assert.deepEqual([...values.get(blockGroup.elementId).get("children").keys()], [a.elementId]);
 
+  const beforeNoop = pushes;
+  const noop = await call("edit_block_text", {
+    blockId: "paragraph", edits: [{ old_str: "keep me", new_str: "keep me" }],
+  });
+  assert.equal(noop.updated, false);
+  assert.equal(noop.revision, (await call("get_doc_revision")).revision);
+  assert.equal(pushes, beforeNoop);
+
+  seedBlock("shared-wrapper", "affine:paragraph", ["paragraph"]);
+  const moveTarget = { placement: { parentId: "note" } };
+  for (const blockId of ["shared-wrapper", "paragraph"]) {
+    await rejectedWithoutWrite("delete_block", { blockId }, /shared with another parent/);
+    await rejectedWithoutWrite("move_block", { blockId, ...moveTarget }, /shared with another parent/);
+  }
+  assert.equal(blocks.get("paragraph").get("prop:text").toString(), "keep me");
+  await call("delete_block", { blockId: "shared-wrapper", deleteChildren: false });
+  assert.deepEqual(blocks.get("note").get("sys:children").toArray(), ["paragraph"]);
+
+  const surfaceId = [...blocks].find(([, block]) => block.get("sys:flavour") === "affine:surface")[0];
+  await rejectedWithoutWrite("delete_block", { blockId: surfaceId }, /surface root/);
+  seedBlock("cycle", "affine:paragraph", ["cycle"]);
+  await rejectedWithoutWrite("move_block", { blockId: "cycle", ...moveTarget }, /cyclic/);
+  seedBlock("hole", "affine:paragraph", ["missing"]);
+  await rejectedWithoutWrite("delete_block", { blockId: "hole" }, /Missing child/);
+  seedBlock("malformed-parent", "affine:note").set("sys:children", ["preserve"]);
+  await rejectedWithoutWrite("append_block", { type: "paragraph", text: "unsafe", placement: { parentId: "malformed-parent" } }, /malformed sys:children/);
+  assert.deepEqual(blocks.get("malformed-parent").get("sys:children"), ["preserve"]);
+
+  const database = seedBlock("db-parent", "affine:database", ["db-child"]);
+  database.set("prop:cells", new Y.Map([["db-child", new Y.Map([["fee", { value: 5 }]])]]));
+  seedBlock("db-child", "affine:paragraph");
+  await rejectedWithoutWrite("move_block", { blockId: "db-child", ...moveTarget }, /stored database cells/);
+  await rejectedWithoutWrite("delete_block", { blockId: "db-child" }, /delete_database_row/);
+  assert.equal(database.get("prop:cells").get("db-child").get("fee").value, 5);
+
   seedBlock("parent-only", "affine:note", [["retained-child"]]);
   seedBlock("retained-child", "affine:paragraph");
   const parentOnly = await call("delete_block", { blockId: "parent-only", deleteChildren: false });

@@ -129,6 +129,11 @@ try {
   await rejected("add_surface_element", { type: "shape", width: 0 }, /width .*positive/);
   await rejected("add_surface_elements", { elements: [{ type: "shape" }, { type: "text", height: -5 }] }, /height .*positive/);
   await rejected("update_surface_element", { elementId: shapeA.elementId, height: 0 }, /height .*positive/);
+  await rejected("add_surface_element", { type: "text", fontSize: overflowNumber }, /fontSize .*finite/);
+  await rejected("add_surface_element", { type: "shape", radius: -2 }, /radius .*non-negative/);
+  await rejected("update_surface_element", { elementId: connector.elementId, mode: 5 }, /mode must be 0, 1 or 2/);
+  await rejected("update_surface_elements", { updates: [{ elementId: shapeA.elementId, x: 77 },
+    { elementId: connector.elementId, strokeWidth: -1 }] }, /strokeWidth .*non-negative/);
   await rejected("update_surface_elements", { updates: [
     { elementId: shapeA.elementId, x: 999 },
     { elementId: shapeB.elementId, y: overflowNumber },
@@ -206,6 +211,15 @@ try {
   await call("update_surface_elements", { updates: [{ elementId: connector.elementId, strokeWidth: 3 }] });
   assert.equal(values.get(connector.elementId).get("source").id, shapeA.elementId);
   assert.equal(values.get(connector.elementId).get("target").id, "existing-canvas-text");
+  await call("update_surface_element", { elementId: connector.elementId, sourcePosition: [0.25, 0.75] });
+  assert.deepEqual(storedConnector.get("source"), { id: shapeA.elementId, position: [0.25, 0.75] });
+  await call("update_surface_elements", { updates: [{ elementId: connector.elementId, sourceId: "existing-image" }] });
+  assert.deepEqual(storedConnector.get("source"), { id: "existing-image", position: [0.25, 0.75] });
+  await rejected("update_surface_elements", { updates: [
+    { elementId: shapeA.elementId, x: 999 }, { elementId: connector.elementId, sourcePosition: [10, 20] },
+  ] }, /sourcePosition.*within/);
+  await rejected("add_surface_element", { type: "connector", sourceId: shapeA.elementId, sourcePosition: [2, 1],
+    targetId: shapeB.elementId }, /sourcePosition.*within/);
   for (const [field, pattern] of [
     ["sourceId", /source.*sourceId.*sourcePosition/],
     ["targetId", /target.*targetId.*targetPosition/],
@@ -278,6 +292,29 @@ try {
     assert.equal(ignoredUpdate.updated, 0, "children remain ignored on non-group updates");
   });
 
+  const labelByText = await call("add_surface_element", { type: "connector",
+    sourcePosition: [10, 10], targetPosition: [90, 10], text: "one line" });
+  const labelValue = values.get(labelByText.elementId);
+  assert.equal(labelValue.get("text").toString(), "one line");
+  const initialLabelBounds = labelValue.get("labelXYWH");
+  assert.equal(initialLabelBounds.length, 4);
+  await call("update_surface_element", { elementId: labelByText.elementId, label: "line one\nline two" });
+  const biggerLabelBounds = labelValue.get("labelXYWH");
+  assert.ok(biggerLabelBounds[3] >= initialLabelBounds[3] * 2);
+  await call("update_surface_element", { elementId: labelByText.elementId, targetPosition: [190, 10] });
+  assert.equal(labelValue.get("labelXYWH")[0], biggerLabelBounds[0] + 50);
+  await call("update_surface_element", { elementId: labelByText.elementId, text: "" });
+  assert.equal(labelValue.get("text").toString(), "");
+  assert.equal(labelValue.has("labelXYWH"), false);
+
+  // An existing unlabeled connector needs a native label rectangle when edited.
+  const previouslyUnlabeled = blockLinks.elements[2].elementId;
+  assert.equal(values.get(previouslyUnlabeled).has("labelXYWH"), false);
+  const labelUpdate = await call("update_surface_element", { elementId: previouslyUnlabeled, label: "new label", text: "fallback" });
+  assert.equal(values.get(previouslyUnlabeled).get("text").toString(), "new label");
+  assert.equal(labelUpdate.changed.filter(field => field === "text").length, 1);
+  assert.equal(values.get(previouslyUnlabeled).get("labelXYWH").length, 4);
+
   const labeled = await call("add_surface_element", { type: "connector", sourceId: shapeA.elementId,
     targetId: shapeB.elementId, label: "Manually positioned label" });
   const labelBounds = [411, 222, 130, 27];
@@ -299,6 +336,23 @@ try {
   const resized = await call("update_frame_children", { blockId: existingFrame.blockId, childElementIds: [outerGroup.elementId] });
   assert.deepEqual(resized.xywh, { x: 80, y: -100, width: 360, height: 340 });
   assert.equal(blocks.get(existingFrame.blockId).get("prop:xywh"), "[80,-100,360,340]");
+  const frameWithStray = await call("update_frame_children", {
+    blockId: existingFrame.blockId, childElementIds: [outerGroup.elementId, "non-canvas-paragraph"], resizeToFit: false,
+  });
+  assert.deepEqual(frameWithStray.ownedIds, [outerGroup.elementId]);
+  assert.deepEqual(frameWithStray.missing, ["non-canvas-paragraph"]);
+  await rejected("add_surface_elements", { elements: [
+    { type: "shape" }, { type: "shape", x: 1e308, width: 1e308 },
+  ] }, /bounds.*finite/);
+  const extreme = await call("add_surface_elements", {
+    elements: [{ type: "shape", x: -1e308 }, { type: "shape", x: 1e308 }],
+  });
+  const extremeChildren = extreme.elements.map(element => element.elementId);
+  const extremeCanvas = await call("get_edgeless_canvas", { compact: true });
+  assert.equal(extremeCanvas.bounds, null, "an unrepresentable aggregate must not contain null numeric fields");
+  assert.ok(extremeChildren.every(id => extremeCanvas.surfaceElements.some(element => element.id === id && element.bounds)));
+  await rejected("update_frame_children", { blockId: existingFrame.blockId, childElementIds: extremeChildren }, /bounds.*finite/);
+  await rejected("append_block", { type: "frame", childElementIds: extremeChildren }, /bounds.*finite/);
 
   console.log("PASS: surface batch revisions, valid keys, group/connector membership, compact label geometry and atomic rejection");
 } finally {

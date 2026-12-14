@@ -1,5 +1,6 @@
 import { z, type ZodType } from "zod/v4";
 
+import { OPERATION_STATES, OPERATION_TOOLS } from "./operations.js";
 import { type ToolName } from "./toolSurface.js";
 import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
@@ -262,6 +263,16 @@ function fieldSchema(kind: FieldKind): ZodType {
 // Zod v4 bundled with Zod 3 retains metadata schemas in a process-wide Map.
 // Share the immutable tool schemas so HTTP session churn cannot grow it.
 const outputSchemas = new Map<string, ReturnType<typeof createToolOutputSchema>>();
+const operationState = z.enum(OPERATION_STATES);
+const operationReceipt = z.object({
+  operationId: z.string(),
+  state: operationState,
+  tool: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  receipt: z.record(z.string(), z.unknown()).optional(),
+  recoveryGuidance: z.string().optional(),
+}).optional();
 
 /** Returns the declared structured-result schema for a canonical MCP tool. */
 export function toolOutputSchemaFor(name: string) {
@@ -288,6 +299,8 @@ function createToolOutputSchema(name: string) {
   }
   if (name === "read_doc") successShape.totalBlockCount = z.number().int().nonnegative();
   if (name === "export_doc_markdown") successShape.truncated = z.boolean().optional();
+  if (name === "get_operation_status") successShape.state = operationState;
+  if (OPERATION_TOOLS.has(name)) successShape.operation = operationReceipt;
   const shape: Record<string, ZodType> = Object.fromEntries(
     Object.entries(successShape).map(([field, schema]) => [field, schema.optional()]),
   );
@@ -338,6 +351,7 @@ function createToolOutputSchema(name: string) {
       ok: z.literal(true),
       [idField]: idField === "blockId" ? z.string() : z.array(z.string()),
       revision: z.string(),
+      ...(OPERATION_TOOLS.has(name) ? { operation: operationReceipt } : {}),
     }).strict();
     const afterShape: Record<string, ZodType> = { ...successShape, ok: success.shape.ok };
     if (name === "update_block") delete afterShape.previous;

@@ -4,7 +4,7 @@ import { GraphQLClient } from "../graphqlClient.js";
 import * as Y from "yjs";
 import FormData from "form-data";
 import fetch from "node-fetch";
-import { receipt, text, toolError } from "../util/mcp.js";
+import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
 import { secureAffineId } from "../util/random.js";
 import { ensureDocumentCreator, fetchCurrentUserId } from "../util/docCreator.js";
 import { fetchResponseBody } from "../util/httpResponse.js";
@@ -50,6 +50,12 @@ const WORKSPACE_CREATE_TIMEOUT_MS = 30_000;
 function affineBaseUrl(endpoint: string, configuredBaseUrl?: string): string {
   const explicitBaseUrl = configuredBaseUrl?.trim() || process.env.AFFINE_BASE_URL?.trim();
   return (explicitBaseUrl || new URL(endpoint).origin).replace(/\/+$/, "");
+}
+
+function isWorkspaceRecord(value: unknown): value is WorkspaceRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { id } = value as Record<string, unknown>;
+  return typeof id === "string" && id.trim().length > 0;
 }
 
 function summarizeWorkspace(
@@ -239,10 +245,13 @@ export function registerWorkspaceTools(
   const listWorkspacesHandler = async ({ includeProfile = true }: { includeProfile?: boolean } = {}) => {
     try {
       const query = `query { workspaces { id public enableAi createdAt } }`;
-      const data = await gql.request<{ workspaces: WorkspaceRecord[] }>(query);
+      const data = await gql.request<{ workspaces?: unknown }>(query);
+      if (!Array.isArray(data?.workspaces) || !data.workspaces.every(isWorkspaceRecord)) {
+        throw new Error("AFFiNE returned an invalid workspace list.");
+      }
       const workspaces = await enrichWorkspaceProfiles(
         gql,
-        data.workspaces || [],
+        data.workspaces,
         includeProfile,
         dependencies,
       );
@@ -279,9 +288,12 @@ export function registerWorkspaceTools(
           } 
         } 
       }`;
-      const data = await gql.request<{ workspace: WorkspaceRecord }>(query, { id });
-      if (!data.workspace || typeof data.workspace !== "object") {
-        return text(data.workspace);
+      const data = await gql.request<{ workspace?: unknown }>(query, { id });
+      if (data?.workspace === null) {
+        throw new ToolFailure("AFFiNE did not return the requested workspace.", "not_found");
+      }
+      if (!isWorkspaceRecord(data?.workspace) || data.workspace.id !== id) {
+        throw new Error("AFFiNE returned an invalid workspace record.");
       }
       const [workspace] = await enrichWorkspaceProfiles(gql, [data.workspace], includeProfile, dependencies);
       return text(workspace);
@@ -307,8 +319,11 @@ export function registerWorkspaceTools(
   const createWorkspaceHandler = async ({ name, avatar }: { name: string; avatar?: string }) => {
       try {
         // Wait for the shared auth session before multipart or WebSocket operations.
-        const { endpoint, headers, cookie, bearer } = await gql.getConnectionAuth();
-        const creatorId = await fetchCurrentUserId(gql);
+        const connection = await gql.getConnectionAuth();
+        const { endpoint, headers, cookie, bearer } = connection;
+        const creatorId = await fetchCurrentUserId({
+          request: (query, variables, signal) => gql.request(query, variables, signal, connection),
+        });
         
         // Create initial workspace data
         const { workspaceUpdate, firstDocId, docUpdate } = createInitialWorkspaceData(name, avatar || '');
@@ -413,7 +428,7 @@ export function registerWorkspaceTools(
             message: "Workspace created; initial document or creator sync failed. No automatic retry is scheduled.",
             requiresManualRepair: true,
             recoveryGuidance: `Workspace ${workspace.id} was created, but initial document or creator synchronization did not complete. Read workspace ${workspace.id} and document ${firstDocId} before any repair because the timed-out write may have persisted. Repair the existing document manually if needed; do not call create_workspace again. No automatic retry is scheduled.`,
-            url: `${baseUrl}/workspace/${workspace.id}`
+            url: `${baseUrl}/workspace/${encodeURIComponent(workspace.id)}`
           });
         }
 
@@ -426,7 +441,7 @@ export function registerWorkspaceTools(
           syncStatus: "success",
           status: "success",
           message: "Workspace created successfully",
-          url: `${baseUrl}/workspace/${workspace.id}`
+          url: `${baseUrl}/workspace/${encodeURIComponent(workspace.id)}`
         });
         
       } catch (error: any) {
@@ -471,24 +486,29 @@ export function registerWorkspaceTools(
           }
         `;
         
-        const input: any = { id };
+        const input: { id: string; public?: boolean; enableAi?: boolean } = { id };
         if (isPublic !== undefined) input.public = isPublic;
         if (enableAi !== undefined) input.enableAi = enableAi;
         
-        const data = await gql.request<{ updateWorkspace: any }>(mutation, { input });
+        const data = await gql.request<{ updateWorkspace?: unknown }>(mutation, { input });
+        const updated = data?.updateWorkspace;
         
-        if (!data.updateWorkspace || typeof data.updateWorkspace !== "object") {
+        if (updated === null) {
           return toolError("AFFiNE did not confirm the workspace update.", {
             code: "workspace_update_failed",
             data: { kind: "workspace.update", status: "not_applied", workspaceId: id, id },
           });
         }
+        if (!isWorkspaceRecord(updated) || updated.id !== id
+          || (isPublic !== undefined && updated.public !== isPublic)
+          || (enableAi !== undefined && updated.enableAi !== enableAi)) {
+          throw new Error("AFFiNE did not confirm the requested workspace settings. Read the workspace before retrying.");
+        }
 
         return receipt("workspace.update", {
+          ...updated,
           status: "updated",
           workspaceId: id,
-          id,
-          ...data.updateWorkspace,
         });
       } catch (error: any) {
         return toolError(error, {

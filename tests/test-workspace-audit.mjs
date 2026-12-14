@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { WebSocketServer } from "ws";
 import * as Y from "yjs";
 import { auditWorkspace, inspectAuditPage } from "../dist/workspaceAudit.js";
+import { ToolFailure } from "../dist/util/mcp.js";
 
 const workspaceId = "audit-workspace";
 const nativePageId = "source-doc";
@@ -119,10 +120,12 @@ sockets.on("connection", peer => {
 });
 http.listen(0, "127.0.0.1");
 await once(http, "listening");
+let permissionFailure = false;
 const gql = {
   async request(_query, variables) {
     if (variables.docId) {
       permissions.push(variables.docId);
+      if (permissionFailure) throw new ToolFailure("Simulated permission outage", "upstream_unavailable");
       return { workspace: {
         id: workspaceId,
         pageMeta: variables.docId === deniedId ? null : { __typename: "WorkspaceDocMeta" },
@@ -139,6 +142,14 @@ const previousProtocol = process.env.AFFINE_WS_PROTOCOL_VERSION;
 process.env.AFFINE_WS_JOIN_MODE = "legacy";
 process.env.AFFINE_WS_PROTOCOL_VERSION = "1";
 try {
+  const detached = new Y.Doc();
+  Y.applyUpdate(detached, makePage(nativePageId, "Detached reference", []));
+  detached.getMap("blocks").set("detached", new Y.Map([
+    ["sys:flavour", "affine:embed-linked-doc"], ["prop:pageId", outsideId],
+  ]));
+  assert.equal(inspectAuditPage(Y.encodeStateAsUpdate(detached), { docId: nativePageId }).references.size, 0);
+  detached.destroy();
+
   const selection = [nativePageId, duplicatePageId, deniedId, missingId];
   const result = await auditWorkspace(gql, { workspaceId, docIds: selection });
   assert.deepEqual(observedLoads, [nativePageId, duplicatePageId, missingId], "unverified sources and outside targets must never be loaded");
@@ -156,6 +167,10 @@ try {
     unreadableTargets: 1, outsideScopeTargets: 2,
   });
   assert(!JSON.stringify(result).includes(deniedId) && !JSON.stringify(result).includes(outsideId));
+
+  permissionFailure = true;
+  await assert.rejects(auditWorkspace(gql, { workspaceId, docIds: [nativePageId] }), { code: "upstream_unavailable" });
+  permissionFailure = false;
 
   const first = await auditWorkspace(gql, { workspaceId, maxDocuments: 2 });
   assert.equal(first.coverage.nextOffset, 2);

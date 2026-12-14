@@ -281,7 +281,9 @@ Use `affine-mcp help <command>` for subcommand options. Snippets for
 `claude`, `cursor`, or `all` are also available. Add `--env` only when you want
 an explicit environment snapshot that can include credentials.
 Settings that support saved config resolve in the order environment, saved
-config, then defaults. HTTP limits and WebSocket overrides use environment variables only.
+config, then defaults. Saved credentials, headers and the GraphQL path apply
+only to their saved AFFiNE base URL. When changing servers, provide matching
+credentials or log in again. HTTP limits and WebSocket overrides use environment variables only.
 [Snippet options](docs/client-setup.md#advanced-explicit-environment-snapshot) · [Environment and advanced connection settings](docs/configuration-and-deployment.md#configuration-precedence) · [First-run troubleshooting](docs/getting-started.md#common-first-run-failures)
 
 ## Security and Scope

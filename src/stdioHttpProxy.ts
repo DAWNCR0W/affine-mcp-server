@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import process from "node:process";
-import { JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
+import { isJSONRPCErrorResponse, isJSONRPCResultResponse, JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 
 const DEFAULT_ENDPOINT = `http://127.0.0.1:${process.env.PORT || "3000"}/mcp`;
@@ -123,10 +123,18 @@ class StdioHttpProxy {
     if (this.closing) return;
     this.closing = true;
     await this.queue;
+    const session = this.detachSession();
+    if (!session) return;
+    await this.deleteSession(session);
+  }
+
+  private detachSession(): HttpSession | undefined {
     const session = this.session;
     this.session = undefined;
-    if (!session) return;
+    return session;
+  }
 
+  private async deleteSession(session: HttpSession): Promise<void> {
     try {
       await fetchWithTimeout(
         this.endpoint,
@@ -137,8 +145,7 @@ class StdioHttpProxy {
         CLOSE_TIMEOUT_MS,
       );
     } catch {
-      // The parent stdio process is already closing; the server idle timeout is
-      // the fallback if its session DELETE cannot be delivered.
+      // The server idle timeout is the fallback if cleanup cannot be delivered.
     }
   }
 
@@ -174,7 +181,8 @@ class StdioHttpProxy {
         throw new Error(`MCP reinitialization failed with status ${response.status}`);
       }
     } catch (error) {
-      this.session = undefined;
+      const abandoned = this.detachSession();
+      if (abandoned) await this.deleteSession(abandoned);
       throw error;
     }
   }
@@ -195,21 +203,32 @@ class StdioHttpProxy {
     if (response.status === 404) {
       try { sessionMissing = JSON.parse(responseBody)?.error?.code === -32001; } catch { /* not an MCP session rejection */ }
     }
-    if (sessionMissing && !isInitialize && recover) {
-      await this.restoreSession();
-      return this.forwardOne(message, emit, false);
+    if (sessionMissing && !isInitialize) {
+      this.session = undefined;
+      if (recover) {
+        await this.restoreSession();
+        if (message.method !== "notifications/initialized") {
+          return this.forwardOne(message, emit, false);
+        }
+        return;
+      }
     }
     if (!response.ok) {
       throw new Error(`MCP HTTP request failed with status ${response.status}`);
     }
 
     const messages = parseJsonRpcMessages(responseBody, response.headers.get("content-type") || "");
+    const reply = message.method !== undefined && message.id !== undefined
+      ? messages.find(value => (isJSONRPCResultResponse(value) || isJSONRPCErrorResponse(value)) && value.id === message.id)
+      : undefined;
+    if (message.method !== undefined && message.id !== undefined && reply === undefined) {
+      throw new Error("MCP HTTP response is missing the requested JSON-RPC result");
+    }
     if (isInitialize) {
-      const result = messages.find((value: any) => value?.id === message.id) as any;
-      if (!result?.result || result.error) throw new Error("MCP initialization did not succeed");
+      if (!isJSONRPCResultResponse(reply)) throw new Error("MCP initialization did not succeed");
       const sessionId = response.headers.get("mcp-session-id");
       if (!sessionId) throw new Error("MCP initialize response did not include mcp-session-id");
-      const protocolVersion = result.result.protocolVersion;
+      const protocolVersion = reply.result.protocolVersion;
       this.session = {
         id: sessionId,
         protocolVersion: typeof protocolVersion === "string" ? protocolVersion : undefined,

@@ -149,6 +149,16 @@ test("official read and search preserve full Markdown, locators and degraded mod
   ]);
 });
 
+test("reject an official search response that exceeds the requested cap", async t => {
+  const { client } = await fixture(t, (message, res) => {
+    if (message.method !== "tools/call") return false;
+    const hits = ["doc-1", "doc-2"].map(doc_id => ({ doc_id, title: "Title", excerpt: "Text", visibility: "page" }));
+    json(res, response(message.id, rpcText(JSON.stringify({ retrieval_mode: "lexical", hits }))));
+    return true;
+  });
+  await assert.rejects(client.search({ query: "phrase", limit: 1 }), failure("native_mcp_invalid_response"));
+});
+
 test("reject search hits and optional read identity metadata outside the requested documents", async t => {
   const { client } = await fixture(t, (message, res) => {
     if (message.method !== "tools/call") return false;

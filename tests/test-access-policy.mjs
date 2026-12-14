@@ -49,7 +49,7 @@ rejected(toolsOnly, "delete_doc", { workspaceId: "alpha", docId: "draft" });
 const { tools: manifest } = JSON.parse(readFileSync(new URL("../tool-manifest.json", import.meta.url), "utf8"));
 assert.doesNotThrow(() => createAccessPolicy({ AFFINE_ALLOWED_TOOLS: manifest.join(",") }));
 
-const workspace = createAccessPolicy({ AFFINE_ALLOWED_WORKSPACES: "alpha, beta" }, "alpha");
+const workspace = createAccessPolicy({ AFFINE_ALLOWED_WORKSPACES: "alpha, beta" }, "alpha", "https://affine.example");
 workspace.assertAllowed("read_doc", { docId: "draft" });
 workspace.assertAllowed("read_doc", { workspaceId: "beta", docId: "draft" });
 workspace.assertAllowed("get_workspace", { id: "beta" });
@@ -123,7 +123,17 @@ rejected(migration, "restore_workspace_backup", {
 const restricted = createAccessPolicy({
   AFFINE_ALLOWED_WORKSPACES: "alpha,beta",
   AFFINE_ALLOWED_DOCUMENTS: "alpha/draft,alpha/reference,beta/other",
-}, "alpha");
+}, "alpha", "https://affine.example/self-hosted");
+for (const env of [
+  { AFFINE_ALLOWED_WORKSPACES: "beta" },
+  { AFFINE_ALLOWED_WORKSPACES: "alpha,beta", AFFINE_ALLOWED_DOCUMENTS: "beta/other" },
+]) {
+  const policy = createAccessPolicy(env, "alpha");
+  for (const toolName of ["native_capabilities", "native_read_document", "native_search"]) {
+    assert.equal(policy.isVisible(toolName), false, toolName);
+    rejected(policy, toolName, { workspaceId: "beta", docId: "other", docIds: ["other"] });
+  }
+}
 restricted.assertAllowed("read_doc", { docId: "draft" });
 restricted.assertAllowed("find_blocks", { workspaceId: "beta", docId: "other", query: "needle" });
 restricted.assertAllowed("get_capabilities", { view: "summary" });
@@ -211,6 +221,10 @@ rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "h
 rejected(restricted, "append_block", { docId: "draft", type: "embed_html", html: "<p>Opaque HTML</p>" });
 rejected(restricted, "append_block", { docId: "draft", type: "image", sourceId: "unverified-blob" });
 restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://example.com/docs/guide" });
+restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://other.example/workspace/beta/other" });
+restricted.assertAllowed("append_markdown", { docId: "draft", markdown: "[Other system](https://other.example/workspace/beta/other)" });
+rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "https://affine.example/self-hosted/workspace/beta/other" });
+rejected(restricted, "append_markdown", { docId: "draft", markdown: "[Outside](/workspace/beta/other)" });
 
 const implicit = createAccessPolicy({ AFFINE_ALLOWED_DOCUMENTS: "draft" }, "alpha");
 implicit.assertAllowed("read_doc", { docId: "draft" });

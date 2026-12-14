@@ -6,6 +6,7 @@ import {
   AFFINE_CLIENT_VERSION,
   buildGraphqlEndpoint,
   CONFIG_FILE,
+  DEFAULT_AFFINE_BASE_URL,
   loadConfig,
   loadConfigFile,
   sameAffineBaseUrl,
@@ -18,7 +19,7 @@ import {
 } from "./config.js";
 import { loginWithPassword } from "./auth.js";
 import { probeOAuthReadiness, validateOAuthConfig } from "./oauth.js";
-import { isAffineCloudUrl, parseBooleanFlag } from "./networkSecurity.js";
+import { isAffineCloudUrl, isLoopbackHostname, parseBooleanFlag } from "./networkSecurity.js";
 import { connectWorkspaceSocket, getWorkspaceSyncStatus, wsUrlFromGraphQLEndpoint, type WorkspaceSocket } from "./ws.js";
 import { readWorkspaceProfile } from "./workspaceProfile.js";
 import { createEffectiveToolFilter } from "./toolSurface.js";
@@ -150,27 +151,28 @@ function closeNonInteractiveReader(): void {
   reader?.close();
 }
 
-function askNonInteractive(prompt: string): Promise<string> {
+function askNonInteractive(prompt: string, trimInput: boolean): Promise<string> {
   process.stderr.write(prompt);
   if (!nonInteractiveReader && process.stdin.readableEnded) {
     return Promise.reject(inputEndedError());
   }
   if (nonInteractiveAborted) return Promise.reject(new CliError("Aborted."));
   ensureNonInteractiveReader();
+  const input = (line: string) => trimInput ? line.trim() : line;
   if (nonInteractiveLines.length > 0) {
-    return Promise.resolve(nonInteractiveLines.shift()!.trim());
+    return Promise.resolve(input(nonInteractiveLines.shift()!));
   }
   if (nonInteractiveEnded) return Promise.reject(inputEndedError());
   return new Promise((resolve, reject) => {
     nonInteractiveWaiters.push({
-      resolve: (line) => resolve(line.trim()),
+      resolve: (line) => resolve(input(line)),
       reject,
     });
   });
 }
 
 function ask(prompt: string, hidden = false): Promise<string> {
-  if (!process.stdin.isTTY) return askNonInteractive(prompt);
+  if (!process.stdin.isTTY) return askNonInteractive(prompt, !hidden);
   if (hidden) return readHidden(prompt);
   if (process.stdin.readableEnded) return Promise.reject(inputEndedError());
   return new Promise((resolve, reject) => {
@@ -361,6 +363,9 @@ function buildEffectiveConfigSummary(effective: ServerConfig = loadConfig()) {
   const stored = loadConfigFile();
   const auth = resolveConfiguredAuth(effective);
   const authKind: ConfiguredAuthKind = auth.kind;
+  const additionalHeadersConfigured = Boolean(withoutAuthenticationHeaders(effective.headers));
+  const endpointFile = sameAffineBaseUrl(stored.AFFINE_BASE_URL || DEFAULT_AFFINE_BASE_URL, effective.baseUrl,
+    { allowInsecureHttp: effective.allowInsecureHttp }) ? stored : {};
 
   return {
     configFile: CONFIG_FILE,
@@ -368,7 +373,7 @@ function buildEffectiveConfigSummary(effective: ServerConfig = loadConfig()) {
     baseUrl: effective.baseUrl,
     graphqlPath: effective.graphqlPath,
     graphqlEndpoint: effective.graphqlEndpoint,
-    additionalHeadersConfigured: Boolean(process.env.AFFINE_HEADERS_JSON || stored.AFFINE_HEADERS_JSON),
+    additionalHeadersConfigured,
     workspaceId: effective.defaultWorkspaceId || null,
     authMode: effective.authMode,
     authKind,
@@ -389,9 +394,9 @@ function buildEffectiveConfigSummary(effective: ServerConfig = loadConfig()) {
       allowAllOrigins: effective.http.allowAllOrigins,
     },
     sources: {
-      baseUrl: getConfigValueSource("AFFINE_BASE_URL", stored, "http://localhost:3010"),
-      graphqlPath: getConfigValueSource("AFFINE_GRAPHQL_PATH", stored, "/graphql"),
-      additionalHeaders: getConfigValueSource("AFFINE_HEADERS_JSON", stored),
+      baseUrl: getConfigValueSource("AFFINE_BASE_URL", stored, DEFAULT_AFFINE_BASE_URL),
+      graphqlPath: getConfigValueSource("AFFINE_GRAPHQL_PATH", endpointFile, "/graphql"),
+      additionalHeaders: additionalHeadersConfigured ? getConfigValueSource("AFFINE_HEADERS_JSON", stored) : "unset",
       apiToken: getEffectiveAuthValueSource("AFFINE_API_TOKEN", auth.apiToken, stored, effective.authSource),
       cookie: getEffectiveAuthValueSource("AFFINE_COOKIE", auth.cookie, stored, effective.authSource),
       email: getEffectiveAuthValueSource("AFFINE_EMAIL", auth.email, stored, effective.authSource),
@@ -428,9 +433,9 @@ function parseConfiguredHeaders(raw: string | undefined): Record<string, string>
   }
 }
 
-function getEffectiveConfiguredHeaders(stored: Record<string, string>): Record<string, string> | undefined {
+function getEffectiveConfiguredHeaders(savedHeaders: string | undefined): Record<string, string> | undefined {
   return withoutAuthenticationHeaders(
-    parseConfiguredHeaders(process.env.AFFINE_HEADERS_JSON || stored.AFFINE_HEADERS_JSON),
+    parseConfiguredHeaders(process.env.AFFINE_HEADERS_JSON || savedHeaders),
   );
 }
 
@@ -933,7 +938,6 @@ async function login(args: string[], setupSettings?: LoginSetupSettings): Promis
   console.error("Affine MCP Server — Login\n");
 
   const existing = loadConfigFile();
-  const configuredHeaders = getEffectiveConfiguredHeaders(existing);
   const hasExistingAuth = Boolean(
     existing.AFFINE_API_TOKEN ||
     existing.AFFINE_COOKIE ||
@@ -981,8 +985,12 @@ async function login(args: string[], setupSettings?: LoginSetupSettings): Promis
     label: "AFFINE URL",
   };
   const baseUrl = validateBaseUrl(rawUrl, baseUrlOptions);
+  const savedEndpointMatches = sameAffineBaseUrl(existing.AFFINE_BASE_URL || DEFAULT_AFFINE_BASE_URL, baseUrl, baseUrlOptions);
+  const savedHeaders = savedEndpointMatches ? existing.AFFINE_HEADERS_JSON : undefined;
+  const configuredHeaders = getEffectiveConfiguredHeaders(savedHeaders);
   const graphqlPath = validateGraphqlPath(
-    providedGraphqlPath || process.env.AFFINE_GRAPHQL_PATH || existing.AFFINE_GRAPHQL_PATH || "/graphql",
+    providedGraphqlPath || process.env.AFFINE_GRAPHQL_PATH
+      || (savedEndpointMatches ? existing.AFFINE_GRAPHQL_PATH : undefined) || "/graphql",
   );
   const graphqlEndpoint = buildGraphqlEndpoint(baseUrl, graphqlPath, baseUrlOptions);
   const providedCookie = nonInteractiveCookieStdin
@@ -1078,6 +1086,7 @@ async function login(args: string[], setupSettings?: LoginSetupSettings): Promis
       && existing.AFFINE_WORKSPACE_ID === result.workspaceId ? existing.AFFINE_NATIVE_MCP_TOKEN : "",
     AFFINE_BASE_URL: baseUrl,
     AFFINE_GRAPHQL_PATH: graphqlPath === "/graphql" ? "" : graphqlPath,
+    AFFINE_HEADERS_JSON: savedHeaders || "",
     AFFINE_API_TOKEN: result.token || "",
     AFFINE_COOKIE: persistEmailPassword ? "" : result.cookie || "",
     AFFINE_EMAIL: persistEmailPassword ? result.email! : "",
@@ -1321,6 +1330,14 @@ async function switchWorkspace(args: string[]) {
   ensureNoUnexpectedArgs(parsedArgs, "workspace");
 
   const effective = loadConfig();
+  const stored = loadConfigFile();
+  if (stored.AFFINE_BASE_URL && !sameAffineBaseUrl(stored.AFFINE_BASE_URL, effective.baseUrl,
+    { allowInsecureHttp: effective.allowInsecureHttp })) {
+    throw new CliError(
+      "The saved config targets a different AFFiNE base URL. No config was changed. " +
+      "Run 'affine-mcp login --url <url>' for the account you want to save, or set AFFINE_WORKSPACE_ID in the MCP client's environment.",
+    );
+  }
   let auth: CliAuth;
   try {
     ({ auth } = await resolveCliAuth(effective));
@@ -1351,7 +1368,6 @@ async function switchWorkspace(args: string[]) {
     );
   }
 
-  const stored = loadConfigFile();
   const storedAuth = Boolean(
     stored.AFFINE_API_TOKEN
     || stored.AFFINE_COOKIE
@@ -1359,23 +1375,6 @@ async function switchWorkspace(args: string[]) {
     || stored.AFFINE_PASSWORD
     || hasAuthenticationHeader(parseConfiguredHeaders(stored.AFFINE_HEADERS_JSON)),
   );
-  const storedBaseUrl = stored.AFFINE_BASE_URL
-    ? validateBaseUrl(stored.AFFINE_BASE_URL, {
-        allowInsecureHttp: parseBooleanFlag(
-          "AFFINE_ALLOW_INSECURE_HTTP",
-          process.env.AFFINE_ALLOW_INSECURE_HTTP || stored.AFFINE_ALLOW_INSECURE_HTTP,
-        ),
-        insecureHttpOptInName: "AFFINE_ALLOW_INSECURE_HTTP",
-        label: "Saved AFFINE_BASE_URL",
-      })
-    : undefined;
-  if (storedBaseUrl && storedBaseUrl !== effective.baseUrl) {
-    throw new CliError(
-      `Workspace membership was verified at ${effective.baseUrl}, but saved config targets ${stored.AFFINE_BASE_URL}. ` +
-      "No config was changed. Next step: run 'affine-mcp login --url <url>' for the account you want to save, " +
-      "or set AFFINE_WORKSPACE_ID in the MCP client's environment.",
-    );
-  }
   if (effective.authSource === "env" && storedAuth) {
     throw new CliError(
       "Workspace membership was verified with environment credentials, but saved config contains another credential source. " +
@@ -1796,17 +1795,30 @@ async function doctor(args: string[]) {
   }
 
   if (effective.transportMode === "http") {
-    const loopbackHost = ["localhost", "127.0.0.1", "::1"].includes(effective.http.host);
-    const protectedHttp = effective.authMode === "oauth" || Boolean(effective.http.authToken);
-    checks.push({
-      name: "http-exposure",
-      ok: loopbackHost || protectedHttp,
-      detail: loopbackHost
-        ? `Loopback bind on ${effective.http.host}:${effective.http.port}`
-        : protectedHttp
-          ? `Protected bind on ${effective.http.host}:${effective.http.port}`
+    try {
+      const allowUnauthenticated = parseBooleanFlag(
+        "AFFINE_MCP_HTTP_ALLOW_UNAUTHENTICATED", process.env.AFFINE_MCP_HTTP_ALLOW_UNAUTHENTICATED,
+      );
+      const allowQueryToken = parseBooleanFlag(
+        "AFFINE_MCP_HTTP_ALLOW_QUERY_TOKEN", process.env.AFFINE_MCP_HTTP_ALLOW_QUERY_TOKEN,
+      );
+      if (effective.authMode === "oauth" && (allowUnauthenticated || allowQueryToken)) {
+        throw new Error("OAuth mode forbids AFFINE_MCP_HTTP_ALLOW_UNAUTHENTICATED and AFFINE_MCP_HTTP_ALLOW_QUERY_TOKEN.");
+      }
+      const loopbackHost = isLoopbackHostname(effective.http.host);
+      const protectedHttp = effective.authMode === "oauth" || Boolean(effective.http.authToken);
+      const address = effective.http.host + ":" + effective.http.port;
+      checks.push({
+        name: "http-exposure",
+        ok: loopbackHost || protectedHttp || allowUnauthenticated,
+        detail: loopbackHost ? "Loopback bind on " + address
+          : protectedHttp ? "Protected bind on " + address
+          : allowUnauthenticated ? "Explicitly enabled unauthenticated bind on " + address
           : "Non-loopback bearer deployments require AFFINE_MCP_HTTP_TOKEN",
-    });
+      });
+    } catch (error) {
+      checks.push({ name: "http-exposure", ok: false, detail: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   if (summary.authMode === "oauth") {
@@ -1899,7 +1911,6 @@ async function doctor(args: string[]) {
 
 function getSnippetEnv(): Record<string, string> {
   const effective = loadConfig();
-  const stored = loadConfigFile();
   const env: Record<string, string> = {};
   if (effective.baseUrl) env.AFFINE_BASE_URL = effective.baseUrl;
   const filter = createEffectiveToolFilter(effective);
@@ -1921,9 +1932,7 @@ function getSnippetEnv(): Record<string, string> {
   if (effective.nativeMcpToken !== undefined) env.AFFINE_NATIVE_MCP_TOKEN = effective.nativeMcpToken;
   if (filter.mode !== "native") {
     if (effective.graphqlPath !== "/graphql") env.AFFINE_GRAPHQL_PATH = effective.graphqlPath;
-    const headers = withoutAuthenticationHeaders(
-      parseConfiguredHeaders(process.env.AFFINE_HEADERS_JSON || stored.AFFINE_HEADERS_JSON),
-    );
+    const headers = withoutAuthenticationHeaders(effective.headers);
     if (headers) env.AFFINE_HEADERS_JSON = JSON.stringify(headers);
     if (effective.apiToken) {
       env.AFFINE_API_TOKEN = effective.apiToken;

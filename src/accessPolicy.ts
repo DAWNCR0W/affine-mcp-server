@@ -136,7 +136,8 @@ function parseDocuments(
 }
 
 function assertReferences(
-  name: string, args: Record<string, unknown>, workspaceId: string, allowedDocs?: Set<string>,
+  name: string, args: Record<string, unknown>, workspaceId: string, baseUrl: URL,
+  allowedDocs?: Set<string>,
 ): void {
   const assertDoc = (docId: unknown) => {
     if (!ordinaryDocumentId(docId, workspaceId) || (allowedDocs && !allowedDocs.has(docId))) deny();
@@ -162,10 +163,11 @@ function assertReferences(
     // Only complete workspace/document paths count. Ordinary web links remain usable.
     let url: URL;
     try {
-      url = new URL(raw, "https://affine.local");
+      url = new URL(raw, baseUrl);
     } catch {
       return;
     }
+    if (url.origin !== baseUrl.origin) return;
     const workspacePath = /(?:^|\/)(?:workspaces?|share)\/([^/]+)\/([^/]+)\/?$/u.exec(url.pathname);
     if (workspacePath) {
       try {
@@ -222,7 +224,12 @@ function assertReferences(
   }
 }
 
-export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: string) {
+export function createAccessPolicy(
+  env: NodeJS.ProcessEnv, defaultWorkspaceId?: string, baseUrl?: string,
+) {
+  // Configuration has already validated the deployment URL. The sentinel
+  // lets a standalone policy still recognize relative AFFiNE UI paths.
+  const referenceBase = new URL(baseUrl ?? "https://affine.local");
   const workspaces = readList(env, "AFFINE_ALLOWED_WORKSPACES");
   if (workspaces?.some(id => !validId(id))) {
     throw new Error("AFFINE_ALLOWED_WORKSPACES must contain literal AFFiNE workspace IDs.");
@@ -239,6 +246,10 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
     if (allowedTools && !allowedTools.has(name)) return false;
     if (!allowedTools && !allowedWorkspaces && !documents) return true;
     if (localTools.has(name)) return true;
+    if (nativeTools.has(name) && (allowedWorkspaces || documents)) {
+      if (!defaultWorkspaceId || (allowedWorkspaces && !allowedWorkspaces.has(defaultWorkspaceId))
+        || (documents && !documents.has(defaultWorkspaceId))) return false;
+    }
     if (documents) return documentTools.has(name) || documentIdAliases.has(name) || selectedDocumentTools.has(name);
     if (allowedWorkspaces) return workspaceTool(name);
     return knownTool(name);
@@ -263,7 +274,7 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
       if (!documents) {
         const alias = documentIdAliases.get(name);
         if (alias && !ordinaryDocumentId(args[alias], workspaceId)) deny();
-        assertReferences(name, args, workspaceId);
+        assertReferences(name, args, workspaceId, referenceBase);
         return;
       }
       const allowedDocs = documents.get(workspaceId);
@@ -274,7 +285,7 @@ export function createAccessPolicy(env: NodeJS.ProcessEnv, defaultWorkspaceId?: 
         const primaryDoc = args[documentIdAliases.get(name) ?? "docId"];
         if (typeof primaryDoc !== "string" || !allowedDocs.has(primaryDoc)) deny();
       }
-      assertReferences(name, args, workspaceId, allowedDocs);
+      assertReferences(name, args, workspaceId, referenceBase, allowedDocs);
     },
   };
 }

@@ -6,6 +6,7 @@ import { documentRevision, isDocumentRegistered } from "./util/documentRevision.
 import { DocumentMutation, documentRevisionUnavailable, runDocumentMutation } from "./util/documentMutation.js";
 import { text, toolError, ToolFailure } from "./util/mcp.js";
 import { writeCoordinator, WriteCoordinatorError } from "./util/writeCoordinator.js";
+import { markWriteNotApplied, writeNotApplied } from "./util/writeOutcome.js";
 import { assertToolSyncWritable, connectWorkspaceSocket, joinWorkspace, loadDoc, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
 type Handler = (args: Record<string, any>, extra: any) => Promise<any>;
@@ -68,7 +69,7 @@ export function staleDocumentRevision(
   expectedRevision: string,
   currentRevision: string | null,
 ) {
-  return toolError("Document content changed. Read it again and reconcile your edit before retrying.", {
+  return writeNotApplied("Document content changed. Read it again and reconcile your edit before retrying.", {
     code: "STALE_DOCUMENT_REVISION",
     retryable: false,
     details: { workspaceId, docId, expectedRevision, currentRevision },
@@ -100,7 +101,14 @@ export function coordinateTool(
       if (preflightFailure) return toolError(preflightFailure);
       const preview = (ROW_SYNC_TOOLS.has(name) || name === "revert_doc_snapshot" || name === "restore_workspace_backup") ? args.dryRun !== false
         : CANVAS_PLAN_TOOLS.has(name) && args.mode !== "apply";
-      if (write && !preview) assertToolSyncWritable(name);
+      if (write && !preview) {
+        try {
+          assertToolSyncWritable(name);
+        } catch (error) {
+          if (error instanceof ToolFailure) throw markWriteNotApplied(error);
+          throw error;
+        }
+      }
       // Workspace administrative tools use id, not workspaceId.
       const workspaceId = name === "update_workspace" || name === "delete_workspace"
         ? args.id
@@ -111,7 +119,7 @@ export function coordinateTool(
       try {
         return await writeCoordinator.run(scope, async () => {
           if (!workspaceId && supportsRevision && args.expectedRevision !== undefined) {
-            return toolError("workspaceId is required", { code: "invalid_arguments" });
+            return writeNotApplied("workspaceId is required", { code: "invalid_arguments" });
           }
           if (!supportsRevision || !workspaceId || name === "update_block" || name === "update_blocks") {
             return handler(args, extra);
@@ -143,7 +151,7 @@ export function coordinateTool(
         }, extra?.signal);
       } catch (error) {
         if (error instanceof WriteCoordinatorError) {
-          return toolError(error, { code: error.code, retryable: error.retryable });
+          return writeNotApplied(error, { code: error.code, retryable: error.retryable });
         }
         throw error;
       }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { testResourceName, testTempPath } from './tests/require-destructive-test-safety.mjs';
+import { testResourceName, testRunId, testTempPath } from './tests/require-destructive-test-safety.mjs';
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +8,8 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-import { getToolResultError } from './tests/support/comprehensive-result.mjs';
+import { getToolResultError, parseToolContent } from './tests/support/comprehensive-result.mjs';
+import { hasFocusedInvocation, readFocusedInvocations } from './tests/support/comprehensive-coverage.mjs';
 
 const MCP_SERVER_PATH = './dist/index.js';
 const BASE_URL = process.env.AFFINE_BASE_URL || 'http://localhost:3010';
@@ -23,7 +24,6 @@ const MANIFEST_PATH = path.join(process.cwd(), 'tool-manifest.json');
 // workspace credential exercised in the isolated MCP integration suite.
 const EXPECTED_TOOLS = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')).tools
   .filter(name => !name.startsWith('native_'));
-const ASSUME_FOCUSED_COVERAGE = process.env.AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE === 'true';
 const FOCUSED_TOOL_COVERAGE = new Map([
   ['search_workspace', 'test-workspace-search.mjs'],
   ['get_operation_status', 'test-automation-live.mjs'],
@@ -115,16 +115,6 @@ if (!PASSWORD) {
   );
 }
 
-function parseContent(result) {
-  const text = result?.content?.[0]?.text;
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
-
 function isBlockedByEnvironment(_toolName, errorMessage) {
   if (!errorMessage) return false;
   return false;
@@ -143,13 +133,15 @@ function redactSecrets(value) {
 }
 
 class ComprehensiveRunner {
-  constructor() {
+  constructor(focusedInvocations) {
     this.client = new Client({ name: 'affine-mcp-comprehensive-test', version: '3.0.0' });
     this.transport = new StdioClientTransport({
       command: 'node',
       args: [MCP_SERVER_PATH],
       cwd: process.cwd(),
       env: {
+        AFFINE_MCP_MODE: 'extended',
+        AFFINE_TOOL_PROFILE: 'full',
         AFFINE_BASE_URL: BASE_URL,
         AFFINE_EMAIL: EMAIL,
         AFFINE_PASSWORD: PASSWORD,
@@ -162,6 +154,7 @@ class ComprehensiveRunner {
 
     this.results = [];
     this.called = new Set();
+    this.focusedInvocations = focusedInvocations;
     this.serverTools = [];
 
     this.workspaceId = null;
@@ -189,6 +182,7 @@ class ComprehensiveRunner {
 
     const record = {
       name,
+      coverage: 'direct',
       args: redactSecrets(args),
       ok: false,
       blocked: false,
@@ -211,8 +205,9 @@ class ComprehensiveRunner {
         undefined,
         { timeout: TOOL_TIMEOUT_MS }
       );
-      const parsed = parseContent(result);
+      const parsed = parseToolContent(result);
       const semanticError = getToolResultError(result, parsed);
+      record.isError = result.isError === true;
       record.result = redactSecrets(parsed);
       record.durationMs = Date.now() - start;
 
@@ -684,7 +679,7 @@ class ComprehensiveRunner {
     const deletion = deletionCheck.result;
     // AFFiNE can acknowledge deletion and retain content, which must be reported as partial.
     if (
-      deletion?.kind === 'doc.delete' && deletion.status === 'partial' && deletion.ok === true &&
+      deletionCheck.isError === false && deletion?.kind === 'doc.delete' && deletion.status === 'partial' && deletion.ok === true &&
       deletion.workspaceId === workspaceId && deletion.docId === docId &&
       deletion.metadataRemoved === true && deletion.deleted === false &&
       deletion.contentDeleteAcknowledged === true && deletion.contentDeleted === false &&
@@ -698,9 +693,10 @@ class ComprehensiveRunner {
     const uncalledTools = this.serverTools.filter(name => !this.called.has(name));
     for (const name of uncalledTools) {
       const focusedCoverage = FOCUSED_TOOL_COVERAGE.get(name);
-      if (ASSUME_FOCUSED_COVERAGE && focusedCoverage) {
+      if (hasFocusedInvocation(this.focusedInvocations, FOCUSED_TOOL_COVERAGE, name)) {
         this.results.push({
           name,
+          coverage: 'focused',
           args: {},
           ok: true,
           blocked: false,
@@ -708,7 +704,6 @@ class ComprehensiveRunner {
           error: null,
           result: {
             coveredBy: focusedCoverage,
-            note: 'Covered by a focused regression in tests/run-comprehensive.sh',
           },
         });
         continue;
@@ -716,11 +711,14 @@ class ComprehensiveRunner {
 
       this.results.push({
         name,
+        coverage: 'missing',
         args: {},
         ok: false,
         blocked: false,
         durationMs: 0,
-        error: 'Tool was never called by the comprehensive test',
+        error: focusedCoverage
+          ? `No successful invocation observed in ${focusedCoverage}`
+          : 'Tool was never called by the comprehensive test',
         result: null,
       });
     }
@@ -731,6 +729,7 @@ class ComprehensiveRunner {
     const passed = this.results.filter(r => r.ok).length;
     const blocked = this.results.filter(r => r.blocked).length;
     const failed = this.results.filter(r => !r.ok).length;
+    const direct = new Set(this.results.filter(r => r.ok && r.coverage === 'direct').map(r => r.name)).size;
 
     return {
       generatedAt: new Date().toISOString(),
@@ -741,6 +740,9 @@ class ComprehensiveRunner {
       tools: {
         listed: this.serverTools.length,
         called: this.called.size,
+        directlyVerified: direct,
+        verifiedByFocusedTests: this.results.filter(r => r.coverage === 'focused').length,
+        missingInvocationEvidence: this.results.filter(r => r.coverage === 'missing').map(r => r.name),
       },
       totals: { total, passed, failed, blocked },
       results: this.results,
@@ -750,7 +752,11 @@ class ComprehensiveRunner {
 
 async function main() {
   console.log('Starting comprehensive AFFiNE MCP server test...');
-  const runner = new ComprehensiveRunner();
+  const args = process.argv.slice(2);
+  if (args.length && (args[0] !== '--focused-evidence' || args.length !== 2 || !args[1])) {
+    throw new Error('Usage: node test-comprehensive.mjs [--focused-evidence <path>]');
+  }
+  const runner = new ComprehensiveRunner(args.length ? readFocusedInvocations(args[1], testRunId) : new Map());
 
   try {
     await runner.run();
@@ -765,6 +771,9 @@ async function main() {
   console.log(JSON.stringify({
     listedTools: summary.tools.listed,
     calledTools: summary.tools.called,
+    directlyVerifiedTools: summary.tools.directlyVerified,
+    verifiedByFocusedTests: summary.tools.verifiedByFocusedTests,
+    missingInvocationEvidence: summary.tools.missingInvocationEvidence,
     totalChecks: summary.totals.total,
     passed: summary.totals.passed,
     blocked: summary.totals.blocked,

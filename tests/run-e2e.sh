@@ -362,8 +362,9 @@ case "${AFFINE_E2E_PHASE:-all}" in
     ensure_affine_ui_ready
     node "$SCRIPT_DIR/test-database-schema.mjs"
     node "$SCRIPT_DIR/test-database-ui-rows.mjs"
-    node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive
-    AFFINE_COMPREHENSIVE_ASSUME_FOCUSED_COVERAGE=true node "$PROJECT_DIR/test-comprehensive.mjs"
+    evidence_file="$AFFINE_TEST_TMP_DIR/focused-tool-invocations.json"
+    node "$PROJECT_DIR/scripts/run-test-suite.mjs" comprehensive --focused-evidence "$evidence_file"
+    node "$PROJECT_DIR/test-comprehensive.mjs" --focused-evidence "$evidence_file"
     exit 0
     ;;
   standard|all) ;;

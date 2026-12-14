@@ -6,6 +6,7 @@ import { test } from "node:test";
 import * as Y from "yjs";
 import { GraphQLClient } from "../dist/graphqlClient.js";
 import {
+  assertRevertBlobsAvailable,
   BackupBlobRestoreFailure,
   captureBackupBlobs,
   collectNativeBackupBlobKeys,
@@ -83,6 +84,16 @@ test("strict blob wire validation checks budget, duplicates, canonical encoding,
   }
   assert.throws(() => validateBackupBlobs([canonicalBlob], bytes.length - 1), { code: "invalid_backup_blob" });
   assert.throws(() => validateBackupBlobs([canonicalBlob, canonicalBlob], bytes.length * 2), { code: "invalid_backup_blob" });
+});
+
+test("aliases of one content-addressed blob cannot disagree on media type", async t => {
+  const alias = { ...canonicalBlob, key: "alias.bin" };
+  validateBackupBlobs([canonicalBlob, alias], bytes.length * 2);
+  const conflict = { ...alias, mimeType: "text/plain" };
+  assert.throws(() => validateBackupBlobs([canonicalBlob, conflict], bytes.length * 2), { code: "invalid_backup_blob" });
+  const { gql, requests } = await fixture(t, { scoped: true });
+  await assert.rejects(restoreBackupBlobs(gql, "target", [canonicalBlob, conflict]), { code: "invalid_backup_blob" });
+  assert.deepEqual(requests, [], "a contradictory bundle must fail before inspecting or uploading any blob");
 });
 
 async function fixture(t, {
@@ -174,6 +185,28 @@ test("backup transfers only authenticated bytes and reuses any verified content-
   assert.equal(second.uploaded[0].status, "reused");
   assert.equal(requests.filter(request => request.method === "POST").length, 1);
   assert.ok(requests.every(request => request.auth === auth));
+});
+
+test("snapshot revert checks newly reintroduced blob references without attempting upload", async t => {
+  const { gql, requests, stored } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  try {
+    block(source, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    stored.delete(`source/${sourceKey}`);
+    await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+      code: "document_snapshot_blob_unavailable",
+    });
+    block(current, "attachment", "affine:attachment").set("prop:sourceId", sourceKey);
+    const priorRequests = requests.length;
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.equal(requests.length, priorRequests, "keep existing references without fetching unrelated files");
+    assert.ok(requests.every(request => request.method === "GET"));
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
 });
 
 test("source-scoped backup uses source and restored document IDs and reports pending verification", async t => {

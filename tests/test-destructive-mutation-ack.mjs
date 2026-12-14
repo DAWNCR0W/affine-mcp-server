@@ -78,6 +78,7 @@ class FakeWorkspaceSocket {
     this.staleWorkspaceUpdate = null;
     this.missingContentAck = missingContentAck;
     this.contentReadTimeouts = contentReadTimeouts;
+    this.staleContentReadsAfterDelete = 0;
     this.events = [];
     this.listeners = new Map();
   }
@@ -104,7 +105,8 @@ class FakeWorkspaceSocket {
           this.contentReadTimeouts -= 1;
           return;
         }
-        if (payload.docId === this.docId && this.contentExists) {
+        if (payload.docId === this.docId && (this.contentExists || this.staleContentReadsAfterDelete > 0)) {
+          if (this.staleContentReadsAfterDelete > 0) this.staleContentReadsAfterDelete -= 1;
           ack?.({ data: { missing: encodedDoc(), timestamp: 1 } });
           return;
         }
@@ -115,6 +117,10 @@ class FakeWorkspaceSocket {
       if (event === "space:push-doc-update") {
         if (this.pushMode === "error") {
           ack?.({ error: { name: "SYNC_FAILED", message: "workspace metadata sync failed" } });
+          return;
+        }
+        if (this.pushMode === "ack-without-apply") {
+          ack?.({ data: { timestamp: 2 } });
           return;
         }
         if (payload.docId === this.workspaceId) {
@@ -150,12 +156,17 @@ class FakeWorkspaceSocket {
           ack?.({ data: { success: false } });
           return;
         }
+        if (this.deleteMode === "contradictory-ack") {
+          ack?.({ data: { deleted: true, success: false } });
+          return;
+        }
         if (this.deleteMode === "empty-ack-still-present") {
           ack?.({});
           return;
         }
         this.contentExists = false;
-        if (this.deleteMode === "ack-success") {
+        if (this.deleteMode === "ack-before-absence") this.staleContentReadsAfterDelete = 1;
+        if (["ack-success", "ack-before-absence"].includes(this.deleteMode)) {
           ack?.({ data: { deleted: true } });
         } else if (this.deleteMode === "empty-ack-success") {
           ack?.({});
@@ -224,6 +235,11 @@ function testAcknowledgedDeleteTrackerBounds() {
 }
 
 async function testDeleteDocProtocol() {
+  const initiallyDisconnected = new FakeWorkspaceSocket();
+  initiallyDisconnected.connected = false;
+  await assert.rejects(deleteDoc(initiallyDisconnected, "workspace-1", "doc-1"), { code: "upstream_unavailable" });
+  assert.deepEqual(initiallyDisconnected.events, []);
+
   const acknowledgedSocket = new FakeWorkspaceSocket({ deleteMode: "ack-success" });
   const acknowledged = await deleteDoc(acknowledgedSocket, "workspace-1", "doc-1", {
     timeoutMs: 100,
@@ -231,6 +247,17 @@ async function testDeleteDocProtocol() {
   });
   assert.deepEqual(acknowledged, { acknowledged: true, verifiedAbsent: true });
   assert.ok(acknowledgedSocket.events.some(entry => entry.event === "space:load-doc"));
+
+  const staleReadSocket = new FakeWorkspaceSocket({
+    deleteMode: "ack-before-absence",
+    missingContentAck: { error: { code: "DOC_NOT_FOUND" } },
+  });
+  assert.deepEqual(
+    await deleteDoc(staleReadSocket, "workspace-1", "doc-1", { timeoutMs: 100, verificationIntervalMs: 5 }),
+    { acknowledged: true, verifiedAbsent: true },
+  );
+  assert.deepEqual(staleReadSocket.events.map(({ event }) => event),
+    ["space:delete-doc", "space:load-doc", "space:load-doc"]);
 
   const slowVerificationSocket = new FakeWorkspaceSocket({ deleteMode: "ack-success", contentReadTimeouts: 1 });
   assert.deepEqual(
@@ -304,6 +331,15 @@ async function testDeleteDocProtocol() {
   const serverNegativeAcknowledgementSocket = new FakeWorkspaceSocket({ deleteMode: "server-negative-ack" });
   await assert.rejects(
     deleteDoc(serverNegativeAcknowledgementSocket, "workspace-1", "doc-1", {
+      timeoutMs: 100,
+      verificationIntervalMs: 5,
+    }),
+    /did not confirm document deletion/,
+  );
+
+  const contradictoryAcknowledgementSocket = new FakeWorkspaceSocket({ deleteMode: "contradictory-ack" });
+  await assert.rejects(
+    deleteDoc(contradictoryAcknowledgementSocket, "workspace-1", "doc-1", {
       timeoutMs: 100,
       verificationIntervalMs: 5,
     }),
@@ -408,6 +444,22 @@ async function testDocumentReceipts() {
   assert.match(metadataFailure.error, /workspace metadata sync failed/);
   assert.equal(metadataFailureSocket.events.some(entry => entry.event === "space:delete-doc"), false);
   assert.deepEqual(metadataFailureSocket.pageIds(), ["doc-1"]);
+
+  const ignoredMetadataUpdate = new FakeWorkspaceSocket({ pushMode: "ack-without-apply" });
+  const ignoredResult = assertStableFailure(
+    await deleteDocFromWorkspace(ignoredMetadataUpdate, "workspace-1", "doc-1"),
+    "doc_metadata_delete_failed",
+  );
+  assert.equal(ignoredResult.metadataRemoved, false);
+  assert.equal(ignoredMetadataUpdate.contentExists, true);
+  assert.deepEqual(ignoredMetadataUpdate.pageIds(), ["doc-1"]);
+  assert.equal(ignoredMetadataUpdate.events.some(entry => entry.event === "space:delete-doc"), false);
+
+  const staleWorkspace = new FakeWorkspaceSocket({ staleWorkspaceReadsAfterPush: 1 });
+  const staleWorkspaceResult = parseToolResult(await deleteDocFromWorkspace(staleWorkspace, "workspace-1", "doc-1"));
+  assert.equal(staleWorkspaceResult.metadataRemoved, true);
+  assert.equal(staleWorkspaceResult.contentAbsenceVerified, true);
+  assert.equal(staleWorkspace.events.filter(entry => entry.event === "space:delete-doc").length, 1);
 
   const alreadyAbsentSocket = new FakeWorkspaceSocket({
     metadataExists: false,
@@ -688,7 +740,7 @@ async function testAdditionalMutationReceipts() {
   assertStableFailure(await readAllNotifications({}), "notification_update_failed", "not_applied");
   notificationBehavior = "throw";
   assertStableFailure(await listNotifications({}), "notification_list_failed", "failed", true);
-  assertStableFailure(await readAllNotifications({}), "notification_update_failed", "failed", true);
+  assertStableFailure(await readAllNotifications({}), "notification_update_failed", "failed", false);
   notificationBehavior = "true";
   const readAllResult = parseToolResult(await readAllNotifications({}));
   assert.equal(readAllResult.success, true);

@@ -389,6 +389,9 @@ export function createNativeMcpClient(options: NativeMcpOptions) {
         const parsed = searchPayloadSchema.safeParse(parseJson(resultText(result)));
         if (!parsed.success) throw invalidResponse("Official AFFiNE MCP returned an invalid search result.");
         const { retrieval_mode, degraded_reason, hits } = parsed.data;
+        if (hits.length > (input.limit ?? 10)) {
+          throw invalidResponse("Official AFFiNE MCP returned more hits than requested.");
+        }
         if (input.docIds !== undefined) {
           const allowed = new Set(input.docIds);
           if (hits.some(hit => !allowed.has(hit.doc_id))) {
