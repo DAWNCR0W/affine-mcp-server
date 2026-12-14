@@ -273,9 +273,11 @@ try {
     content: fixtureBytes.toString('base64'),
     encoding: 'base64',
     filename: fixtureFilename,
-    mimeType: fixtureMime,
+    contentType: fixtureMime,
   });
   assert.ok(uploaded.key);
+  assert.equal(uploaded.contentType, fixtureMime, 'The source upload must carry its declared media type');
+  assert.equal(uploaded.size, fixtureBytes.length);
   await read('append_block', {
     workspaceId: source.id, docId, type: 'attachment', sourceId: uploaded.key,
     name: fixtureFilename, size: fixtureBytes.length, mimeType: fixtureMime,
