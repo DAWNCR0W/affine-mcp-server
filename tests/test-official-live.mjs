@@ -14,12 +14,22 @@ import {
   testTempPath,
 } from './require-destructive-test-safety.mjs';
 import { acquireCredentials, waitForHealthy } from './acquire-credentials.mjs';
+import { resolveIsolatedComposeGateway } from './compose-gateway.mjs';
 
 if (!destructiveTestTarget.loopback) {
   console.log('The official MCP fixture requires a loopback AFFiNE instance.');
   process.exit(0);
 }
 const baseUrl = destructiveTestTarget.target;
+const lifecycleRequested = process.env.AFFINE_E2E_PROTOCOL_2 === '1';
+function requireIsolatedLifecycleGateway() {
+  const compose = process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
+    && resolveIsolatedComposeGateway(destructiveTestTarget, testRunId);
+  assert.ok(compose, 'Lifecycle activation requires the current run’s isolated Compose gateway');
+  return compose;
+}
+if (lifecycleRequested) requireIsolatedLifecycleGateway();
+
 const email = process.env.AFFINE_ADMIN_EMAIL || process.env.AFFINE_EMAIL || 'test@affine.local';
 const password = process.env.AFFINE_ADMIN_PASSWORD || process.env.AFFINE_PASSWORD;
 assert.ok(password, 'Set AFFINE_ADMIN_PASSWORD for the isolated AFFiNE test instance');
@@ -27,7 +37,6 @@ assert.ok(password, 'Set AFFINE_ADMIN_PASSWORD for the isolated AFFiNE test inst
 const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 const mcpServerPath = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const { cookie } = await acquireCredentials(baseUrl, email, password, { signal: AbortSignal.timeout(30_000) });
-const lifecycleRequested = process.env.AFFINE_E2E_PROTOCOL_2 === '1';
 const execute = promisify(execFile);
 
 function stdio(mode, env, label = mode) {
@@ -103,13 +112,8 @@ async function verifyScan(client, workspaceId, docId, query) {
 }
 
 async function activateIsolatedLifecycle() {
-  const projectName = 'affine_mcp_e2e_' + testRunId.toLowerCase().replaceAll('.', '_');
+  const compose = requireIsolatedLifecycleGateway();
   const target = new URL(baseUrl);
-  assert.ok(process.env.AFFINE_E2E_OFFICIAL_MCP === '1'
-    && process.env.COMPOSE_PROJECT_NAME === projectName
-    && process.env.AFFINE_TEST_ENV_FILE
-    && target.port === process.env.PORT && target.protocol === 'http:' && target.pathname === '/',
-  'Lifecycle activation requires the per-run loopback E2E Compose project');
   const revision = process.env.AFFINE_REVISION;
   assert.ok(['0.27.5-beta.6', '2026.12.12-canary.905'].includes(revision),
     'Lifecycle activation requires a pinned and verified AFFiNE revision');
@@ -119,8 +123,6 @@ async function activateIsolatedLifecycle() {
   assert.ok(info.ok, 'AFFiNE compatibility discovery failed before lifecycle activation');
   const { compatibility } = await info.json();
   assert.equal(compatibility, revision, 'Only the exact verified AFFiNE build can activate lifecycle writes');
-  const compose = ['compose', '--env-file', process.env.AFFINE_TEST_ENV_FILE, '-p', projectName,
-    '-f', fileURLToPath(new URL('../docker/docker-compose.yml', import.meta.url))];
   let activation;
   try {
     activation = await execute('docker', [
@@ -173,6 +175,24 @@ async function verifyLifecycle(client, workspaceId) {
   await assertRegistered();
   const read = await call(client, 'read_doc', { ...ids, blockIds: [blockId] });
   assert.ok(JSON.stringify(read.blocks).includes('Marigolds bloomed'), 'Restored content must remain readable');
+
+  const edits = [{ blockId, markdown: 'Revised after lifecycle restore' }];
+  const preview = await call(client, 'preview_doc_changes', { ...ids, edits });
+  assert.equal(preview.changedCount, 1);
+  const applied = await call(client, 'patch_doc_markdown', { ...ids, edits, expectedRevision: preview.revision });
+  assert.equal(applied.verified, true);
+  assert.notEqual(applied.revision, preview.revision);
+  const stale = await call(client, 'patch_doc_markdown', {
+    ...ids, edits: [{ blockId, markdown: 'Stale change' }], expectedRevision: preview.revision,
+  }, { allowError: true });
+  assert.equal(stale.isError, true);
+  assert.equal(stale.value.code, 'STALE_DOCUMENT_REVISION');
+  const verified = await call(client, 'verify_doc_changes', {
+    ...ids, revision: applied.revision, checks: applied.changes.map(({ blockId, hash }) => ({ blockId, hash })),
+  });
+  assert.equal(verified.verified, true);
+  assert.equal(verified.revisionMatches, true);
+  console.log('Protocol 2 live preview, patch, stale revision rejection, and block hash verification passed.');
 
   const removed = await call(client, 'delete_doc', { ...ids, confirmDocId: docId });
   assert.equal(removed.status, 'deleted');

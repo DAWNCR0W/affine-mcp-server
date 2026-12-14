@@ -11,6 +11,9 @@
 #
 set -euo pipefail
 
+# Only the explicit lifecycle invocation may activate protocol 2 on the stack.
+unset AFFINE_E2E_PROTOCOL_2
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DOCKER_DIR="$PROJECT_DIR/docker"
@@ -22,7 +25,7 @@ find_free_port() {
 
 # --- Configuration ---
 export PORT="${PORT:-$(find_free_port)}"
-export AFFINE_BASE_URL="${AFFINE_BASE_URL:-http://localhost:${PORT}}"
+export AFFINE_BASE_URL="${AFFINE_BASE_URL:-http://127.0.0.1:${PORT}}"
 export AFFINE_HEALTH_MAX_RETRIES="${AFFINE_HEALTH_MAX_RETRIES:-90}"
 export AFFINE_HEALTH_INTERVAL_MS="${AFFINE_HEALTH_INTERVAL_MS:-5000}"
 export AFFINE_HEALTH_REQUEST_TIMEOUT_MS="${AFFINE_HEALTH_REQUEST_TIMEOUT_MS:-3000}"
@@ -316,14 +319,7 @@ JS
 
 # Native MCP needs the Copilot feature flag. Allow the setup helper to enable
 # it only on the per-run Compose instance, using no provider credentials.
-if node --input-type=module - "$SCRIPT_DIR/live-test-safety.mjs" <<'JS'
-import { pathToFileURL } from 'node:url';
-const { isLoopbackTarget } = await import(pathToFileURL(process.argv[2]));
-const target = new URL(process.env.AFFINE_BASE_URL);
-process.exit(isLoopbackTarget(target.href) && target.protocol === "http:"
-  && target.port === process.env.PORT && target.pathname === "/" ? 0 : 1);
-JS
-then
+if node "$SCRIPT_DIR/configure-test-instance.mjs" --is-compose-gateway; then
   # A caller's environment cannot opt a different instance in.
   export AFFINE_E2E_OFFICIAL_MCP=1
 else

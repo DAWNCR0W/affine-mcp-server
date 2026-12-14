@@ -5,10 +5,17 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { validateBaseUrl } from '../dist/config.js';
+import { parseBooleanFlag } from '../dist/networkSecurity.js';
 import { destructiveTestTarget, testResourceName, testTempPath } from './require-destructive-test-safety.mjs';
 import { acquireCredentials } from './acquire-credentials.mjs';
 
-const baseUrl = destructiveTestTarget.target;
+const allowInsecureHttp = parseBooleanFlag('AFFINE_ALLOW_INSECURE_HTTP', process.env.AFFINE_ALLOW_INSECURE_HTTP);
+const baseUrl = validateBaseUrl(destructiveTestTarget.target, {
+  allowInsecureHttp,
+  insecureHttpOptInName: 'AFFINE_ALLOW_INSECURE_HTTP',
+  label: 'AFFINE_BASE_URL',
+});
 const email = process.env.AFFINE_ADMIN_EMAIL || process.env.AFFINE_EMAIL || 'test@affine.local';
 const password = process.env.AFFINE_ADMIN_PASSWORD || process.env.AFFINE_PASSWORD;
 assert.ok(password, 'Set AFFINE_ADMIN_PASSWORD for the isolated AFFiNE portability fixture');
@@ -23,6 +30,7 @@ const transport = new StdioClientTransport({
   cwd: projectRoot,
   env: {
     AFFINE_BASE_URL: baseUrl,
+    ...(allowInsecureHttp ? { AFFINE_ALLOW_INSECURE_HTTP: 'true' } : {}),
     AFFINE_COOKIE: cookie,
     AFFINE_MCP_MODE: 'extended',
     XDG_CONFIG_HOME: testTempPath('portability-live-config'),
