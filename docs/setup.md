@@ -23,7 +23,7 @@ affine-mcp setup --mode native --client claude --url https://affine.example.com 
 
 ## Environment-based setup
 
-Set `AFFINE_BASE_URL` and `AFFINE_WORKSPACE_ID` and supply the mode's credentials from the environment. For native or hybrid mode, set `AFFINE_NATIVE_MCP_TOKEN` from your secret source. `--use-env` runs without prompts, validates the effective connection, and saves the mode and profile. Supply the same environment credentials to any MCP client launched separately. Setup snippets use the command `affine-mcp` and omit credentials.
+Set `AFFINE_BASE_URL` and `AFFINE_WORKSPACE_ID` and supply the mode's credentials from the environment. For native or hybrid mode, set `AFFINE_NATIVE_MCP_TOKEN` from your secret source. `--use-env` runs without prompts, validates the effective connection, and saves the mode and profile. If you omit the mode and profile, setup reuses the saved choices unless an environment setting overrides them. Changing modes selects a compatible default profile unless you specify one. Supply the same environment credentials to any MCP client launched separately. Setup snippets use the command `affine-mcp` and omit credentials.
 
 ```bash
 affine-mcp setup --mode native --client cursor --use-env

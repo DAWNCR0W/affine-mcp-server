@@ -100,7 +100,7 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `read_doc` | Read block content and plain text snapshot | WebSocket-backed; block rows include formatting-preserving `deltas`, hierarchy-derived `parentId` values, `linkedDocIds` for inline LinkedPage references, code block `language`/`preview` state (`preview` is `null` when unset), image `sourceId`, `blobUri`, `caption`, and `bounds`, and attachment `sourceId`, `blobUri`, `name`, `size`, `mimeType`, `caption`, and `embed`. `blobUri` is the `affine://blob/<key>` reference to pass to `get_blob` (with the same `docId`), or `null` when the block stores no blob key |
 | `find_blocks` | Find blocks by text, type, flavour, heading section, or linked page | Returns `{ blocks, revision }` with IDs, parent IDs, types, flavours, and snippets of at most 160 characters. |
 | `get_doc_revision` | Read the current document revision | Returns only `docId` and `revision`. The revision matches `read_doc`; a missing document has `revision: null`. |
-| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Use `view: "summary"` for profile and tool counts. The default full response includes `blobUpload.filePath` for disk upload support. |
+| `get_capabilities` | Inspect the server's high-level authoring and fidelity capabilities | Use `view: "summary"` for profile and tool counts. The default full response reports this session's tool names in `server.effective.enabledTools` and disk upload configuration in `blobUpload.filePath`. In native mode, use `native_capabilities` to discover the official endpoint's tools. |
 | `analyze_doc_fidelity` | Analyze how a document maps to Markdown and which native AFFiNE structures are lossy | Good before export or migration |
 | `list_children` | List direct child docs linked from a document | |
 
@@ -274,8 +274,8 @@ counts the tools in the server's complete catalog.
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `publish_doc` | Make a document public | |
-| `revoke_doc` | Revoke public access | |
+| `publish_doc` | Make a document public | Checks the returned workspace, document, public flag and sharing mode. On `doc_sharing_unconfirmed`, inspect `get_doc` before retrying. |
+| `revoke_doc` | Revoke public access | Requires a matching document with `public: false`. An unconfirmed result can mean the page is still public. Check sharing in AFFiNE. |
 
 ### Create, duplicate, and move
 
@@ -620,7 +620,7 @@ Plain strings and legacy `{ text: "..." }` comment objects are converted to Bloc
 | Tool | Purpose | Notes |
 | --- | --- | --- |
 | `current_user` | Return the current signed-in user | |
-| `sign_in` | Sign in with email and password | Self-hosted flows only for direct programmatic sign-in |
+| `sign_in` | Sign in with email and password | For compatible self-hosted servers. Applies only to the current MCP session. OAuth and native mode hide this tool. |
 | `update_profile` | Update current user profile data | Requires at least one of `name` or `avatarUrl` |
 | `update_settings` | Update user notification preferences | |
 
@@ -648,7 +648,7 @@ Downloads, backup reads and snapshot verification request the original bytes wit
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `get_blob` | Download a blob from workspace storage | Accepts a raw key or an `affine://blob/<key>` reference from an image or attachment block. On servers using source-scoped downloads, pass the `docId` of a readable document that contains the reference. Returns `{ key, contentType, size, sha256 }` plus MCP image content for PNG, JPEG, GIF, and WebP, or an embedded base64 resource for other types. With `outputPath`, the blob is streamed to a file on the server host and only `{ key, contentType, size, sha256, path }` is returned. With `metadataOnly: true`, returns metadata and checksum without inline binary content. This option still enforces `maxBytes` and cannot be combined with `outputPath`. A directory target uses the blob key as filename, and existing files are kept unless `overwrite: true`. [File output safeguards](configuration-and-deployment.md#blob-upload-and-download-safeguards) cover the required roots, write restrictions, and platform permissions. `maxBytes` defaults to 10 MiB (max 25 MiB). Follows at most one storage redirect without AFFiNE credentials across origins; cross-origin HTTP is rejected except between loopback servers. Embedded redirect credentials and HTTPS downgrades are rejected. Authentication and download share a 30-second deadline. Read-only when file output is disabled |
+| `get_blob` | Download a blob from workspace storage | Accepts a raw key or an `affine://blob/<key>` reference from an image or attachment block. On servers using source-scoped downloads, pass the `docId` of a readable document that contains the reference. Returns `{ workspaceId, key, contentType, size, sha256 }` plus MCP image content for PNG, JPEG, GIF, and WebP, or an embedded base64 resource for other types. With `outputPath`, the blob is streamed to a file on the server host and the metadata also contains `path`. With `metadataOnly: true`, returns metadata and checksum without inline binary content. This option still enforces `maxBytes` and cannot be combined with `outputPath`. A directory target uses the blob key as filename, and existing files are kept unless `overwrite: true`. [File output safeguards](configuration-and-deployment.md#blob-upload-and-download-safeguards) cover the required roots, write restrictions, and platform permissions. `maxBytes` defaults to 10 MiB (max 25 MiB). Follows at most one storage redirect without AFFiNE credentials across origins; cross-origin HTTP is rejected except between loopback servers. Embedded redirect credentials and HTTPS downgrades are rejected. Authentication and download share a 30-second deadline. Read-only when file output is disabled |
 | `upload_blob` | Upload a file or blob to workspace storage | Pass either `content` or `filePath`. `content` defaults to `encoding: "utf8"`; pass `encoding: "base64"` explicitly for binary content. `filePath` uploads a file from the server host and requires `AFFINE_BLOB_UPLOAD_FILE_ROOTS`; `filename` and `contentType` default to the basename and an extension-based guess. The returned opaque key is accepted as image/attachment `sourceId`; it is not an external URL |
 | `delete_blob` | Delete a blob from workspace storage | Permanent deletion requires `confirmKey` to exactly match `key`; false, exception, and unconfirmed outcomes return stable MCP errors |
 | `cleanup_blobs` | Permanently remove deleted blobs | `confirmWorkspaceId` must exactly match `workspaceId`; false, exception, and unconfirmed outcomes return stable MCP errors |
@@ -707,19 +707,19 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
 | `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
 | `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
-| `search_workspace` | Search indexed content, local text or related passages | Includes coverage, continuation, snippets, source locations and deep links |
+| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. Use `indexed` to require the index or `local` or `hybrid` for provider-independent searches. Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
 | `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
-| `patch_doc_markdown` | Update individual native text blocks | Requires the preview revision |
-| `replace_section` | Update text under a heading | Retains native blocks and checks structure |
+| `patch_doc_markdown` | Update individual native text blocks | Requires the current `expectedRevision` from a preview or read. |
+| `replace_section` | Update text under a heading | Requires the current `expectedRevision` and one matching Markdown block per editable block. Retains native structure, media, and tables. |
 | `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
-| `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates before applying |
-| `import_database_csv` | Sync CSV rows by a key column | Preview is the default |
+| `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
+| `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
 | `export_database_csv` | Export selected database columns | Returns CSV and row count |
 | `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
 | `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
-| `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Requires revision and confirmation to apply |
-| `get_operation_status` | Check a durable write receipt | Requires local storage and the same caller identity |
+| `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Preview and apply both require the current revision and readable bytes for attachments the snapshot reintroduces. Apply also requires `dryRun: false` and `confirmDocId` matching `docId`. |
+| `get_operation_status` | Check a durable write receipt | Requires `AFFINE_OPERATION_DIR` and the original caller scope. Workspace and document allowlists hide this unscoped lookup. |
 | `semantic_search` | Rank passages from selected documents | Local corpus model by default. Optional loopback Ollama embeddings |
 | `audit_workspace` | Audit document links and duplicates | Read-only diagnosis with a bounded cleanup plan |
 | `backup_workspace` | Export selected native documents with Markdown and blobs | Returns a portable bundle and digest |
