@@ -172,8 +172,12 @@ test("source-scoped backup uses source and restored document IDs and reports pen
   assert.equal(restored.uploaded[0].status, "pending_verification");
   await assert.rejects(verifyRestoredBackupBlobs(gql, "target", backup, restored, new Map([[sourceKey, "destination-doc"]])), BackupBlobRestoreFailure);
 
-  sourceDocIds.add("target:destination-doc");
+  // A missing source reference becomes visible after the upload and first read.
+  const uploads = requests.filter(request => request.method === "POST").length;
+  const delay = setTimeout(() => sourceDocIds.add("target:destination-doc"), 90);
+  t.after(() => clearTimeout(delay));
   await verifyRestoredBackupBlobs(gql, "target", backup, restored, new Map([[sourceKey, ["wrong-doc", "destination-doc"]]]));
+  assert.equal(requests.filter(request => request.method === "POST").length, uploads);
   assert.deepEqual(restored.pendingVerification, []);
   assert.equal(restored.uploaded[0].status, "verified");
   assert.ok(requests.some(({ url }) => url.pathname.includes("/blobs/v1/") && url.searchParams.get("docId") === "source-doc"));

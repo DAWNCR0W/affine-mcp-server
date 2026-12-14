@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import * as Y from "yjs";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { openWorkspaceBlob, uploadWorkspaceBlobBuffer } from "./tools/blobStorage.js";
@@ -43,6 +44,7 @@ export class BackupBlobRestoreFailure extends ToolFailure {
     readonly partial: BackupBlobRestoreResult,
     readonly failedSourceKey: string,
     readonly writeMayHaveApplied: boolean,
+    readonly reasonCode: string = "backup_blob_write_failed",
   ) {
     super(message, "backup_blob_restore_partial");
   }
@@ -347,7 +349,8 @@ export async function restoreBackupBlobs(
     } catch (error) {
       // Do not copy URLs or arbitrary GraphQL error messages into a restore receipt.
       const message = error instanceof ToolFailure ? error.message : "Backup blob upload or verification failed.";
-      throw new BackupBlobRestoreFailure(message, result, blob.key, writeMayHaveApplied);
+      throw new BackupBlobRestoreFailure(message, result, blob.key, writeMayHaveApplied,
+        error instanceof ToolFailure ? error.code : undefined);
     }
   }
   return result;
@@ -370,13 +373,23 @@ export async function verifyRestoredBackupBlobs(
       const blob = blobsByKey.get(entry.sourceKey);
       const sources = targetSourceDocs.get(entry.sourceKey);
       if (!blob || !sources) invalidBlob("A restored blob has no destination document source for verification.");
-      const read = await readFromBackupSources(gql, workspaceId, entry.targetKey, sources, blob.sizeBytes, phaseSignal);
+      // A just-created page may not yet be visible to the source-scoped
+      // attachment reader. Only retry an absent result. Never replay writes,
+      // retry an explicit denial, or accept bytes with a different hash.
+      let read = await readFromBackupSources(gql, workspaceId, entry.targetKey, sources, blob.sizeBytes, phaseSignal);
+      for (const ms of [150, 450, 1200]) {
+        if (read) break;
+        await delay(ms, undefined, { signal: phaseSignal });
+        read = await readFromBackupSources(gql, workspaceId, entry.targetKey, sources, blob.sizeBytes, phaseSignal);
+      }
+      if (!read) throw new ToolFailure("The restored attachment is not visible yet.", "backup_blob_not_visible");
       assertMatchingBlob(read, blob);
       entry.status = "verified";
       result.pendingVerification = result.pendingVerification.filter(key => key !== entry.sourceKey);
     } catch (error) {
       const message = error instanceof ToolFailure ? error.message : "Restored blob verification failed.";
-      throw new BackupBlobRestoreFailure(message, result, entry.sourceKey, true);
+      throw new BackupBlobRestoreFailure(message, result, entry.sourceKey, true,
+        error instanceof ToolFailure ? error.code : "backup_blob_verification_failed");
     }
   }
 }

@@ -39,6 +39,14 @@ async function call(name, args, expectedError) {
     try { value = JSON.parse(text); }
     catch { value = text; }
   }
+  if (!expectedError && value?.status === 'partial') {
+    // Emit the phase and verification state without dumping any backup bytes.
+    console.error('Restore verification details', JSON.stringify({
+      stage: value.stage, reasonCode: value.reasonCode,
+      documents: value.documents?.map(({ status, error }) => ({ status, error })),
+      blobs: value.blobs?.map(({ status }) => status),
+    }));
+  }
   if (expectedError) {
     assert.equal(result.isError, true, name + ' must return a tool error');
     if (typeof expectedError === 'string') assert.equal(value.code, expectedError, name + ': ' + value.error);

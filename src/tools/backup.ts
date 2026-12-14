@@ -286,7 +286,7 @@ export function registerBackupTools(
             if (!error.writeMayHaveApplied && error.partial.uploaded.length === 0) throw error;
             return partialResult({
               ...response, stage: "blob_upload", documents: unattemptedDocs,
-              blobs: error.partial.uploaded, failedSourceBlobKey: error.failedSourceKey,
+              blobs: error.partial.uploaded, failedSourceBlobKey: error.failedSourceKey, reasonCode: error.reasonCode,
             });
           }
           return partialResult({ ...response, stage: "blob_upload", documents: unattemptedDocs });
@@ -316,8 +316,12 @@ export function registerBackupTools(
         try {
           await verifyRestoredBackupBlobs(gql, workspaceId, bundle.blobs, restoredBlobs, targetBlobDocs);
           return result({ ok: true, status: "restored", ...response, documents, blobs: restoredBlobs.uploaded });
-        } catch {
-          return partialResult({ ...response, stage: "blob_verification", documents, blobs: restoredBlobs.uploaded });
+        } catch (error) {
+          return partialResult({
+            ...response, stage: "blob_verification", documents, blobs: restoredBlobs.uploaded,
+            ...(error instanceof BackupBlobRestoreFailure
+              ? { reasonCode: error.reasonCode, failedSourceBlobKey: error.failedSourceKey } : {}),
+          });
         }
       });
     },
