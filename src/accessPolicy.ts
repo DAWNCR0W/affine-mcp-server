@@ -167,7 +167,9 @@ function assertReferences(
     } catch {
       return;
     }
-    if (url.origin !== baseUrl.origin) return;
+    // URL normalizes IDNs, case and default ports, but keeps the DNS root dot.
+    const host = (u: URL) => u.hostname.replace(/\.$/, "");
+    if (url.protocol !== baseUrl.protocol || url.port !== baseUrl.port || host(url) !== host(baseUrl)) return;
     const workspacePath = /(?:^|\/)(?:workspaces?|share)\/([^/]+)\/([^/]+)\/?$/u.exec(url.pathname);
     if (workspacePath) {
       try {

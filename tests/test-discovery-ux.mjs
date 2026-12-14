@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import "./require-destructive-test-safety.mjs";
+import { testTempPath } from "./require-destructive-test-safety.mjs";
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
 import * as Y from "yjs";
@@ -16,6 +17,8 @@ const { registerWorkspaceTools } = await import("../dist/tools/workspaces.js");
 const { registerPropertyTools } = await import("../dist/tools/properties.js");
 const { registerOrganizeTools } = await import("../dist/tools/organize.js");
 const { registerIconTools } = await import("../dist/tools/icons.js");
+const { createOperationRegistry } = await import("../dist/operations.js");
+const { coordinateTool } = await import("../dist/toolCoordination.js");
 const { buildMultipartHeaders } = await import("../dist/util/multipart.js");
 
 class ToolRegistry {
@@ -156,7 +159,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
           } finally { doc.destroy(); }
         }
         const ack = pushMode === "success"
-          ? { data: { timestamp: 2 } }
+          ? { data: { accepted: true, timestamp: 2 } }
           : { error: { name: "SYNC_FAILED", message: "journal write acknowledgement failed" } };
         socket.send(`43${ackId}${JSON.stringify([ack])}`);
         return;
@@ -266,9 +269,9 @@ async function testMissingAndEmptyWorkspaceRoots() {
       );
     }
 
-    const emptyRoot = emptyWorkspaceRoot();
-    assert.equal(typeof emptyRoot, "string");
+    const emptyRoot = encodeWorkspaceRoot([]);
     fixture.setRootSnapshot(emptyRoot);
+    fixture.requireExplicitMissing("doc-1");
     const emptyResults = [
       ["list_tags", { workspaceId: "workspace-ux" }, result => result.totalTags === 0 && result.tags.length === 0],
       ["search_docs", { workspaceId: "workspace-ux", query: "Task" }, result => result.totalCount === 0 && result.results.length === 0 && result.hasMore === false],
@@ -304,6 +307,47 @@ async function testUpdateDocTitleRejectsMissingDoc() {
   } finally {
     await fixture.close();
   }
+}
+
+async function testHierarchyRequiresReadableInventoryAndParent() {
+  const root = new Y.Doc();
+  const pages = new Y.Array();
+  root.getMap("meta").set("pages", pages);
+  const baseline = Y.encodeStateVector(root);
+  pages.push([new Y.Map([["id", "registered-child"]])]);
+  const incomplete = Buffer.from(Y.encodeStateAsUpdate(root, baseline)).toString("base64");
+  root.destroy();
+  const wrongShape = new Y.Doc();
+  wrongShape.getMap("meta").set("pages", new Y.Map());
+  const malformed = Buffer.from(Y.encodeStateAsUpdate(wrongShape)).toString("base64");
+  wrongShape.destroy();
+  const fixture = await createRealtimeFixture();
+  const call = async (name, args = {}) => parseResult(await fixture.registry.tools.get(name).handler(args));
+  try {
+    for (const brokenRoot of [emptyWorkspaceRoot(), incomplete, malformed, "not-valid-base64!", encodeWorkspaceRoot([]) + "!"]) {
+      fixture.setRootSnapshot(brokenRoot);
+      for (const [name, args] of [["list_workspace_tree", {}], ["get_orphan_docs", {}], ["list_children", { docId: "parent" }]]) {
+        await assert.rejects(call(name, args), { code: "workspace_root_unavailable" });
+      }
+    }
+
+    fixture.setRootSnapshot(encodeWorkspaceRoot([{ id: "registered-child", title: "Registered" }]));
+    fixture.setDocumentSnapshot("unregistered-parent", encodeDocBlocks([
+      ["known", { flavour: "affine:embed-linked-doc", pageId: "registered-child" }],
+      ["unknown", { flavour: "affine:embed-linked-doc", pageId: "unregistered-child" }],
+    ]));
+    const linked = await call("list_children", { docId: "unregistered-parent" });
+    assert.equal(linked.count, 1);
+    assert.deepEqual(linked.children.map(({ docId, title }) => ({ docId, title })),
+      [{ docId: "registered-child", title: "Registered" }]);
+
+    fixture.requireExplicitMissing("absent-parent");
+    assert.deepEqual(await call("list_children", { docId: "absent-parent" }),
+      { docId: "absent-parent", count: 0, children: [] });
+    await assert.rejects(call("list_children", { docId: "unconfirmed-parent" }), { code: "workspace_hierarchy_incomplete" });
+    fixture.setDocumentSnapshot("unconfirmed-parent", "not-valid-base64!");
+    await assert.rejects(call("list_children", { docId: "unconfirmed-parent" }), { code: "workspace_hierarchy_incomplete" });
+  } finally { await fixture.close(); }
 }
 
 async function testWorkspaceTreeCyclesAndLimits() {
@@ -514,6 +558,52 @@ async function testMarkdownReplacementRejectsRootReferences() {
     }
     assert.equal(fixture.pushCount, 0);
   } finally { await fixture.close(); }
+}
+
+async function testAppendBlockOperationRejectsIncompleteSnapshot() {
+  if (!process.getuid) return;
+  const workspaceId = "workspace-ux";
+  const docId = "append-operation-document";
+  const fixture = await createRealtimeFixture({ workspaceId, rootSnapshot: encodeWorkspaceRoot([{ id: docId, title: "Page" }]) });
+  try {
+    const full = encodeDocBlocks([
+      ["page", { flavour: "affine:page", children: ["note"] }],
+      ["note", { flavour: "affine:note", children: [], parentId: "page" }],
+    ]);
+    const partial = new Y.Doc();
+    partial.getMap("fixture").set("base", true);
+    const vector = Y.encodeStateVector(partial);
+    partial.getMap("fixture").set("delta", true);
+    const missingDependency = Y.encodeStateAsUpdate(partial, vector);
+    partial.destroy();
+    fixture.setDocumentSnapshot(docId, Buffer.from(Y.mergeUpdates([Buffer.from(full, "base64"), missingDependency])).toString("base64"));
+
+    const operations = createOperationRegistry({ directory: testTempPath("append-operation"), scope: "append-test-caller" });
+    const tool = fixture.registry.tools.get("append_block");
+    const coordinated = coordinateTool("append_block", tool.definition.inputSchema, tool.handler, {
+      endpoint: "http://127.0.0.1/api/graphql", workspaceId,
+    });
+    const { handler } = operations.wrap("append_block", coordinated.inputSchema, coordinated.handler);
+    const args = { operationId: randomUUID(), workspaceId, docId, type: "paragraph", text: "Fixture append" };
+    const before = fixture.pushCount;
+    const rejected = await handler(args, {});
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.structuredContent.error, /incomplete Yjs snapshot/);
+    assert.equal(rejected.structuredContent.operation.state, "not_applied");
+    assert.equal((await operations.status(args.operationId)).state, "not_applied");
+    assert.equal(fixture.pushCount, before);
+
+    fixture.setDocumentSnapshot(docId, full);
+    const connections = fixture.connectionCount;
+    const duplicate = await handler(args, {});
+    assert.equal(duplicate.structuredContent.code, "operation_not_applied");
+    assert.equal(fixture.connectionCount, connections, "a rejected operation ID must not dispatch again");
+    const applied = await handler({ ...args, operationId: randomUUID() }, {});
+    assert.equal(applied.structuredContent.operation.state, "applied", applied.structuredContent.error);
+    assert.equal(applied.structuredContent.appended, true);
+  } finally {
+    await fixture.close();
+  }
 }
 
 async function testDocPropertyToolsRejectMissingDoc() {
@@ -1237,6 +1327,97 @@ async function testTagMutationSurvivesUnavailableDocumentSnapshot() {
   } finally { await fixture.close(); }
 }
 
+function encodeWorkspaceTags({ pages, options, corrupt }) {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, Buffer.from(encodeWorkspaceRoot(pages), "base64"));
+    const meta = doc.getMap("meta");
+    const properties = new Y.Map();
+    const tags = new Y.Map();
+    meta.set("properties", properties);
+    properties.set("tags", tags);
+    if (options) tags.set("options", Y.Array.from(options));
+    corrupt?.(meta, tags);
+    return Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+  } finally { doc.destroy(); }
+}
+
+async function testTagNormalizationUsesExactOptionIds() {
+  const rootSnapshot = encodeWorkspaceTags({
+    pages: [
+      { id: "legacy", title: "Legacy", tags: ["TAG-A", "Reviewed"] },
+      { id: "distinct", title: "Distinct", tags: ["TAG-B", "Current"] },
+    ],
+    options: [
+      { id: "tag-a", value: "Reviewed" },
+      { id: "tag-b", value: "Current" },
+      { id: "TAG-B", value: "Distinct option" },
+    ],
+  });
+  const fixture = await createRealtimeFixture({ rootSnapshot });
+  const call = async (name, input) => parseResult(await fixture.registry.tools.get(name).handler(input));
+  try {
+    const normalized = await call("add_tag_to_doc", { docId: "legacy", tag: "Reviewed" });
+    assert.equal(normalized.added, false);
+    assert.deepEqual(normalized.tags, ["Reviewed"]);
+    const duplicate = await call("add_tag_to_doc", { docId: "legacy", tag: "Reviewed" });
+    assert.deepEqual(duplicate.tags, ["Reviewed"]);
+    assert.equal(fixture.pushCount, 1);
+    const distinct = await call("add_tag_to_doc", { docId: "distinct", tag: "Current" });
+    assert.deepEqual(distinct.tags, ["Distinct option", "Current"]);
+    const persisted = new Y.Doc();
+    try {
+      Y.applyUpdate(persisted, Buffer.from(fixture.rootSnapshot, "base64"));
+      const pages = persisted.getMap("meta").get("pages");
+      assert.deepEqual(pages.get(0).get("tags").toArray(), ["tag-a"]);
+      assert.deepEqual(pages.get(1).get("tags").toArray(), ["TAG-B", "tag-b"]);
+    } finally { persisted.destroy(); }
+  } finally { await fixture.close(); }
+}
+
+async function testDeleteTagRequiresCompleteNativeReadback() {
+  const pages = [{ id: "doc-1", title: "Task", tags: ["tag-a"] }];
+  const options = [{ id: "tag-a", value: "Reviewed" }];
+  const rootSnapshot = encodeWorkspaceTags({ pages, options });
+  const fixture = await createRealtimeFixture({ rootSnapshot });
+  const remove = () => fixture.registry.tools.get("delete_tag").handler({ tag: "Reviewed" });
+  try {
+    const invalidReadbacks = [
+      emptyWorkspaceRoot(),
+      encodeWorkspaceTags({ pages: [] }),
+      encodeWorkspaceTags({ pages: [], options: [], corrupt: (meta) => meta.delete("pages") }),
+      encodeWorkspaceTags({ pages: [], options: [], corrupt: (meta) => meta.set("pages", []) }),
+      encodeWorkspaceTags({ pages: [], options: [], corrupt: (_meta, tags) => tags.set("options", []) }),
+      encodeWorkspaceTags({ pages: [], options: [{ id: "tag-a" }] }),
+      encodeWorkspaceTags({ pages: [], options: [], corrupt: (meta) => meta.get("pages").push([new Y.Map()]) }),
+      encodeWorkspaceTags({ pages, options: [], corrupt: (meta) => meta.get("pages").get(0).set("tags", {}) }),
+    ];
+    for (const invalid of invalidReadbacks) {
+      fixture.setRootSnapshot(rootSnapshot);
+      fixture.setPushSnapshotOverride(invalid);
+      await assert.rejects(remove(), { code: "workspace_tag_write_unconfirmed" });
+    }
+
+    fixture.setRootSnapshot(rootSnapshot);
+    fixture.setPushSnapshotOverride();
+    const deleted = parseResult(await remove());
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.affectedDocs, 1);
+    const persisted = new Y.Doc();
+    try {
+      Y.applyUpdate(persisted, Buffer.from(fixture.rootSnapshot, "base64"));
+      const meta = persisted.getMap("meta");
+      assert.deepEqual(meta.get("properties").get("tags").get("options").toArray(), []);
+      assert.deepEqual(meta.get("pages").get(0).get("tags").toArray(), []);
+    } finally { persisted.destroy(); }
+
+    fixture.setRootSnapshot(encodeWorkspaceTags({ pages: [], options }));
+    const empty = parseResult(await remove());
+    assert.equal(empty.deleted, true);
+    assert.equal(empty.affectedDocs, 0);
+  } finally { await fixture.close(); }
+}
+
 async function testWorkspaceBlueprintCommitsOneCompleteSubtree() {
   const fixture = await createRealtimeFixture();
   const create = fixture.registry.tools.get("create_workspace_blueprint").handler;
@@ -1525,9 +1706,11 @@ await testDatabaseNativeCreationCells();
 await testDatabaseRowCreators();
 await testMissingAndEmptyWorkspaceRoots();
 await testWorkspaceTreeCyclesAndLimits();
+await testHierarchyRequiresReadableInventoryAndParent();
 await testReadDocIterationAndParents();
 await testMoveDocWithDanglingLinks();
 await testMarkdownReplacementRejectsRootReferences();
+await testAppendBlockOperationRejectsIncompleteSnapshot();
 await testUpdateDocTitleRejectsMissingDoc();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
@@ -1539,6 +1722,8 @@ await testNativeJournalFailsClosed();
 await testNativeJournalWriteAcknowledgements();
 await testSearchContinuationAndBrowserUrls();
 await testTagMutationSurvivesUnavailableDocumentSnapshot();
+await testTagNormalizationUsesExactOptionIds();
+await testDeleteTagRequiresCompleteNativeReadback();
 await testWorkspaceBlueprintCommitsOneCompleteSubtree();
 await testCollectionRulesOnlyReadRequiredLegacyTitles();
 await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();

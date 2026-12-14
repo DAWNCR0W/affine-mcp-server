@@ -16,6 +16,7 @@ import {
 } from "../dist/tools/docs.js";
 import { registerNotificationTools } from "../dist/tools/notifications.js";
 import { registerWorkspaceTools } from "../dist/tools/workspaces.js";
+import { toolOutputSchemaFor } from "../dist/toolOutputSchemas.js";
 
 function parseToolResult(result) {
   if (result?.structuredContent) {
@@ -65,6 +66,7 @@ class FakeWorkspaceSocket {
     deleteMode = "void-success",
     pushMode = "success",
     staleWorkspaceReadsAfterPush = 0,
+    workspaceReadErrorsAfterPush = [],
     missingContentAck = null,
     contentReadTimeouts = 0,
   } = {}) {
@@ -75,6 +77,7 @@ class FakeWorkspaceSocket {
     this.deleteMode = deleteMode;
     this.pushMode = pushMode;
     this.staleWorkspaceReadsAfterPush = staleWorkspaceReadsAfterPush;
+    this.workspaceReadErrorsAfterPush = [...workspaceReadErrorsAfterPush];
     this.staleWorkspaceUpdate = null;
     this.missingContentAck = missingContentAck;
     this.contentReadTimeouts = contentReadTimeouts;
@@ -88,6 +91,10 @@ class FakeWorkspaceSocket {
     queueMicrotask(() => {
       if (event === "space:load-doc") {
         if (payload.docId === this.workspaceId) {
+          if (this.staleWorkspaceUpdate && this.workspaceReadErrorsAfterPush.length > 0) {
+            ack?.({ error: this.workspaceReadErrorsAfterPush.shift() });
+            return;
+          }
           if (this.staleWorkspaceReadsAfterPush > 0 && this.staleWorkspaceUpdate) {
             this.staleWorkspaceReadsAfterPush -= 1;
             ack?.({ data: { missing: this.staleWorkspaceUpdate, timestamp: 1 } });
@@ -451,6 +458,7 @@ async function testDocumentReceipts() {
     "doc_metadata_delete_failed",
   );
   assert.equal(ignoredResult.metadataRemoved, false);
+  assert.match(ignoredResult.error, /was still present/);
   assert.equal(ignoredMetadataUpdate.contentExists, true);
   assert.deepEqual(ignoredMetadataUpdate.pageIds(), ["doc-1"]);
   assert.equal(ignoredMetadataUpdate.events.some(entry => entry.event === "space:delete-doc"), false);
@@ -460,6 +468,43 @@ async function testDocumentReceipts() {
   assert.equal(staleWorkspaceResult.metadataRemoved, true);
   assert.equal(staleWorkspaceResult.contentAbsenceVerified, true);
   assert.equal(staleWorkspace.events.filter(entry => entry.event === "space:delete-doc").length, 1);
+
+  const transient = { name: "INTERNAL_SERVER_ERROR", message: "Too many concurrent writings" };
+  const counters = socket => [
+    socket.events.filter(({ event, payload }) => event === "space:load-doc" && payload.docId === socket.workspaceId).length,
+    socket.events.filter(({ event }) => event === "space:push-doc-update").length,
+    socket.events.filter(({ event }) => event === "space:delete-doc").length,
+  ];
+  for (const pages of [null, Y.Array.from([{ id: "doc-1" }]), Y.Array.from([new Y.Map()])]) {
+    const malformed = new FakeWorkspaceSocket();
+    malformed.workspaceDoc.getMap("meta").set("pages", pages);
+    await assert.rejects(deleteDocFromWorkspace(malformed, "workspace-1", "doc-1"), /invalid pages list/);
+    assert.deepEqual(counters(malformed), [1, 0, 0]);
+    assert.equal(malformed.contentExists, true);
+  }
+
+  const recoveredWorkspace = new FakeWorkspaceSocket({ workspaceReadErrorsAfterPush: [transient, transient] });
+  const recovered = parseToolResult(await deleteDocFromWorkspace(recoveredWorkspace, "workspace-1", "doc-1"));
+  assert.equal(recovered.metadataRemoved, true);
+  assert.equal(recovered.contentAbsenceVerified, true);
+  assert.deepEqual(counters(recoveredWorkspace), [4, 1, 1]);
+
+  for (const [readErrors, rootReads] of [
+    [Array(3).fill(transient), 4],
+    [[{ name: "FORBIDDEN", message: "Too many concurrent writings" }], 2],
+  ]) {
+    const unreadableWorkspace = new FakeWorkspaceSocket({ workspaceReadErrorsAfterPush: readErrors });
+    const unconfirmed = assertStableFailure(
+      await deleteDocFromWorkspace(unreadableWorkspace, "workspace-1", "doc-1"),
+      "doc_metadata_delete_failed",
+    );
+    assert.equal(unconfirmed.causeCode, "doc_metadata_delete_unconfirmed");
+    assert.equal(Object.hasOwn(unconfirmed, "metadataRemoved"), false);
+    assert.equal(toolOutputSchemaFor("delete_doc").safeParse(unconfirmed).success, true);
+    assert.deepEqual(counters(unreadableWorkspace), [rootReads, 1, 0]);
+    assert.equal(unreadableWorkspace.contentExists, true);
+    assert.deepEqual(unreadableWorkspace.pageIds(), []);
+  }
 
   const alreadyAbsentSocket = new FakeWorkspaceSocket({
     metadataExists: false,

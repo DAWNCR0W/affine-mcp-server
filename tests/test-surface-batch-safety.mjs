@@ -124,6 +124,26 @@ try {
   await stale("update_surface_elements", { expectedRevision: beforeUpdate, updates: [{ elementId: shapeA.elementId, x: 999 }] });
   assert.equal(JSON.parse(values.get(shapeA.elementId).get("xywh"))[0], 20);
 
+  // A malformed stored box must not become an initialization fallback on a partial edit.
+  const storedShape = values.get(shapeA.elementId);
+  const originalShapeBounds = storedShape.get("xywh");
+  storedShape.set("xywh", "[200,300,-100,50]");
+  await rejected("update_surface_element", { elementId: shapeA.elementId, width: 120 }, /stored canvas bounds are invalid/i);
+  await rejected("update_surface_elements", { updates: [
+    { elementId: shapeB.elementId, x: 999 }, { elementId: shapeA.elementId, width: 120 },
+  ] }, /stored canvas bounds are invalid/i);
+  await call("update_surface_element", { elementId: shapeA.elementId, x: 200, y: 300, width: 120, height: 50 });
+  assert.equal(storedShape.get("xywh"), "[200,300,120,50]", "all four fields can repair stored bounds");
+  storedShape.delete("xywh");
+  await call("update_surface_element", { elementId: shapeA.elementId, width: 120 });
+  assert.equal(storedShape.get("xywh"), "[0,0,120,100]", "an absent box still uses initialization defaults");
+  storedShape.set("xywh", originalShapeBounds);
+  const legacyBlock = blocks.get("existing-canvas-text");
+  const legacyBlockBounds = legacyBlock.get("prop:xywh");
+  legacyBlock.set("prop:xywh", "[200,300,-100,50]");
+  await rejected("update_edgeless_block", { blockId: "existing-canvas-text", width: 120 }, /stored canvas bounds are invalid/i);
+  legacyBlock.set("prop:xywh", legacyBlockBounds);
+
   // Invalid coordinates cannot persist a malformed xywh or part of a batch.
   const overflowNumber = JSON.parse("1e309");
   await rejected("add_surface_element", { type: "shape", width: 0 }, /width .*positive/);
@@ -314,6 +334,24 @@ try {
   assert.equal(values.get(previouslyUnlabeled).get("text").toString(), "new label");
   assert.equal(labelUpdate.changed.filter(field => field === "text").length, 1);
   assert.equal(values.get(previouslyUnlabeled).get("labelXYWH").length, 4);
+
+  // Moving a shape and the other endpoint in one batch translates a manual label
+  // by the full midpoint movement in either request order.
+  for (const reverse of [false, true]) {
+    const shape = await call("add_surface_element", { type: "shape", x: 0, y: 0, width: 100, height: 100 });
+    const attached = await call("add_surface_element", {
+      type: "connector", sourceId: shape.elementId, targetPosition: [250, 40], label: "Manual offset",
+    });
+    const connection = values.get(attached.elementId);
+    connection.set("labelXYWH", [125, 100, 50, 20]);
+    const updates = [
+      { elementId: shape.elementId, x: 100, y: 20 },
+      { elementId: attached.elementId, targetPosition: [350, 80] },
+    ];
+    const receipt = await call("update_surface_elements", { updates: reverse ? updates.reverse() : updates });
+    assert.equal(receipt.updates.find(update => update.elementId === attached.elementId).changed.includes("labelXYWH"), true);
+    assert.deepEqual(connection.get("labelXYWH"), [225, 130, 50, 20]);
+  }
 
   const labeled = await call("add_surface_element", { type: "connector", sourceId: shapeA.elementId,
     targetId: shapeB.elementId, label: "Manually positioned label" });

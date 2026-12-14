@@ -221,6 +221,10 @@ rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "h
 rejected(restricted, "append_block", { docId: "draft", type: "embed_html", html: "<p>Opaque HTML</p>" });
 rejected(restricted, "append_block", { docId: "draft", type: "image", sourceId: "unverified-blob" });
 restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://example.com/docs/guide" });
+rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "https://AFFINE.example.:443/workspace/beta/other" });
+const dotted = createAccessPolicy({ AFFINE_ALLOWED_WORKSPACES: "alpha" }, "alpha", "https://affine.example./");
+rejected(dotted, "append_block", { docId: "draft", type: "bookmark", url: "https://affine.example/workspace/beta/other" });
+restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://affine.example.:8443/workspace/beta/other" });
 restricted.assertAllowed("append_block", { docId: "draft", type: "bookmark", url: "https://other.example/workspace/beta/other" });
 restricted.assertAllowed("append_markdown", { docId: "draft", markdown: "[Other system](https://other.example/workspace/beta/other)" });
 rejected(restricted, "append_block", { docId: "draft", type: "bookmark", url: "https://affine.example/self-hosted/workspace/beta/other" });

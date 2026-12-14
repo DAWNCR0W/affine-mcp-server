@@ -5,13 +5,15 @@ import type { GraphQLClient } from "./graphqlClient.js";
 import { openWorkspaceBlob, uploadWorkspaceBlobBuffer } from "./tools/blobStorage.js";
 import { cancelResponseBody, readLimitedResponseBuffer } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
-import { normalizeBlockUrl } from "./urlSafety.js";
+import { normalizeBlobSourceId, normalizeBlockUrl } from "./urlSafety.js";
 
 export const MAX_BACKUP_BLOBS = 256;
 const MAX_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_BACKUP_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_BLOB_PHASE_MS = 90_000;
 const MAX_BLOB_REQUEST_MS = 25_000;
+// Bound storage lookups separately from the size of the current document.
+const MAX_SNAPSHOT_BLOB_READS = 256;
 const MIME_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const HEX_SHA256 = /^[a-f0-9]{64}$/;
 const BLOB_URI_PREFIX = "affine://blob/";
@@ -66,16 +68,32 @@ function keyFrom(value: unknown): string {
   return value;
 }
 
-export function backupBlobKeyFromUri(uri: string): string {
+function blobKeyFromUri(uri: string): string {
   try {
     const canonical = normalizeBlockUrl(uri.trim(), "bookmark");
     if (canonical.startsWith(BLOB_URI_PREFIX)) {
-      return keyFrom(decodeURIComponent(canonical.slice(BLOB_URI_PREFIX.length)));
+      return decodeURIComponent(canonical.slice(BLOB_URI_PREFIX.length));
     }
   } catch {
     // Reject invalid internal URL forms without exposing the original value.
   }
   return invalidBlob("Backup contains an invalid AFFiNE blob URI.");
+}
+
+export function backupBlobKeyFromUri(uri: string): string {
+  return keyFrom(blobKeyFromUri(uri));
+}
+
+function snapshotBlobKey(value: unknown): string {
+  if (typeof value === "string") {
+    try {
+      const key = normalizeBlobSourceId(value);
+      if (key) return key;
+    } catch {
+      // Use the snapshot-specific error below.
+    }
+  }
+  throw new ToolFailure("This document has an invalid attachment key.", "document_snapshot_unsupported");
 }
 
 function recordValue(record: unknown, key: string): unknown {
@@ -133,17 +151,16 @@ function collectDatabaseBlobs(
   }
 }
 
-/** Collect references only from an already validated native AFFiNE document. */
-export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
+function collectNativeBlobKeys(doc: Y.Doc, mode: "backup" | "snapshot"): string[] {
   const keys = new Set<string>();
   let valuesRemaining = 100_000;
   function add(value: unknown) {
-    keys.add(keyFrom(value));
-    if (keys.size > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
+    keys.add(mode === "backup" ? keyFrom(value) : snapshotBlobKey(value));
+    if (mode === "backup" && keys.size > MAX_BACKUP_BLOBS) invalidBlob("Backup exceeds the supported blob count.");
   }
   function inspectLink(value: unknown) {
     if (typeof value === "string" && /^affine:\/\/blob(?:[/.]|$)/i.test(value.trim())) {
-      add(backupBlobKeyFromUri(value));
+      add(blobKeyFromUri(value));
     }
   }
   function inspect(value: unknown, depth: number, field?: string): void {
@@ -179,6 +196,11 @@ export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
     inspect(block, 0);
   }
   return [...keys].sort();
+}
+
+/** Collect portable archive references from an already validated AFFiNE document. */
+export function collectNativeBackupBlobKeys(doc: Y.Doc): string[] {
+  return collectNativeBlobKeys(doc, "backup");
 }
 
 function blobBudget(value: number): number {
@@ -336,13 +358,20 @@ function requiresDocument(error: unknown): boolean {
 export async function assertRevertBlobsAvailable(
   gql: GraphQLClient, workspaceId: string, docId: string, source: Y.Doc, current: Y.Doc,
 ): Promise<void> {
-  const wanted = collectNativeBackupBlobKeys(source);
+  const wanted = collectNativeBlobKeys(source, "snapshot");
   if (!wanted.length) return;
-  const currentKeys = new Set(collectNativeBackupBlobKeys(current));
+  const currentKeys = new Set(collectNativeBlobKeys(current, "snapshot"));
+  const introduced = wanted.filter(key => !currentKeys.has(key));
+  if (introduced.length > MAX_SNAPSHOT_BLOB_READS) {
+    throw new ToolFailure(
+      `This snapshot would reintroduce more than ${MAX_SNAPSHOT_BLOB_READS} attachments that require verification.`,
+      "document_snapshot_blob_verification_limit",
+    );
+  }
   const signal = AbortSignal.timeout(MAX_BLOB_REQUEST_MS);
-  for (const key of wanted) {
-    if (currentKeys.has(key)) continue;
+  for (const key of introduced) {
     try {
+      if (key === "." || key === "..") throw new Error("Invalid blob storage path.");
       const response = await openWorkspaceBlob(gql, workspaceId, key, docId, signal, true);
       try {
         if (response.status === 200) continue;

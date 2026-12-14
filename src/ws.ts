@@ -744,7 +744,7 @@ async function workspacePageHasUpdatedDate(
 }
 
 /** Keep permanent acknowledgement identities authoritative over message fallbacks. */
-function isTransientWorkspaceMetadataError(error: unknown): boolean {
+export function isTransientWorkspaceMetadataError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   let transientIdentity = false;
   for (const identity of [error.name, (error as { code?: unknown }).code]) {

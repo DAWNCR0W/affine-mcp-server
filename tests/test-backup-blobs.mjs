@@ -209,6 +209,48 @@ test("snapshot revert checks newly reintroduced blob references without attempti
   }
 });
 
+test("snapshot blob checks preserve opaque keys and ignore archive limits for current references", async t => {
+  const { gql, requests, stored } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  const opaque = "Folder/My image (1).png";
+  try {
+    block(source, "attachment", "affine:attachment").set("prop:sourceId", opaque);
+    block(current, "attachment", "affine:attachment").set("prop:sourceId", opaque);
+    for (let index = 1; index <= 256; index++) {
+      block(current, `image-${index}`, "affine:image").set("prop:sourceId", `file-${index}.bin`);
+    }
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.deepEqual(requests, []);
+    assert.throws(() => collectNativeBackupBlobKeys(source), { code: "invalid_backup_blob" });
+    current.getMap("blocks").delete("attachment");
+    stored.set(`source/${opaque}`, bytes);
+    await assertRevertBlobsAvailable(gql, "source", "source-doc", source, current);
+    assert.ok(requests.some(({ url }) => decodeURIComponent(url.pathname).endsWith(`/${opaque}`)));
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
+test("snapshot reference verification bounds only newly reintroduced attachment reads", async t => {
+  const { gql, requests } = await fixture(t, { scoped: true });
+  const source = new Y.Doc();
+  const current = new Y.Doc();
+  try {
+    for (let index = 0; index <= 256; index++) {
+      block(source, `image-${index}`, "affine:image").set("prop:sourceId", `file-${index}.bin`);
+    }
+    await assert.rejects(assertRevertBlobsAvailable(gql, "source", "source-doc", source, current), {
+      code: "document_snapshot_blob_verification_limit",
+    });
+    assert.deepEqual(requests, []);
+  } finally {
+    source.destroy();
+    current.destroy();
+  }
+});
+
 test("source-scoped backup uses source and restored document IDs and reports pending verification", async t => {
   const { gql, requests, sourceDocIds } = await fixture(t, { scoped: true });
   const backup = await captureBackupBlobs(gql, "source", [sourceKey], bytes.length, new Map([[sourceKey, ["wrong-doc", "source-doc"]]]));

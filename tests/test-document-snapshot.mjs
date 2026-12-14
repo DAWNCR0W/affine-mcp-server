@@ -122,3 +122,29 @@ test("snapshot capture rejects dangling or cyclic trees and multiply placed chil
     }
   }
 });
+
+test("a valid page edit beyond 64 parent-child edges can still be reverted", () => {
+  const doc = new Y.Doc();
+  const blocks = doc.getMap("blocks");
+  blocks.set("page", makeBlock("page", "affine:page"));
+  let parent = blocks.get("page");
+  const append = id => {
+    const child = makeBlock(id, "affine:paragraph");
+    parent.set("sys:children", Y.Array.from([id]));
+    blocks.set(id, child);
+    parent = child;
+  };
+  for (let index = 1; index <= 64; index++) append(`node-${index}`);
+  const source = loadSnapshotDocument(Y.encodeStateAsUpdate(doc));
+  append("node-65");
+  const current = loadSnapshotDocument(Y.encodeStateAsUpdate(doc));
+  try {
+    const delta = stageNativeSnapshotRevert(current, source);
+    assert.ok(delta);
+    Y.applyUpdate(doc, delta);
+    assert.equal(blocks.has("node-65"), false);
+    assertNativeSnapshotContent(doc, source);
+  } finally {
+    for (const instance of [doc, source, current]) instance.destroy();
+  }
+});

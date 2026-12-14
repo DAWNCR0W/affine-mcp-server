@@ -83,6 +83,14 @@ async function rejectedWithoutWrite(name, args, pattern) {
   assert.equal(pushes, before, "invalid requests must not write content or metadata");
 }
 try {
+  // Older or corrupt snapshots can contain a plain array. Never replace
+  // its existing page children with a new note or surface.
+  const rootBlock = blocks.get("page");
+  rootBlock.set("sys:children", ["note"]);
+  await rejectedWithoutWrite("append_block", { type: "paragraph", text: "no replace" }, /malformed sys:children/);
+  await rejectedWithoutWrite("append_block", { type: "frame", text: "no replace" }, /malformed sys:children/);
+  assert.deepEqual(rootBlock.get("sys:children"), ["note"]);
+  rootBlock.set("sys:children", Y.Array.from(["note"]));
   const map = await call("create_mindmap", { text: "Root" });
   const child = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: map.rootId, text: "Child" });
   const grandchild = await call("add_mindmap_node", { mindmapId: map.mindmapId, parentId: child.nodeId, text: "Grandchild" });

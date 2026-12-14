@@ -14,6 +14,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import { GraphQLClient } from "../graphqlClient.js";
 import { receipt, text, toolError, ToolFailure } from "../util/mcp.js";
+import { markWriteNotApplied } from "../util/writeOutcome.js";
 import {
   type DocumentMoveOutcome,
   type DocumentCreationErrorInput,
@@ -48,6 +49,7 @@ import {
   assertSyncWritable,
   wsUrlFromGraphQLEndpoint,
   connectWorkspaceSocket,
+  isTransientWorkspaceMetadataError,
   joinWorkspace,
   loadDoc,
   pushDocUpdate,
@@ -1017,11 +1019,11 @@ export async function deleteDocFromWorkspace(
     throw new Error(`Workspace metadata document ${workspaceId} has an incomplete snapshot.`);
   }
   const pages = workspaceDoc.getMap("meta").get("pages");
-  if (pages != null && !(pages instanceof Y.Array)) {
+  if (!validPageInventory(pages)) {
     throw new Error(`Workspace metadata document ${workspaceId} has an invalid pages list.`);
   }
   const metadataIndexes: number[] = [];
-  pages?.forEach((page, index) => {
+  pages.forEach((page, index) => {
     if (page instanceof Y.Map && page.get("id") === docId) {
       metadataIndexes.push(index);
     }
@@ -1067,9 +1069,11 @@ export async function deleteDocFromWorkspace(
       await pushDocUpdate(socket, workspaceId, workspaceId, Buffer.from(workspaceDelta).toString("base64"));
       metadataRemoved = await verifyWorkspacePageRemoved(socket, workspaceId, docId);
       if (!metadataRemoved) {
-        throw new Error(`AFFiNE did not confirm removal of the workspace metadata for document ${docId}.`);
+        throw new Error(`Workspace metadata for document ${docId} was still present after the removal request.`);
       }
     } catch (error) {
+      const metadataUnconfirmed = error instanceof ToolFailure &&
+        ["doc_metadata_delete_unconfirmed", "write_ack_uncertain"].includes(error.code);
       return toolError(error, {
         code: "doc_metadata_delete_failed",
         data: {
@@ -1080,7 +1084,7 @@ export async function deleteDocFromWorkspace(
           deleted: false,
           alreadyAbsent: false,
           metadataExisted: true,
-          metadataRemoved: false,
+          ...(!metadataUnconfirmed ? { metadataRemoved: false } : {}),
           contentExisted,
           contentDeleted: false,
           contentDeleteAcknowledged: false,
@@ -1174,6 +1178,19 @@ export function isRetryableTrashStateError(error: unknown): boolean {
   );
 }
 
+// Treat an explicit empty list as authoritative. A damaged or incomplete
+// inventory cannot establish absence for a destructive write or orphan scan.
+function validPageInventory(value: unknown, requireUnique = false): value is Y.Array<Y.Map<unknown>> {
+  if (!(value instanceof Y.Array)) return false;
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const id = entry instanceof Y.Map ? entry.get("id") : undefined;
+    if (typeof id !== "string" || !id.trim() || (requireUnique && ids.has(id))) return false;
+    if (requireUnique) ids.add(id);
+  }
+  return true;
+}
+
 function workspacePageById(workspaceDoc: Y.Doc, docId: string): Y.Map<any> | null {
   const pages = workspaceDoc.getMap("meta").get("pages");
   if (!(pages instanceof Y.Array)) return null;
@@ -1198,18 +1215,30 @@ async function loadWorkspaceMetadataDoc(socket: WorkspaceSocket, workspaceId: st
 
 const TRASH_READBACK_ATTEMPTS = 10;
 const TRASH_READBACK_DELAY_MS = 200;
+const DELETE_METADATA_READBACK_ATTEMPTS = 3;
 
 async function verifyWorkspacePageRemoved(
   socket: WorkspaceSocket,
   workspaceId: string,
   docId: string,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  const unconfirmed = () => new ToolFailure(
+    `The workspace metadata removal for document ${docId} could not be verified.`,
+    "doc_metadata_delete_unconfirmed",
+    "Check workspace metadata and document content in AFFiNE before requesting deletion again.",
+  );
+  for (let attempt = 0; attempt < DELETE_METADATA_READBACK_ATTEMPTS; attempt += 1) {
     if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TRASH_READBACK_DELAY_MS));
-    const root = await loadWorkspaceMetadataDoc(socket, workspaceId);
+    let root: Y.Doc;
+    try {
+      root = await loadWorkspaceMetadataDoc(socket, workspaceId);
+    } catch (error) {
+      if (attempt + 1 < DELETE_METADATA_READBACK_ATTEMPTS && isTransientWorkspaceMetadataError(error)) continue;
+      throw unconfirmed();
+    }
     try {
       const pages = root.getMap("meta").get("pages");
-      if (root.store.pendingStructs || root.store.pendingDs || !(pages instanceof Y.Array)) return false;
+      if (root.store.pendingStructs || root.store.pendingDs || !validPageInventory(pages)) throw unconfirmed();
       if (!workspacePageById(root, docId)) return true;
     } finally {
       root.destroy();
@@ -1993,7 +2022,8 @@ export function registerDocTools(
   function syncTagArrayToOption(
     tags: Y.Array<string>,
     requestedTag: string,
-    option: WorkspaceTagOption
+    option: WorkspaceTagOption,
+    optionsById: ReadonlyMap<string, WorkspaceTagOption>,
   ): {
     existed: boolean;
     changed: boolean;
@@ -2010,13 +2040,15 @@ export function registerDocTools(
       if (typeof entry !== "string") {
         return;
       }
+      // A stored ID that names a different option takes priority over alias matching.
+      if (entry !== option.id && optionsById.has(entry)) return;
       const current = entry.toLocaleLowerCase();
       const matched = current === optionId || current === optionValue || current === requested;
       if (!matched) {
         return;
       }
       existed = true;
-      if (current === optionId) {
+      if (entry === option.id) {
         if (hasCanonicalId) {
           removeIndexes.push(index);
         } else {
@@ -2038,6 +2070,26 @@ export function registerDocTools(
   function hasTag(tagValues: string[], tag: string, ignoreCase: boolean): boolean {
     const normalizedTag = ignoreCase ? tag.toLocaleLowerCase() : tag;
     return tagValues.some((entry) => (ignoreCase ? entry.toLocaleLowerCase() : entry) === normalizedTag);
+  }
+
+  /** Only authoritative native arrays can prove that a tag and its references are absent. */
+  function confirmsDeletedTag(meta: Y.Map<any>, tagId: string): boolean {
+    const options = getWorkspaceTagOptionsArray(meta);
+    const pages = meta.get("pages");
+    if (!options || !(pages instanceof Y.Array)) return false;
+    if (!options.toArray().every(raw => {
+      const option = parseWorkspaceTagOption(raw);
+      return option !== null && option.id !== tagId;
+    })) return false;
+    return pages.toArray().every((raw: unknown) => {
+      if (!(raw instanceof Y.Map)) return false;
+      const pageId = raw.get("id");
+      if (typeof pageId !== "string" || !pageId.trim()) return false;
+      const tags = raw.get("tags");
+      return tags == null || (tags instanceof Y.Array && tags.toArray().every(
+        (entry: unknown) => typeof entry === "string" && entry !== tagId,
+      ));
+    });
   }
 
   type WorkspacePageEntry = {
@@ -2114,7 +2166,8 @@ export function registerDocTools(
     if (!page) throw new Error("Document page block was not found.");
     // BlockSuite defines the main note as the first page-visible child note.
     // The deprecated hidden flag stores the same distinction on older notes.
-    const existingNoteId = childIdsFrom(page.get("sys:children")).find(id => {
+    const pageChildren = ensureChildrenArray(page);
+    const existingNoteId = childIdsFrom(pageChildren).find(id => {
       const note = findBlockById(blocks, id);
       const displayMode = note?.get("prop:displayMode");
       return note?.get("sys:flavour") === "affine:note" &&
@@ -2147,11 +2200,6 @@ export function registerDocTools(
     blocks.set(paragraphId, paragraph);
     noteChildren.push([paragraphId]);
 
-    let pageChildren = page.get("sys:children") as Y.Array<string> | undefined;
-    if (!(pageChildren instanceof Y.Array)) {
-      pageChildren = new Y.Array<string>();
-      page.set("sys:children", pageChildren);
-    }
     pageChildren.push([noteId]);
     return noteId;
   }
@@ -2186,12 +2234,7 @@ export function registerDocTools(
     blocks.set(surfaceId, surface);
 
     const page = blocks.get(pageId) as Y.Map<any>;
-    let pageChildren = page.get("sys:children") as Y.Array<string> | undefined;
-    if (!(pageChildren instanceof Y.Array)) {
-      pageChildren = new Y.Array<string>();
-      page.set("sys:children", pageChildren);
-    }
-    pageChildren.push([surfaceId]);
+    ensureChildrenArray(page).push([surfaceId]);
     return surfaceId;
   }
 
@@ -3728,7 +3771,11 @@ export function registerDocTools(
     }
   }
 
-  async function appendBlockInternal(parsed: AppendBlockInput, markdown?: string) {
+  async function appendBlockInternal(
+    parsed: AppendBlockInput,
+    markdown?: string,
+    { standalone = false } = {},
+  ) {
     const normalized = normalizeAppendBlockInput(parsed);
     const workspaceId = normalized.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
@@ -3748,7 +3795,14 @@ export function registerDocTools(
       }
       Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
 
-      const pendingUpdate = captureDocUpdate(doc);
+      let pendingUpdate: DocUpdateCapture;
+      try {
+        pendingUpdate = captureDocUpdate(doc);
+      } catch (error) {
+        // Composite callers may already have written to another document.
+        if (standalone && error instanceof Error) markWriteNotApplied(error);
+        throw error;
+      }
       const blocks = doc.getMap("blocks") as Y.Map<any>;
       resolveEdgelessLayoutHints(blocks, normalized);
       const context = resolveInsertContext(blocks, normalized);
@@ -6595,8 +6649,9 @@ export function registerDocTools(
       }
 
       const { option, created: optionCreated } = ensureWorkspaceTagOption(wsMeta, tag);
+      const { byId } = getWorkspaceTagOptionMaps(wsMeta);
       const pageTags = ensureTagArray(page.entry);
-      const pageSync = syncTagArrayToOption(pageTags, tag, option);
+      const pageSync = syncTagArrayToOption(pageTags, tag, option, byId);
       const wsChanged = optionCreated || pageSync.changed;
       if (wsChanged) {
         await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed => {
@@ -6605,8 +6660,6 @@ export function registerDocTools(
             && getStringArray(currentPage?.tagsArray ?? null).includes(option.id);
         });
       }
-
-      const { byId } = getWorkspaceTagOptionMaps(wsMeta);
 
       return text({
         workspaceId,
@@ -6767,8 +6820,7 @@ export function registerDocTools(
 
       if (optionRemoved || affectedDocIds.length > 0) {
         await writeVerifiedTagUpdate(socket, workspaceId, workspaceUpdate, observed =>
-          !getWorkspaceTagOptionMaps(observed).byId.has(option.id)
-          && getWorkspacePageEntries(observed).every(page => !getStringArray(page.tagsArray).includes(option.id)));
+          confirmsDeletedTag(observed, option.id));
       }
 
       // Step 3: workspace page metadata is the canonical document tag state.
@@ -7818,7 +7870,7 @@ export function registerDocTools(
     // sit next to a stale one-paragraph echo.
     const shouldApplyMarkdown = parsed.type.trim().toLowerCase() === "note" && !!parsed.markdown;
     const coreParsed = shouldApplyMarkdown ? { ...parsed, text: undefined } : parsed;
-    const result = await appendBlockInternal(coreParsed, shouldApplyMarkdown ? parsed.markdown : undefined);
+    const result = await appendBlockInternal(coreParsed, shouldApplyMarkdown ? parsed.markdown : undefined, { standalone: true });
 
     return receipt("doc.append_block", {
       workspaceId: parsed.workspaceId || defaults.workspaceId || null,
@@ -8550,8 +8602,19 @@ export function registerDocTools(
     const root = lifecycle && snapshot.notFound ? undefined : requireWorkspaceRootSnapshot(workspaceId, snapshot);
     const workspaceDoc = new Y.Doc();
     try {
-      if (root !== undefined) Y.applyUpdate(workspaceDoc, Buffer.from(root, "base64"));
-      const meta = workspaceDoc.getMap("meta");
+      let meta: Y.Map<any>;
+      try {
+        if (root !== undefined) {
+          const update = Buffer.from(root, "base64");
+          if (update.toString("base64") !== root) throw new Error("Invalid workspace snapshot");
+          Y.applyUpdate(workspaceDoc, update);
+          if (workspaceDoc.store.pendingStructs || workspaceDoc.store.pendingDs) throw new Error("Incomplete workspace snapshot");
+        }
+        meta = workspaceDoc.getMap("meta");
+        if (!lifecycle && !validPageInventory(meta.get("pages"), true)) throw new Error("Invalid workspace page inventory");
+      } catch {
+        throw new ToolFailure("AFFiNE did not return a complete workspace page inventory.", "workspace_root_unavailable");
+      }
       const pages = lifecycle ? await readLifecycleDiscoveryPages(socket, workspaceId, meta) : getWorkspacePageEntries(meta);
       return new Map(pages.map(({ id, title, inTrash }) => [id, { id, title, inTrash }]));
     } finally {
@@ -8561,15 +8624,20 @@ export function registerDocTools(
 
   async function readHierarchyContent(socket: WorkspaceSocket, workspaceId: string, docId: string) {
     const snapshot = await loadDoc(socket, workspaceId, docId);
-    if (typeof snapshot.missing !== "string") return null;
+    if (snapshot.notFound === true) return { state: "absent" as const };
+    if (typeof snapshot.missing !== "string") return { state: "unconfirmed" as const };
     const doc = new Y.Doc();
     try {
-      Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
-      if (doc.store.pendingStructs || doc.store.pendingDs) return null;
+      const update = Buffer.from(snapshot.missing, "base64");
+      if (update.toString("base64") !== snapshot.missing) return { state: "unconfirmed" as const };
+      Y.applyUpdate(doc, update);
+      if (doc.store.pendingStructs || doc.store.pendingDs) return { state: "unconfirmed" as const };
       const blocks = doc.getMap("blocks");
       const pageId = findBlockIdByFlavour(blocks, "affine:page");
       const title = pageId ? asBlockText(findBlockById(blocks, pageId)?.get("prop:title")) || null : null;
-      return { title, children: [...new Set(collectLinkedChildIds(blocks))].filter(id => id !== docId) };
+      return { state: "readable" as const, title, children: [...new Set(collectLinkedChildIds(blocks))].filter(id => id !== docId) };
+    } catch {
+      return { state: "unconfirmed" as const };
     } finally {
       doc.destroy();
     }
@@ -8592,7 +8660,7 @@ export function registerDocTools(
         ]);
         if (results === null) break;
         results.forEach((result, index) => {
-          if (result.status !== "fulfilled" || result.value === null) return;
+          if (result.status !== "fulfilled" || result.value.state !== "readable") return;
           const page = pages.get(batch[index])!;
           page.title ??= result.value.title;
           const children = result.value.children.filter(id => pages.has(id));
@@ -8724,13 +8792,18 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const pages = await readHierarchyPages(socket, workspaceId);
-      if (!pages.has(parsed.docId)) return text({ docId: parsed.docId, count: 0, children: [] });
+      const lifecycle = usesWorkspaceLifecycle(socket);
+      const empty = () => text({ docId: parsed.docId, count: 0, children: [] });
+      // Legacy metadata can fail to register a successfully persisted parent.
+      // The readable parent supplies the links and the inventory limits children.
+      if (lifecycle && !pages.has(parsed.docId)) return empty();
       const parent = await readHierarchyContent(socket, workspaceId, parsed.docId);
-      if (!parent) {
+      if (parent.state === "absent") return empty();
+      if (parent.state === "unconfirmed") {
         throw new ToolFailure("The parent document could not be read completely.", "workspace_hierarchy_incomplete");
       }
       const ids = parent.children.filter(id => pages.has(id));
-      const titles = usesWorkspaceLifecycle(socket) ? await readLifecycleTitles(socket, workspaceId, ids, true) : new Map();
+      const titles = lifecycle ? await readLifecycleTitles(socket, workspaceId, ids, true) : new Map();
       const children = ids.map(id => ({
         docId: id, title: titles.get(id) ?? pages.get(id)?.title ?? null,
         url: `${affineBaseUrl(endpoint, gql.baseUrl)}/workspace/${workspaceId}/${id}`, inTrash: pages.get(id)!.inTrash,
@@ -11803,6 +11876,18 @@ export function registerDocTools(
     }
   }
 
+  function canvasBoundsBeforeEdit(
+    element: Y.Map<any>, field: string, geometry: Pick<SurfaceElementFields, "x" | "y" | "width" | "height">,
+    fallback: NonNullable<ReturnType<typeof parseXywhString>>,
+  ) {
+    const bounds = parseXywhString(element.get(field));
+    if (bounds) return bounds;
+    if (element.has(field) && [geometry.x, geometry.y, geometry.width, geometry.height].some(value => value === undefined)) {
+      throw new RangeError("Stored canvas bounds are invalid. Provide x, y, width and height to replace them.");
+    }
+    return fallback;
+  }
+
   function assertNativeSurfaceStyle(type: unknown, style: SurfaceElementFields): void {
     if ((type === "shape" || type === "text") && style.fontSize !== undefined &&
         (!Number.isFinite(style.fontSize) || style.fontSize <= 0)) {
@@ -11879,7 +11964,7 @@ export function registerDocTools(
 
   function refreshConnectorLabel(
     values: Y.Map<any>, blocks: Y.Map<any>, element: Y.Map<any>,
-    previous: { source: SurfaceConnectorEndpoint; target: SurfaceConnectorEndpoint }, editedText: boolean,
+    before: ReturnType<typeof connectorLabelMidpoint>, editedText: boolean,
   ): boolean {
     const label = asBlockText(element.get("text"));
     const stored = element.get("labelXYWH");
@@ -11888,7 +11973,6 @@ export function registerDocTools(
       element.delete("labelXYWH");
       return true;
     }
-    const before = connectorLabelMidpoint(values, blocks, previous.source, previous.target);
     const after = connectorLabelMidpoint(values, blocks,
       readConnectorEndpoint(element.get("source")), readConnectorEndpoint(element.get("target")));
     const prior = Array.isArray(stored) && stored.length === 4 && stored.every(Number.isFinite) && stored[2] > 0 && stored[3] > 0
@@ -12029,12 +12113,7 @@ export function registerDocTools(
     if (geomProvided) {
       if (elementType === "shape" || elementType === "text") {
         assertCanvasGeometry(params);
-        const current = parseXywhString(el.get("xywh")) ?? {
-          x: 0,
-          y: 0,
-          width: 100,
-          height: 100,
-        };
+        const current = canvasBoundsBeforeEdit(el, "xywh", params, { x: 0, y: 0, width: 100, height: 100 });
         const nx = params.x ?? current.x;
         const ny = params.y ?? current.y;
         const nw = params.width ?? current.width;
@@ -12119,9 +12198,6 @@ export function registerDocTools(
       }
     }
 
-    const editedLabel = params.label !== undefined || params.text !== undefined;
-    if (elementType === "connector" && (sourceChanged || targetChanged || editedLabel) &&
-        refreshConnectorLabel(valueMap, blocks, el, previousEndpoints, editedLabel)) changed.push("labelXYWH");
     return { elementId: params.elementId, type: typeof elementType === "string" ? elementType : null, changed, ignored };
   }
 
@@ -12180,7 +12256,36 @@ export function registerDocTools(
     missingSurfaceMessage?: string,
   ) =>
     editSurface(params, false, (ctx, blocks) => {
+      // Resolve original endpoint positions before any item moves a shape or
+      // edits a connector. Use the completed batch for the new midpoint.
+      const labels = new Map<string, {
+        element: Y.Map<any>;
+        midpoint: ReturnType<typeof connectorLabelMidpoint>;
+        editedText: boolean;
+        lastEdit: number;
+      }>();
+      for (const [index, update] of params.updates.entries()) {
+        const editedText = update.label !== undefined || update.text !== undefined;
+        if (!editedText && [update.sourceId, update.sourcePosition, update.targetId, update.targetPosition]
+          .every(value => value === undefined)) continue;
+        const previous = labels.get(update.elementId);
+        if (previous) {
+          previous.editedText ||= editedText;
+          previous.lastEdit = index;
+          continue;
+        }
+        const element = ctx.value.get(update.elementId);
+        if (!(element instanceof Y.Map) || element.get("type") !== "connector") continue;
+        const midpoint = connectorLabelMidpoint(ctx.value, blocks,
+          readConnectorEndpoint(element.get("source")), readConnectorEndpoint(element.get("target")));
+        labels.set(update.elementId, { element, midpoint, editedText, lastEdit: index });
+      }
       const updates = params.updates.map(update => updateSurfaceElementIn(ctx.value, blocks, update));
+      for (const { element, midpoint, editedText, lastEdit } of labels.values()) {
+        if (refreshConnectorLabel(ctx.value, blocks, element, midpoint, editedText)) {
+          updates[lastEdit].changed.push("labelXYWH");
+        }
+      }
       const changed = updates.filter(update => update.changed.length > 0).length;
       return { changed: changed > 0, result: { updated: changed, updates } };
     }, missingSurfaceMessage);
@@ -12446,7 +12551,7 @@ export function registerDocTools(
 
       if (params.x !== undefined || params.y !== undefined || params.width !== undefined || params.height !== undefined) {
         assertCanvasGeometry(params);
-        const prev = parseXywhString(block.get("prop:xywh")) ?? { x: 0, y: 0, width: 0, height: 0 };
+        const prev = canvasBoundsBeforeEdit(block, "prop:xywh", params, { x: 0, y: 0, width: 0, height: 0 });
         if (flavour === "affine:image") {
           // A page image can store its size in prop:width/height while xywh is
           // still zero or stale, so omitted dimensions fall back to the stored

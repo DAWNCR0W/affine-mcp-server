@@ -138,13 +138,12 @@ function assertNativeBlockGraph(blocks: Y.Map<unknown>): void {
 
   // Disconnected blocks are possible in existing pages. Every component must
   // still have a root; otherwise a snapshot could restore a child cycle.
-  const pending = [...childrenById.keys()].filter(id => !owned.has(id)).map(id => ({ id, depth: 0 }));
+  const pending = [...childrenById.keys()].filter(id => !owned.has(id));
   let visited = 0;
   while (pending.length) {
-    const { id, depth } = pending.pop()!;
-    if (depth > MAX_STRUCTURE_DEPTH) throw unsupported();
+    const id = pending.pop()!;
     visited++;
-    for (const child of childrenById.get(id)!) pending.push({ id: child, depth: depth + 1 });
+    for (const child of childrenById.get(id)!) pending.push(child);
   }
   if (visited !== childrenById.size) throw unsupported();
 }
