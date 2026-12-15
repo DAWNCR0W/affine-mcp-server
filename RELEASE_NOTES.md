@@ -24,7 +24,9 @@
 
 ### Upgrade from 3.19.0
 
-- Run `npm install -g affine-mcp-server@3.20.0` or pull `ghcr.io/dawncr0w/affine-mcp-server:3.20.0`. Restart the MCP server and run `affine-mcp doctor`. Node.js 20.18.1 remains the minimum.
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.20.0`, restart the MCP server, then run `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.20.0`. Stop the old container. Rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.20.0/README.md#docker-and-http) from that image with the same environment, port mappings and mounted volumes. Restarting the old container keeps its original image.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.20.0`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
 - The 146 tool names and default protocol are unchanged. Unpaged reads keep their existing response format. An unpaged CSV export still rejects more than 200 rows to prevent silent truncation.
 
 ## Version 3.19.0 (2026-12-14)
