@@ -10,6 +10,11 @@ assert.deepEqual(parseDatabaseCsv("a,b\n1,"), [["a", "b"], ["1", ""]]);
 for (const invalid of ['a,"unclosed', '"a" trailing', 'bare"quote']) assert.throws(() => parseDatabaseCsv(invalid));
 assert.throws(() => parseDatabaseCsv("a\n" + "a".repeat(32 * 1024 + 1)), /32 KiB/);
 assert.throws(() => parseDatabaseCsv("a\n" + "a\n".repeat(201)), /200/);
+function* oversizedExport() {
+  for (let index = 0; index < 64; index++) yield ["x".repeat(32768)];
+  assert.fail("The export must stop reading rows at the byte limit.");
+}
+assert.throws(() => formatDatabaseCsv(oversizedExport()), /2 MiB/);
 const spreadsheetFields = ["=1+1", "\t=1+1", "'literal", "일반", -12];
 const protectedFields = parseDatabaseCsv(formatDatabaseCsv([spreadsheetFields]))[0];
 assert.deepEqual(protectedFields, ["'=1+1", "'\t=1+1", "''literal", "일반", "-12"]);

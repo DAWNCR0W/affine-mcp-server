@@ -299,6 +299,14 @@ function createToolOutputSchema(name: string) {
   }
   if (name === "read_doc") successShape.totalBlockCount = z.number().int().nonnegative();
   if (name === "export_doc_markdown") successShape.truncated = z.boolean().optional();
+  if (name === "read_database_cells" || name === "export_database_csv") {
+    successShape.offset = z.number().int().nonnegative().optional();
+    successShape.limit = z.number().int().positive().optional();
+    successShape.totalCount = z.number().int().nonnegative().optional();
+    successShape.hasMore = z.boolean().optional();
+    successShape.nextOffset = z.number().int().nonnegative().nullable().optional();
+    successShape.pageRevision = z.string().regex(/^[a-f0-9]{64}$/).optional();
+  }
   if (name === "get_operation_status") successShape.state = operationState;
   if (OPERATION_TOOLS.has(name)) successShape.operation = operationReceipt;
   const shape: Record<string, ZodType> = Object.fromEntries(

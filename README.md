@@ -164,6 +164,7 @@ If your server restricts access to specific documents, supply permitted
 | Workflow | Start here |
 | --- | --- |
 | Edit a page | Find the block with `find_blocks`, [preview a patch](docs/markdown-patch.md) and pass its `revision` as `expectedRevision` to `patch_doc_markdown`. Check the result with `verify_doc_changes`. |
+| Read a large database | Start `read_database_cells` or `export_database_csv` with `offset: 0`. Follow [the next page](docs/database-sync.md#read-or-export-in-pages) with `nextOffset` and the original `pageRevision`. |
 | Maintain a database | [Preview upserts or CSV imports](docs/database-sync.md) by external key. Apply with `dryRun: false` and the preview revision. Use `spreadsheetEscaped: true` when reimporting this server's CSV exports. |
 | Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
 | Organize a workspace | [Audit duplicate pages and broken links](docs/workspace-audit.md), then review the candidates before changing tags, collections or page placement. |

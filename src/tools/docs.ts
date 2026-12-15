@@ -71,6 +71,7 @@ import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { implicitDatabaseViewColumnWidth, registerDatabaseMutationTools } from "./databaseMutation.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
+import { databasePageInput, databasePage, compareDatabaseKeys, type DatabasePageInput } from "./databasePage.js";
 import { registerDatabaseSyncTools, type DatabaseCsvExportInput, type DatabaseSyncInput } from "./databaseSync.js";
 import { formatDatabaseCsv, MAX_DATABASE_SYNC_COLUMNS, MAX_DATABASE_SYNC_ROWS, parseDatabaseCsv, unescapeDatabaseCsvText } from "../databaseSyncCsv.js";
 import { normalizeDatabaseNumericKey, normalizeDatabaseSyncValue } from "../databaseSyncValues.js";
@@ -1595,28 +1596,19 @@ export function registerDocTools(
     return makeText(delta);
   }
 
-  /**
-   * Extract inline LinkedPage reference IDs from native text or normalized
-   * legacy deltas. AFFiNE stores the page ID in the sentinel delta's attributes.
-   */
-  function extractLinkedPageRefs(propText: unknown, legacyDeltas: TextDelta[] = []): string[] {
-    const delta = propText instanceof Y.Text ? propText.toDelta() : legacyDeltas;
-    const refs: string[] = [];
-    for (const d of delta) {
+  // Read native formatting once. Legacy rows can store the same references
+  // as plain delta arrays. Native embeds can also carry a reference on their own.
+  function readReferencedText(value: unknown) {
+    const native = value instanceof Y.Text ? value.toDelta() : undefined;
+    const deltas = richTextValueToDeltas(native ?? value) ?? [];
+    const linkedDocIds: string[] = [];
+    for (const d of native ?? deltas) {
       const reference = d.attributes?.reference;
       if (reference?.type === "LinkedPage" && typeof reference.pageId === "string" && reference.pageId.length > 0) {
-        refs.push(reference.pageId);
+        linkedDocIds.push(reference.pageId);
       }
     }
-    return refs;
-  }
-
-  /**
-   * Extract a linked-doc page ID from a database row block's prop:text,
-   * if it contains a LinkedPage reference delta. Returns null otherwise.
-   */
-  function readLinkedDocId(rowBlock: Y.Map<any>): string | null {
-    return extractLinkedPageRefs(rowBlock.get("prop:text"))[0] ?? null;
+    return { text: deltas.map(d => d.insert).join(""), deltas, linkedDocIds };
   }
 
   function asText(value: unknown): string {
@@ -7016,11 +7008,8 @@ export function registerDocTools(
             ? explicitParent
             : parentFromChildren(blockId);
           const type = raw.get("prop:type");
-          const propText = raw.get("prop:text");
-          const textValue = asBlockText(propText);
-          const deltas = richTextValueToDeltas(propText) ?? [];
+          const { text: textValue, deltas, linkedDocIds } = readReferencedText(raw.get("prop:text"));
           const table = flavour === "affine:table" ? extractTableData(raw) : null;
-          const linkedDocIds = extractLinkedPageRefs(propText, deltas);
           const language = raw.get("prop:language");
           const preview = raw.get("prop:preview");
           const checked = raw.get("prop:checked");
@@ -7315,6 +7304,8 @@ export function registerDocTools(
       database: {
         filter: true,
         compactRead: true,
+        rowPagination: true,
+        csvPagination: true,
         sort: true,
         limit: true,
         supported: true,
@@ -9267,6 +9258,11 @@ export function registerDocTools(
     name: string;
     type: string;
     options: Array<{ id: string; value: string; color: string }>;
+    optionIndex?: {
+      byId: Map<string, string>;
+      duplicateIds: Set<string>;
+      byLabel: Map<string, string | null>;
+    };
     raw: any;
     source: Y.Array<unknown>;
     sourceIndex: number;
@@ -9894,16 +9890,38 @@ export function registerDocTools(
     return undefined;
   }
 
+  // Build once per loaded column. Reads keep the first stored label, while
+  // sync must still reject duplicate IDs and writes reject ambiguous labels.
+  function databaseOptions(col: DatabaseColumnDef) {
+    if (col.optionIndex) return col.optionIndex;
+    const byId = new Map<string, string>();
+    const duplicateIds = new Set<string>();
+    const byLabel = new Map<string, string | null>();
+    for (const { id, value } of col.options) {
+      if (byId.has(id)) duplicateIds.add(id);
+      else byId.set(id, value);
+      byLabel.set(value, byLabel.has(value) ? null : id);
+    }
+    col.optionIndex = { byId, duplicateIds, byLabel };
+    return col.optionIndex;
+  }
+
+  function uniqueOptionLabel(col: DatabaseColumnDef, id: unknown) {
+    if (typeof id !== "string") return;
+    const { byId, duplicateIds } = databaseOptions(col);
+    return duplicateIds.has(id) ? undefined : byId.get(id);
+  }
+
   /** Find or create a select option for a column, mutating the column's data in place */
   function resolveSelectOptionId(
     col: DatabaseColumnDef,
     valueText: string,
     createOption: boolean = true,
   ): string {
-    // Try exact match first
-    const matches = col.options.filter(o => o.value === valueText);
-    if (matches.length > 1) throw new Error(`Column "${col.name}": option label "${valueText}" is ambiguous.`);
-    if (matches.length === 1) return matches[0].id;
+    const { byLabel, byId } = databaseOptions(col);
+    const match = byLabel.get(valueText);
+    if (match === null) throw new Error(`Column "${col.name}": option label "${valueText}" is ambiguous.`);
+    if (match !== undefined) return match;
     if (!createOption) {
       throw new Error(`Column "${col.name}": option "${valueText}" not found`);
     }
@@ -9938,6 +9956,8 @@ export function registerDocTools(
       }
     }
     col.options.push(newOpt);
+    byLabel.set(valueText, newId);
+    byId.set(newId, valueText);
     return newId;
   }
 
@@ -9953,24 +9973,23 @@ export function registerDocTools(
 
     switch (col.type) {
       case "rich-text":
-      case "title":
-        return {
-          ...base,
-          value: richTextValueToString(rawValue) || null,
-          deltas: richTextValueToDeltas(rawValue) ?? [],
-        };
+      case "title": {
+        const deltas = richTextValueToDeltas(rawValue) ?? [];
+        return { ...base, value: deltas.map(delta => delta.insert).join("") || null, deltas };
+      }
       case "select": {
         const optionId = asStringOrNull(rawValue);
-        const option = col.options.find(entry => entry.id === optionId) || null;
+        const label = optionId === null ? undefined : databaseOptions(col).byId.get(optionId);
         return {
           ...base,
-          value: option?.value ?? optionId ?? null,
+          value: label ?? optionId ?? null,
           optionId: optionId ?? null,
         };
       }
       case "multi-select": {
         const optionIds = databaseArrayValues(rawValue).map(entry => String(entry));
-        const values = optionIds.map(optionId => col.options.find(entry => entry.id === optionId)?.value ?? optionId);
+        const { byId } = databaseOptions(col);
+        const values = optionIds.map(optionId => byId.get(optionId) ?? optionId);
         return {
           ...base,
           value: values,
@@ -10326,8 +10345,7 @@ export function registerDocTools(
     compact?: boolean;
     where?: DatabaseWhere[];
     sort?: DatabaseSort[];
-    limit?: number;
-  }) => {
+  } & DatabasePageInput) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
@@ -10353,7 +10371,6 @@ export function registerDocTools(
       };
       const filters = (parsed.where ?? []).map(filter => ({ filter, col: queryColumn(filter.column) }));
       const sorting = (parsed.sort ?? []).map(sort => ({ ...sort, col: queryColumn(sort.column) }));
-      const neededColumnIds = new Set([...requestedColumnIds, ...filters.map(item => item.col.id), ...sorting.map(item => item.col.id)]);
       if (sorting.some(({ col }) => col.type === "attachment")) {
         throw new Error("Database attachment columns do not support sorting.");
       }
@@ -10369,103 +10386,68 @@ export function registerDocTools(
         }
       }
 
-      let rows = requestedRows.map(rowBlockId => {
+      function readCell(rowBlock: Y.Map<any>, rowBlockId: string, col: DatabaseColumnDef) {
+        if (col.type === "created-by" || col.type === "created-time") {
+          // Computed columns always use row metadata, even with stale stored cells.
+          const raw = rowBlock.get(col.type === "created-by" ? "prop:meta:createdBy" : "prop:meta:createdAt");
+          const value = col.type === "created-by"
+            ? (typeof raw === "string" && raw.trim() ? raw : null)
+            : (typeof raw === "number" && Number.isFinite(raw) ? raw : null);
+          return { cell: { columnId: col.id, type: col.type, value } as Record<string, unknown>, raw };
+        }
+        const entry = databaseRecordValue(ctx.cellsMap.get(rowBlockId), col.id);
+        if (entry === undefined) return;
+        return { cell: decodeDatabaseCellValue(col, entry), raw: databaseRecordValue(entry, "value") };
+      }
+
+      // Validate the entire row selection, but only decode fields needed for
+      // filtering and sorting before slicing. Never decode cells in a comparator.
+      const matches: { rowBlockId: string; rowBlock: Y.Map<any>; keys: unknown[] }[] = [];
+      for (const rowBlockId of requestedRows) {
         const rowBlock = getDatabaseRowBlock(ctx, parsed.databaseBlockId, rowBlockId);
-        const titleValue = rowBlock.get("prop:text");
-        const title = richTextValueToString(titleValue) || null;
-        const rowCells = ctx.cellsMap.get(rowBlockId);
-        const cells: Record<string, Record<string, unknown>> = Object.create(null);
-
-        for (const col of ctx.columnDefs) {
-          if (ctx.titleCol && col.id === ctx.titleCol.id) {
-            continue;
-          }
-          if (!neededColumnIds.has(col.id)) {
-            continue;
-          }
-          // Native computed columns read row metadata, even when stored cells are
-          // absent or stale (for example after changing a column's type in AFFiNE).
-          if (col.type === "created-by" || col.type === "created-time") {
-            const rawValue = rowBlock.get(col.type === "created-by"
-              ? "prop:meta:createdBy"
-              : "prop:meta:createdAt");
-            const value = col.type === "created-by"
-              ? (typeof rawValue === "string" && rawValue.trim().length > 0 ? rawValue : null)
-              : (typeof rawValue === "number" && Number.isFinite(rawValue) ? rawValue : null);
-            cells[col.id] = { columnId: col.id, type: col.type, value };
-            continue;
-          }
-          const cellEntry = databaseRecordValue(rowCells, col.id);
-          if (cellEntry === undefined) {
-            continue;
-          }
-          cells[col.id] = decodeDatabaseCellValue(col, cellEntry);
-        }
-
-        return {
-          rowBlockId,
-          title,
-          titleDeltas: richTextValueToDeltas(titleValue) ?? [],
-          linkedDocId: readLinkedDocId(rowBlock),
-          cells,
+        const valueFor = (col: DatabaseColumnDef) => {
+          if (col.id === ctx.titleCol?.id) return richTextValueToString(rowBlock.get("prop:text")) || null;
+          const entry = readCell(rowBlock, rowBlockId, col);
+          return entry?.cell.warning ? undefined : displayCell(entry?.cell, entry?.raw);
         };
-      });
-
-      const rowValue = (row: typeof rows[number], col: DatabaseColumnDef) => {
-        if (col.id === ctx.titleCol?.id) return row.title;
-        if (col.type === "created-time" || col.type === "created-by") {
-          return displayCell(row.cells[col.id]);
-        }
-        const rawCells = ctx.cellsMap.get(row.rowBlockId);
-        const entry = databaseRecordValue(rawCells, col.id);
-        const rawValue = databaseRecordValue(entry, "value");
-        return displayCell(row.cells[col.id], rawValue);
-      };
-      if (filters.length) rows = rows.filter(row => filters.every(({ filter, col }) =>
-        !row.cells[col.id]?.warning &&
-        matchesDatabaseFilter(rowValue(row, col), filter, col.type === "date" || col.type === "created-time")));
-      if (sorting.length) rows.sort((left, right) => {
-        for (const { col, dir } of sorting) {
-          const a = rowValue(left, col), b = rowValue(right, col);
-          // Missing values sort last in both directions. Equal keys keep native row order.
-          if (a === b) continue;
-          if (a === null) return 1;
-          if (b === null) return -1;
-          const order = typeof a === "number" && typeof b === "number" ? a - b
-            : String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
-          if (order) return dir === "desc" ? -order : order;
-        }
-        return 0;
-      });
-      if (parsed.limit !== undefined) rows = rows.slice(0, parsed.limit);
+        if (!filters.every(({ filter, col }) => {
+          const value = valueFor(col);
+          return value !== undefined && matchesDatabaseFilter(value, filter, col.type === "date" || col.type === "created-time");
+        })) continue;
+        const keys = sorting.map(({ col }) => valueFor(col));
+        matches.push({ rowBlockId, rowBlock, keys });
+      }
+      if (sorting.length) matches.sort((a, b) => compareDatabaseKeys(a.keys, b.keys, sorting));
+      const { items, page } = databasePage(ctx.doc, matches, parsed);
       const outputColumns = (parsed.compact ? [...new Set(requestedColumns)] : ctx.columnDefs)
         .filter(col => requestedColumnIds.has(col.id) && col.id !== ctx.titleCol?.id)
         .map(col => ({ col, key: databaseColumnOutputKey(col, ctx) }));
-      if (parsed.compact) {
-        return text({ rows: rows.map(row => {
-          const cells = Object.fromEntries(outputColumns
-            .filter(({ col }) => Object.hasOwn(row.cells, col.id))
-            .map(({ col, key }) => {
-              const cell = row.cells[col.id];
-              const value = rowValue(row, col);
-              const display = cell.warning ? { value, warning: cell.warning }
-                : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
-              return [key, display];
-            }));
-          return {
-            rowBlockId: row.rowBlockId, title: row.title,
-            ...(row.linkedDocId ? { linkedDocId: row.linkedDocId } : {}),
-            ...(hasReferences(row.titleDeltas) ? { titleDeltas: row.titleDeltas } : {}),
-            cells,
-          };
-        }) });
-      }
-      // Query-only columns never leak into the selected output.
-      return text({ rows: rows.map(row => ({
-        ...row, cells: Object.fromEntries(outputColumns
-          .filter(({ col }) => Object.hasOwn(row.cells, col.id))
-          .map(({ col, key }) => [key, row.cells[col.id]])),
-      })) });
+      const rows = items.map(({ rowBlockId, rowBlock }) => {
+        const { text: titleText, deltas: titleDeltas, linkedDocIds } = readReferencedText(rowBlock.get("prop:text"));
+        const title = titleText || null;
+        const linkedDocId = linkedDocIds[0] ?? null;
+        const cells: Record<string, unknown> = Object.create(null);
+        for (const { col, key } of outputColumns) {
+          const entry = readCell(rowBlock, rowBlockId, col);
+          if (!entry) continue;
+          const { cell, raw } = entry;
+          if (parsed.compact) {
+            const value = displayCell(cell, raw);
+            cells[key] = cell.warning ? { value, warning: cell.warning }
+              : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
+          } else {
+            cells[key] = cell;
+          }
+        }
+        if (!parsed.compact) return { rowBlockId, title, titleDeltas, linkedDocId, cells };
+        return {
+          rowBlockId, title,
+          ...(linkedDocId ? { linkedDocId } : {}),
+          ...(hasReferences(titleDeltas) ? { titleDeltas } : {}),
+          cells,
+        };
+      });
+      return text({ rows, ...page });
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();
@@ -10475,7 +10457,7 @@ export function registerDocTools(
     "read_database_cells",
     {
       title: "Read Database Cells",
-      description: "Read database rows with optional compact display values, ANDed filters, sorting and a limit. Defaults are unchanged. Rich-text titles and cells include both plain values and formatting-preserving deltas.",
+      description: "Read database rows with optional compact display values, ANDed filters, sorting and a limit. Set offset to 0 for page metadata. Rich-text titles and cells include both plain values and formatting-preserving deltas.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
@@ -10495,7 +10477,8 @@ export function registerDocTools(
           }
         })).max(100).optional().describe("ANDed display-value filters by column name or ID. Text is case-sensitive; in tests scalar membership (or any multi-select label); contains tests substring or multi-select label. empty takes no value and is the only attachment filter. ISO YYYY-MM-DD date comparisons use UTC days; timestamps compare instants. Missing values match empty and eq null."),
         sort: z.array(z.object({ column: z.string().min(1), dir: z.enum(["asc", "desc"]) }).strict()).max(100).optional().describe("Sort by display values in order; stable ties and missing values last in both directions. Attachment columns cannot be sorted."),
-        limit: z.number().int().min(1).max(10000).optional().describe("Maximum rows after filtering and sorting."),
+        ...databasePageInput,
+        limit: z.number().int().min(1).max(10000).optional().describe("Maximum rows after filtering, sorting and offset."),
       },
     },
     readDatabaseCellsHandler as any
@@ -10629,12 +10612,12 @@ export function registerDocTools(
       case "checkbox":
         return typeof raw === "boolean";
       case "select":
-        return typeof raw === "string" && col.options.filter(option => option.id === raw).length === 1;
+        return uniqueOptionLabel(col, raw) !== undefined;
       case "multi-select": {
         if (!(raw instanceof Y.Array) && !Array.isArray(raw)) return false;
         const ids = databaseArrayValues(raw);
         return new Set(ids).size === ids.length &&
-          ids.every(id => typeof id === "string" && col.options.filter(option => option.id === id).length === 1);
+          ids.every(id => uniqueOptionLabel(col, id) !== undefined);
       }
       case "link":
         return typeof raw === "string";
@@ -10693,8 +10676,8 @@ export function registerDocTools(
           if (typeof raw === "string") return raw;
           break;
         case "select": {
-          const options = col.options.filter(option => option.id === raw);
-          if (options.length === 1 && options[0].value.trim()) return options[0].value;
+          const label = uniqueOptionLabel(col, raw);
+          if (label?.trim()) return label;
           break;
         }
         case "rich-text":
@@ -10786,7 +10769,7 @@ export function registerDocTools(
             if (col.type === "attachment") cell = normalizeDatabaseAttachmentValue(cell, col.name);
             if (col.type === "select" || col.type === "multi-select") {
               for (const label of Array.isArray(cell) ? cell : [cell]) {
-                if (col.options.filter(option => option.value === label).length > 1) {
+                if (typeof label === "string" && databaseOptions(col).byLabel.get(label) === null) {
                   throw new Error(`Ambiguous select option in column '${col.id}'.`);
                 }
               }
@@ -10888,18 +10871,25 @@ export function registerDocTools(
       }
       const rowIds = getDatabaseRowIds(ctx.dbBlock);
       if (rowIds.length !== ctx.rowIds.size) throw new Error("Database has duplicate row block IDs.");
-      if (rowIds.length > MAX_DATABASE_SYNC_ROWS) throw new Error("CSV export has more than 200 rows.");
+      const paged = input.offset !== undefined || input.limit !== undefined || input.pageRevision !== undefined;
+      if (!paged && rowIds.length > MAX_DATABASE_SYNC_ROWS) {
+        throw new Error("CSV export has more than 200 rows. Specify offset 0 to export in pages.");
+      }
+      const { items, page } = databasePage(ctx.doc, rowIds, paged ? { ...input, offset: input.offset ?? 0 } : input);
       const columnIds = columns.map(col => col.id);
-      const rows = rowIds.map(rowId => {
-        getDatabaseRowBlock(ctx, databaseBlockId, rowId);
-        return columns.map(col => {
-          const { value, invalid } = readDatabaseSyncCell(ctx, rowId, col);
-          if (invalid) throw new Error(`Invalid stored value on row '${rowId}', column '${col.id}'. Repair the cell before exporting.`);
-          return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
-            ? new Date(value).toISOString() : value;
-        });
-      });
-      return { docId, databaseBlockId, columns: columnIds, rowCount: rows.length, csv: formatDatabaseCsv([columnIds, ...rows]) };
+      function* records() {
+        yield columnIds;
+        for (const rowId of items) {
+          getDatabaseRowBlock(ctx, databaseBlockId, rowId);
+          yield columns.map(col => {
+            const { value, invalid } = readDatabaseSyncCell(ctx, rowId, col);
+            if (invalid) throw new Error(`Invalid stored value on row '${rowId}', column '${col.id}'. Repair the cell before exporting.`);
+            return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
+              ? new Date(value).toISOString() : value;
+          });
+        }
+      }
+      return { docId, databaseBlockId, columns: columnIds, rowCount: items.length, csv: formatDatabaseCsv(records()), ...page };
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();

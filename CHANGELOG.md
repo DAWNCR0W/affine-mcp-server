@@ -7,12 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Page through filtered database rows and CSV exports. Pass the first page's `pageRevision` to detect edits between pages.
+
 ### Changed
+- Decode output cells only for returned rows, reuse select options and compute each sort key before sorting.
 - Speed up local CLI commands by deferring server imports. `--help <command>` now shows the same usage as `help <command>`.
 - Keep the README and examples in English. Check README headings, JSON examples and non-English lettering in CI.
 - Extend local and hybrid spacing matches to Han and Japanese kana, Thai, Lao, Khmer and Myanmar text alongside Hangul. Index Unicode text with SQLite when available and improve offline ranking for unspaced words and combining marks.
 
 ### Fixed
+- Preserve linked page IDs in database titles stored as legacy rich-text deltas.
 - Finish writing CLI output before exiting so large JSON snapshots reach pipes intact. Include `all` in the list of snippet targets when the target is missing.
 - Match normalized text in `find_blocks` while returning the original spelling. Avoid marking a complete index response as partial just because it fills the requested limit.
 - Keep character clusters intact in search excerpts, document and patch previews, and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.

@@ -26,6 +26,26 @@ Key values are compared exactly, including case and whitespace for text. Supply 
 
 This revision check serializes writers through one MCP server. AFFiNE editors or other processes can make concurrent updates. Inspect any unverified results and resolve duplicate external keys before the next batch.
 
+## Read or export in pages
+
+Start with `offset: 0` to get page metadata from `read_database_cells` or `export_database_csv`. For example, to export the first 100 orders, call `export_database_csv` with this input.
+
+```json
+{
+  "docId": "orders-document",
+  "databaseBlockId": "orders-db",
+  "columns": ["external-id", "title", "estimated-hours"],
+  "offset": 0,
+  "limit": 100
+}
+```
+
+Keep the same selection and pass `nextOffset` as the next `offset`. Include the first response's `pageRevision` on each later request. A change anywhere in the document then produces `database_page_changed`. Discard the earlier pages and restart at offset zero without a revision. This check detects changes between reads. It does not lock the document.
+
+`totalCount` counts matching rows before pagination. Stop when `nextOffset` is null. For row reads, the server filters and sorts before paging. CSV pages follow database order. Each CSV page starts with the same column ID header, so keep just the first header if joining pages into one file. When importing, submit each page separately with its header.
+
+Pages default to 200 rows. Choose a smaller `limit` if your CSV exceeds 2 MiB. Without pagination, `read_database_cells` keeps its existing response shape and `export_database_csv` rejects databases with more than 200 rows. A CSV `limit` alone also starts a paged export.
+
 ## CSV
 
 Pass a UTF-8 CSV document in `csv` with the same workspace, document, database, key, and preview arguments. Header fields are column IDs or unambiguous names. Quoted commas, quotes, line breaks, and a leading UTF-8 BOM are supported. A blank field omits that value from the update. Use structured rows when you want to set a text cell to an empty string rather than omit it.
