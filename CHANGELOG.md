@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.20.0] - 2026-12-15
+
 ### Added
 - Page through filtered database rows and CSV exports. Pass the first page's `pageRevision` to detect edits between pages.
 
@@ -1269,4 +1271,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.17.3]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.17.3
 [3.18.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.18.0
 [3.19.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.19.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.19.0...HEAD
+[3.20.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.20.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.20.0...HEAD
