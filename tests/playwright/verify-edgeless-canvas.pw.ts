@@ -44,41 +44,22 @@ const password = process.env.AFFINE_ADMIN_PASSWORD!;
 if (!password) throw new Error('AFFINE_ADMIN_PASSWORD env var required');
 
 async function openDocInEdgelessMode(page: Page) {
-  await page.goto(state.docUrl);
-  await page.waitForLoadState('domcontentloaded');
-  await page.waitForTimeout(2_000);
+  // The optional app banner can arrive after the editor shell.
+  const dismiss = page.getByRole('button', { name: 'Dismiss', exact: true }).first();
+  await page.addLocatorHandler(dismiss, button => button.click(), { times: 1 });
+  await page.goto(state.docUrl, { waitUntil: 'domcontentloaded' });
 
-  // Dismiss "Open in app" prompt if present — can shift layout + block clicks.
-  const dismissAppPrompt = page.locator('button:has-text("Dismiss"), button:has-text("Remember choice")').first();
-  if (await dismissAppPrompt.isVisible().catch(() => false)) {
-    await dismissAppPrompt.click({ timeout: 2_000 }).catch(() => {});
+  // The header can mount before the document. Wait for an editor before switching.
+  const root = page.locator('affine-edgeless-root:visible');
+  await expect(page.locator('affine-page-root:visible').or(root).first()).toBeVisible();
+  const edgeless = page.getByTestId('switch-edgeless-mode-button');
+  await expect(edgeless).toBeVisible();
+  if (await edgeless.getAttribute('aria-checked') !== 'true') {
+    await edgeless.click({ timeout: 15_000 });
   }
-
-  // Edgeless-mode toggle — selectors have drifted across AFFiNE versions.
-  const edgelessToggle = page.locator(
-    [
-      '[data-testid="switch-edgeless-mode-button"]',
-      '[data-testid="switch-edgeless"]',
-      'button[aria-label*="Edgeless" i]',
-      'button[aria-label*="edgeless" i]',
-      'edgeless-mode-button',
-    ].join(', '),
-  );
-  const toggle = edgelessToggle.first();
-  if (await toggle.isVisible().catch(() => false)) {
-    await toggle.click({ timeout: 5_000 }).catch(() => {});
-  } else {
-    const headerButtons = page.locator('header button, [class*="header"] button');
-    const count = await headerButtons.count();
-    for (let i = 0; i < Math.min(count, 8); i++) {
-      const label = (await headerButtons.nth(i).getAttribute('aria-label')) || '';
-      if (/edgeless/i.test(label)) {
-        await headerButtons.nth(i).click().catch(() => {});
-        break;
-      }
-    }
-  }
-  await page.waitForTimeout(3_000);
+  await expect(edgeless).toHaveAttribute('aria-checked', 'true');
+  await expect(root, 'the Edgeless editor should be visible').toBeVisible();
+  return root;
 }
 
 test.describe.serial('AFFiNE Edgeless Canvas Verification', () => {
@@ -111,8 +92,8 @@ test.describe.serial('AFFiNE Edgeless Canvas Verification', () => {
     const context = await browser.newContext({ storageState: storageStatePath });
     const page = await context.newPage();
     try {
-      await openDocInEdgelessMode(page);
-      const canvas = page.locator('canvas').first();
+      const root = await openDocInEdgelessMode(page);
+      const canvas = root.locator('canvas:visible').first();
       await expect(canvas, 'edgeless mode should paint at least one <canvas>').toBeVisible({ timeout: 15_000 });
       const box = await canvas.boundingBox();
       expect(box?.width ?? 0, 'canvas width should be > 0').toBeGreaterThan(0);
@@ -127,17 +108,18 @@ test.describe.serial('AFFiNE Edgeless Canvas Verification', () => {
     const context = await browser.newContext({ storageState: storageStatePath });
     const page = await context.newPage();
     try {
-      await openDocInEdgelessMode(page);
+      const root = await openDocInEdgelessMode(page);
       // Markdown-seeded children (heading + bullet fragments) are real DOM;
       // shapes/connector text live on <canvas> and are checked via CRDT only.
       const { heading, bullets } = state.expectations.userNote;
+      const note = root.locator('affine-edgeless-note').filter({ hasText: heading });
       await expect(
-        page.getByText(heading, { exact: false }).first(),
+        note.getByText(heading, { exact: false }).first(),
         `user-note heading "${heading}" visible on edgeless canvas`,
       ).toBeVisible({ timeout: 15_000 });
       for (const fragment of bullets) {
         await expect(
-          page.getByText(fragment, { exact: false }).first(),
+          note.getByText(fragment, { exact: false }).first(),
           `user-note bullet fragment "${fragment}" visible`,
         ).toBeVisible({ timeout: 5_000 });
       }
