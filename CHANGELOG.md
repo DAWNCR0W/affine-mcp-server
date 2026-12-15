@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decode only selected document blocks for scoped reads. Reuse text and tables when returning both native blocks and Markdown.
 - Decode output cells only for returned rows, reuse select options and compute each sort key before sorting.
 - Speed up local CLI commands by deferring server imports. `--help <command>` now shows the same usage as `help <command>`.
+- Retry inconclusive WebSocket compatibility discovery after five seconds. Release timers and listeners on immediate send failures and use default timeouts for invalid settings.
 - Keep the README and examples in English. Check README headings, JSON examples and non-English lettering in CI.
 - Extend local and hybrid spacing matches to Han and Japanese kana, Thai, Lao, Khmer and Myanmar text alongside Hangul. Index Unicode text with SQLite when available and improve offline ranking for unspaced words and combining marks.
 
