@@ -28,9 +28,13 @@ type RenderState = {
   visited: Set<string>;
 };
 
+type Container = "callout" | "quote" | "list";
+type RenderChild = [id: string, indent: number, container?: Container];
 type RenderChunk = {
-  lines: string[];
+  lines: Array<string | RenderChunk>;
   isList: boolean;
+  quote?: boolean;
+  omitBlank?: boolean;
 };
 
 function addWarning(state: RenderState, warning: string): void {
@@ -155,23 +159,19 @@ function supportedInlineAttributes(
 }
 
 function trimTextDeltas(deltas: TextDelta[]): TextDelta[] {
-  const trimmed = deltas.map(delta => ({
-    insert: delta.insert,
-    attributes: delta.attributes ? { ...delta.attributes } : undefined,
-  }));
+  let start = 0, end = deltas.length;
+  while (start < end && !isInlineEmbedDelta(deltas[start]) && !deltas[start].insert.trim()) start++;
+  while (end > start && !isInlineEmbedDelta(deltas[end - 1]) && !deltas[end - 1].insert.trim()) end--;
+  if (start === end) return [];
 
-  while (trimmed.length > 0) {
-    if (isInlineEmbedDelta(trimmed[0])) break;
-    trimmed[0].insert = trimmed[0].insert.replace(/^\s+/, "");
-    if (trimmed[0].insert.length > 0) break;
-    trimmed.shift();
+  // Keep the input immutable. Only the outer runs can need different text.
+  const trimmed = deltas.slice(start, end);
+  const last = trimmed.length - 1;
+  if (!isInlineEmbedDelta(trimmed[0])) {
+    trimmed[0] = { ...trimmed[0], insert: trimmed[0].insert.trimStart() };
   }
-  while (trimmed.length > 0) {
-    const last = trimmed[trimmed.length - 1];
-    if (isInlineEmbedDelta(last)) break;
-    last.insert = last.insert.replace(/\s+$/, "");
-    if (last.insert.length > 0) break;
-    trimmed.pop();
+  if (!isInlineEmbedDelta(trimmed[last])) {
+    trimmed[last] = { ...trimmed[last], insert: trimmed[last].insert.trimEnd() };
   }
   return trimmed;
 }
@@ -354,13 +354,6 @@ function formatQuote(text: string): string[] {
   return lines.map(line => `> ${line}`);
 }
 
-function formatCallout(lines: string[]): string[] {
-  return [
-    "> [!NOTE]",
-    ...lines.map(line => line.length > 0 ? `> ${line}` : ">"),
-  ];
-}
-
 function renderTable(
   tableData: string[][],
   tableCellDeltas: TextDelta[][][] | null | undefined,
@@ -415,12 +408,12 @@ function childList(block: MarkdownRenderableBlock): string[] {
   return Array.isArray(block.childIds) ? block.childIds : [];
 }
 
-function renderBlock(
+function* renderBlock(
   blockId: string,
   listIndent: number,
   state: RenderState,
-  container?: "callout" | "quote" | "list",
-): RenderChunk {
+  container?: Container,
+): Generator<RenderChild, RenderChunk, RenderChunk> {
   if (state.visited.has(blockId)) {
     return { lines: [], isList: false };
   }
@@ -443,7 +436,7 @@ function renderBlock(
 
   switch (flavour) {
     case "affine:paragraph": {
-      let lines: string[] = [];
+      let lines: RenderChunk["lines"] = [];
 
       if (/^h[1-6]$/.test(type)) {
         const level = Number(type.slice(1));
@@ -462,13 +455,13 @@ function renderBlock(
 
       const childContainer = container === "callout" || type !== "quote" ? container : "quote";
       for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, childContainer);
+        const child = yield [childId, listIndent, childContainer];
         if (child.lines.length > 0) {
-          lines.push(...child.lines);
+          lines.push(child);
         }
       }
 
-      return { lines: lines.filter(line => line.length > 0), isList: false };
+      return { lines: lines.filter(line => line !== ""), isList: false, omitBlank: true };
     }
 
     case "affine:list": {
@@ -486,7 +479,7 @@ function renderBlock(
       // for bullet/task lists. Accumulate columns, not a fixed two per level.
       const contentIndent = listIndent + (style === "numbered" ? 3 : 2);
       const [firstLine, ...continuationLines] = text.split(/\r\n|\r|\n/);
-      const lines: string[] = [
+      const lines: RenderChunk["lines"] = [
         `${indent}${marker}${firstLine ? ` ${firstLine}` : ""}`,
         ...continuationLines.map(line => `${" ".repeat(contentIndent)}${line}`),
       ];
@@ -494,9 +487,9 @@ function renderBlock(
       for (const childId of children) {
         const child = state.blocksById.get(childId);
         const nextIndent = child?.flavour === "affine:list" ? contentIndent : listIndent;
-        const rendered = renderBlock(childId, nextIndent, state, container === "callout" ? container : "list");
+        const rendered = yield [childId, nextIndent, container === "callout" ? container : "list"];
         if (rendered.lines.length > 0) {
-          lines.push(...rendered.lines);
+          lines.push(rendered);
         }
       }
 
@@ -634,40 +627,23 @@ function renderBlock(
       };
     }
 
-    case "affine:callout": {
-      const contentLines: string[] = [];
-      for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, "callout");
-        if (child.lines.length > 0) {
-          if (contentLines.length > 0 && !child.isList) {
-            contentLines.push("");
-          }
-          contentLines.push(...child.lines);
-        }
-      }
-      if (contentLines.length === 0 && text.length > 0) {
-        contentLines.push(text);
-      }
-      return {
-        lines: formatCallout(contentLines),
-        isList: false,
-      };
-    }
-
+    case "affine:callout":
     case "affine:note":
     case "affine:page":
     case "affine:surface": {
-      const chunks: string[] = [];
+      const quote = flavour === "affine:callout";
+      const lines: RenderChunk["lines"] = [];
       for (const childId of children) {
-        const child = renderBlock(childId, listIndent, state, container);
-        if (child.lines.length > 0) {
-          if (chunks.length > 0 && !child.isList) {
-            chunks.push("");
-          }
-          chunks.push(...child.lines);
-        }
+        const child = yield [childId, listIndent, quote ? "callout" : container];
+        if (child.lines.length === 0) continue;
+        if (lines.length > 0 && !child.isList) lines.push("");
+        lines.push(child);
       }
-      return { lines: chunks, isList: false };
+      if (quote) {
+        if (!lines.length && text) lines.push(text);
+        lines.unshift("[!NOTE]");
+      }
+      return { lines, isList: false, quote };
     }
 
     default: {
@@ -679,6 +655,52 @@ function renderBlock(
         lines: [`<!-- unsupported: flavour=${safeFlavour} blockId=${safeBlockId} -->`],
         isList: false,
       };
+    }
+  }
+}
+
+// Resume a parent only after its child has been rendered. This preserves
+// traversal and warning order without consuming one JS stack frame per block.
+function renderTree(root: string, state: RenderState): RenderChunk {
+  const stack = [renderBlock(root, 0, state)];
+  let result: RenderChunk = { lines: [], isList: false };
+  while (stack.length) {
+    const next = stack[stack.length - 1]!.next(result);
+    if (next.done) {
+      result = next.value;
+      stack.pop();
+    } else {
+      const [id, indent, container] = next.value;
+      stack.push(renderBlock(id, indent, state, container));
+    }
+  }
+  return result;
+}
+
+// Flatten each line once. Copying all descendant lines into every ancestor
+// grows quadratically, and spreading a wide subtree can exceed the argument limit.
+function appendLines(root: RenderChunk, output: string[]) {
+  const pending = [{ chunk: root, index: 0, prefix: "", omitBlank: false }];
+  while (pending.length) {
+    const frame = pending[pending.length - 1]!;
+    if (frame.index === 0) {
+      if (frame.chunk.quote) {
+        frame.prefix += "> ";
+        frame.omitBlank = false;
+      }
+      if (frame.chunk.omitBlank) frame.omitBlank = true;
+    }
+    if (frame.index >= frame.chunk.lines.length) {
+      pending.pop();
+      continue;
+    }
+    const line = frame.chunk.lines[frame.index++]!;
+    if (typeof line !== "string") {
+      pending.push({ chunk: line, index: 0, prefix: frame.prefix, omitBlank: frame.omitBlank });
+    } else if (line) {
+      output.push(frame.prefix + line);
+    } else if (!frame.omitBlank) {
+      output.push(frame.prefix.slice(0, -1));
     }
   }
 }
@@ -697,26 +719,14 @@ export function renderBlocksToMarkdown(input: {
     visited: new Set<string>(),
   };
 
-  const chunks: RenderChunk[] = [];
-
-  for (const rootId of input.rootBlockIds) {
-    const rendered = renderBlock(rootId, 0, state);
-    if (rendered.lines.length > 0) {
-      chunks.push(rendered);
-    }
-  }
-
   const lines: string[] = [];
-  for (let i = 0; i < chunks.length; i += 1) {
-    const chunk = chunks[i];
-    if (i > 0) {
-      const previous = chunks[i - 1];
-      const shouldInsertBlank = !(previous.isList && chunk.isList);
-      if (shouldInsertBlank) {
-        lines.push("");
-      }
-    }
-    lines.push(...chunk.lines);
+  let previousList = false;
+  for (const rootId of input.rootBlockIds) {
+    const chunk = renderTree(rootId, state);
+    if (!chunk.lines.length) continue;
+    if (lines.length && !(previousList && chunk.isList)) lines.push("");
+    appendLines(chunk, lines);
+    previousList = chunk.isList;
   }
 
   return {

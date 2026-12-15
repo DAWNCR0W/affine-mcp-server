@@ -133,6 +133,12 @@ counts returned blocks and `revision` always describes the whole document.
 Capability discovery also advertises the added features. No tool is added or
 renamed, and `server.capabilityVersion` remains 1.
 
+For large documents, use `limit` and continue with `afterBlockId` set to the
+last returned content block ID. Repeat the same options and compare the
+whole-document `revision` across calls. Restart if it changes. Selection
+happens before decoding rich text and table cells. Each call still reads
+the document snapshot from AFFiNE.
+
 `read_doc` accepts:
 
 | Parameter | Behavior |
