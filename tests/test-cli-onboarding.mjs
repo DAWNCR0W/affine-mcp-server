@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
+import { parsePipedJson } from "./support/cli-output.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_ENTRY = process.env.AFFINE_CLI_TEST_ENTRY || path.join(ROOT, "dist", "index.js");
@@ -485,6 +486,17 @@ try {
   const unknownWorkspaceJson = JSON.parse(unknownWorkspaceDoctor.stdout);
   expect(unknownWorkspaceJson.checks.some(check => check.name === "workspace-membership" && !check.ok), "doctor reported an unknown default workspace as healthy");
 
+  // Force a diagnostic larger than the pipe buffer. A failed check must
+  // still deliver complete JSON before the CLI exits with status 1.
+  const diagnosticHome = path.join(tempRoot, "piped-diagnostic");
+  const longId = "Grüße文".repeat(52_000);
+  writeConfig(diagnosticHome, { AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: longId });
+  const diagnostic = await runCli(["doctor", "--json"], cleanEnvironment(diagnosticHome));
+  assert.equal(diagnostic.code, 1);
+  const report = parsePipedJson("doctor --json", diagnostic.stdout);
+  assert.equal(report.ok, false);
+  expect(report.config.workspaceId === longId, "piped doctor output lost part of the configured value");
+
   const freshHome = path.join(tempRoot, "fresh-login");
   const retriedLogin = await runCli(
     ["login", "--url", baseUrl, "--force"],
@@ -538,6 +550,7 @@ try {
       "snippet snapshot warning",
       "isolated native and hybrid snapshots with resolved mode and profile",
       "strict auth-method retry",
+      "complete piped diagnostics on failure",
       "piped login EOF recovery",
     ],
   }, null, 2));

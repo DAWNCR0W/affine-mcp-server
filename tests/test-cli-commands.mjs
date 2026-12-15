@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { parsePipedJson } from "./support/cli-output.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -167,7 +168,7 @@ writeFileSync(expectedConfigPath, [
 ].join("\n"));
 const piped = run("large piped output", [BIN_ENTRY, "snippet", "all", "--env"]);
 expect(piped.status === 0, "large piped output should succeed");
-const payload = JSON.parse(piped.stdout);
+const payload = parsePipedJson("snippet all --env", piped.stdout);
 for (const client of [payload.claude, payload.cursor]) {
   const headers = JSON.parse(client.mcpServers.affine.env.AFFINE_HEADERS_JSON);
   expect(headers["X-Text"] === sample, "piped output should preserve multibyte characters");
