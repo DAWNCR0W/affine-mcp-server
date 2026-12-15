@@ -5,7 +5,7 @@ import { cancelResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
 import { findWorkspaceSearchSnippet, validSearchId } from "./workspaceSearch.js";
 
-export type NativeMcpMode = "extended" | "native" | "hybrid";
+export { nativeMode, type NativeMcpMode } from "./config.js";
 
 const PROTOCOL_VERSION = "2025-11-25";
 const STREAMABLE_PROTOCOL_VERSIONS = new Set([PROTOCOL_VERSION, "2025-06-18", "2025-03-26"]);
@@ -46,12 +46,6 @@ const searchPayloadSchema = z.object({
     frame_id: z.string().nullish(),
   })).max(20),
 });
-
-export function nativeMode(env: NodeJS.ProcessEnv = process.env): NativeMcpMode {
-  const mode = env.AFFINE_MCP_MODE?.trim() || "extended";
-  if (mode === "extended" || mode === "native" || mode === "hybrid") return mode;
-  throw new Error("AFFINE_MCP_MODE must be extended, native, or hybrid.");
-}
 
 export function resolveNativeMcpConfig({
   baseUrl,

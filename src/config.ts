@@ -1,4 +1,3 @@
-import { nativeMode, type NativeMcpMode } from "./nativeMcp.js";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -31,6 +30,14 @@ export const DEFAULT_AFFINE_BASE_URL = "http://localhost:3010";
  */
 export const AFFINE_CLIENT_VERSION: string =
   process.env.AFFINE_CLIENT_VERSION || "0.26.0";
+
+export type NativeMcpMode = "extended" | "native" | "hybrid";
+
+export function nativeMode(env: NodeJS.ProcessEnv = process.env): NativeMcpMode {
+  const mode = env.AFFINE_MCP_MODE?.trim() || "extended";
+  if (mode === "extended" || mode === "native" || mode === "hybrid") return mode;
+  throw new Error("AFFINE_MCP_MODE must be extended, native, or hybrid.");
+}
 
 export type TransportMode = "stdio" | "http";
 export type LoginAtStartMode = "async" | "sync";

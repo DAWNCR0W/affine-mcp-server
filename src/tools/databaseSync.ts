@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v3";
 import { text } from "../util/mcp.js";
+import { databasePageInput, type DatabasePageInput } from "./databasePage.js";
 import { MAX_DATABASE_CSV_BYTES, MAX_DATABASE_SYNC_COLUMNS, MAX_DATABASE_SYNC_ROWS } from "../databaseSyncCsv.js";
 
 const scope = {
@@ -20,7 +21,7 @@ export type DatabaseSyncScope = z.infer<z.ZodObject<typeof scope>>;
 export type DatabaseSyncInput = z.infer<z.ZodObject<typeof syncOptions>> & (
   { rows: Array<Record<string, unknown>> } | { csv: string; spreadsheetEscaped?: boolean }
 );
-export type DatabaseCsvExportInput = DatabaseSyncScope & { columns?: string[] };
+export type DatabaseCsvExportInput = DatabaseSyncScope & DatabasePageInput & { columns?: string[] };
 
 function syncResult(payload: Record<string, unknown>) {
   return { ...text(payload), structuredContent: payload };
@@ -44,7 +45,11 @@ export function registerDatabaseSyncTools(server: McpServer, handlers: {
   }, async input => syncResult(await handlers.upsert(input)));
   server.registerTool("export_database_csv", {
     title: "Export Database CSV",
-    description: "Export the named AFFiNE database as CSV, including a header of column IDs. The export is limited to 200 rows and 2 MiB.",
-    inputSchema: { ...scope, columns: z.array(z.string().min(1)).min(1).max(MAX_DATABASE_SYNC_COLUMNS).optional() },
+    description: "Export CSV with a column ID header. Use offset 0 for paged export. Each page includes the header and supports up to 200 rows and 2 MiB.",
+    inputSchema: {
+      ...scope, ...databasePageInput,
+      columns: z.array(z.string().min(1)).min(1).max(MAX_DATABASE_SYNC_COLUMNS).optional(),
+      limit: z.number().int().min(1).max(MAX_DATABASE_SYNC_ROWS).optional().describe("Rows per CSV page. Reduce the limit for large records."),
+    },
   }, async input => syncResult(await handlers.exportCsv(input)));
 }

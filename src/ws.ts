@@ -15,8 +15,13 @@ type DocJoin = { docId: string; resolve: () => void; reject: (error: unknown) =>
 type WorkspaceJoins = { docs: Map<string, Promise<void>>; pending: DocJoin[]; scheduled: boolean; confirmed: boolean };
 type SocketState = { settings: JoinSettings; workspaces: Map<string, WorkspaceJoins> };
 const socketStates = new WeakMap<WorkspaceSocket, SocketState>();
-const WS_CONNECT_TIMEOUT_MS = Number(process.env.AFFINE_WS_CONNECT_TIMEOUT_MS || 10000);
-const WS_ACK_TIMEOUT_MS = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS || 10000);
+// Invalid or overflowing Node timers can expire almost immediately.
+function timerBudget(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647 ? value : fallback;
+}
+const WS_CONNECT_TIMEOUT_MS = timerBudget(process.env.AFFINE_WS_CONNECT_TIMEOUT_MS, 10_000);
+export const WS_ACK_TIMEOUT_MS = timerBudget(process.env.AFFINE_WS_ACK_TIMEOUT_MS, 10_000);
 const WORKSPACE_METADATA_RETRY_DELAYS_MS = [500, 1000, 2000];
 
 
@@ -43,8 +48,7 @@ function joinSettings(detection: JoinDetection): JoinSettings {
 const DEFAULT_INFO_TIMEOUT_MS = 2000;
 const MAX_INFO_RESPONSE_BYTES = 64 * 1024;
 function infoTimeoutMs(): number {
-  const configured = Number(process.env.AFFINE_WS_INFO_TIMEOUT_MS);
-  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_INFO_TIMEOUT_MS;
+  return timerBudget(process.env.AFFINE_WS_INFO_TIMEOUT_MS, DEFAULT_INFO_TIMEOUT_MS);
 }
 const INFO_CACHE_TTL_MS = 60000;
 const INFO_FAILURE_TTL_MS = 5000;
@@ -109,8 +113,12 @@ async function detectJoinMode(wsUrl: string, headers: Record<string, string>): P
     } catch {
       // Older servers and proxies may not expose /info. Never follow redirects.
     }
-    entry.expires = Date.now() + (compatibility === undefined ? INFO_FAILURE_TTL_MS : INFO_CACHE_TTL_MS);
-    return classifyJoinMode(compatibility);
+    // Always expire the entry even if classification rejects an unsupported
+    // version. A fallback is only a temporary decision while metadata recovers.
+    entry.expires = Date.now() + INFO_FAILURE_TTL_MS;
+    const detection = classifyJoinMode(compatibility);
+    if (!detection.hint) entry.expires = Date.now() + INFO_CACHE_TTL_MS;
+    return detection;
   })();
   // Bound process-wide state even for clients connecting to many origins.
   if (infoCache.size >= 100) infoCache.delete(infoCache.keys().next().value!);
@@ -364,8 +372,7 @@ async function emitWithAck<T>(
       reject(error);
     }, timeoutMs);
 
-    socket.once?.('disconnect', onDisconnect);
-    emitExpiringAcknowledgement(socket, event, payload, timeoutMs, ack => {
+    const handleAck = (ack: any) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -389,7 +396,15 @@ async function emitWithAck<T>(
         }
         reject(err);
       }
-    });
+    };
+    socket.once?.('disconnect', onDisconnect);
+    try {
+      emitExpiringAcknowledgement(socket, event, payload, timeoutMs, handleAck);
+    } catch (error) {
+      settled = true;
+      cleanup();
+      reject(error);
+    }
   });
 }
 
@@ -946,7 +961,7 @@ export function deleteDoc(
       cleanup();
       resolve(result);
     };
-    const rejectOnce = (error: Error) => {
+    const rejectOnce = (error: unknown) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -1018,8 +1033,7 @@ export function deleteDoc(
       }
     };
 
-    socket.once('disconnect', onDisconnect);
-    emitExpiringAcknowledgement(socket, 'space:delete-doc', payload, timeoutMs, ack => {
+    const handleDeleteAck = (ack: unknown) => {
       if (settled) return;
       const message = ackErrorMessage(ack, 'delete-doc failed');
       if (message) {
@@ -1031,7 +1045,14 @@ export function deleteDoc(
         return;
       }
       if (deleteAcknowledged(ack)) acknowledged = true;
-    });
-    verificationTimer = setTimeout(verifyDeletion, 0);
+    };
+    socket.once('disconnect', onDisconnect);
+    try {
+      emitExpiringAcknowledgement(socket, 'space:delete-doc', payload, timeoutMs, handleDeleteAck);
+    } catch (error) {
+      rejectOnce(error);
+      return;
+    }
+    if (!settled) verificationTimer = setTimeout(verifyDeletion, 0);
   });
 }

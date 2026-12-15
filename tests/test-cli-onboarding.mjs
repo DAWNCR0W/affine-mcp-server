@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
+import { parsePipedJson } from "./support/cli-output.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_ENTRY = process.env.AFFINE_CLI_TEST_ENTRY || path.join(ROOT, "dist", "index.js");
@@ -39,22 +40,22 @@ function runCli(args, env, input = "", timeoutMs = 5000) {
     });
     let stdout = "";
     let stderr = "";
-    let timedOut = false;
     const timer = setTimeout(() => {
-      timedOut = true;
       child.kill("SIGKILL");
+      reject(new Error(`CLI command '${args[0]}' timed out after ${timeoutMs} ms`));
     }, timeoutMs);
-    child.stdout.on("data", chunk => { stdout += chunk; });
-    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
     child.once("error", error => {
       clearTimeout(timer);
       reject(error);
     });
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr, timedOut });
+      if (signal) reject(new Error(`CLI command '${args[0]}' stopped by ${signal}`));
+      else resolve({ code, stdout, stderr });
     });
-    child.stdin.end(input);
+    child.stdin.end(input || undefined);
   });
 }
 
@@ -187,7 +188,7 @@ try {
     savedEnv,
     "abc\n1garbage\n99\n2\n",
   );
-  expect(!prompted.timedOut && prompted.code === 0, `interactive workspace selection failed: ${prompted.stderr}`);
+  expect(prompted.code === 0, `interactive workspace selection failed: ${prompted.stderr}`);
   expect(prompted.stderr.includes("Enter a number") && prompted.stderr.includes("Selection must be between"), "workspace selector did not reject invalid choices");
   const promptedConfig = readConfig(savedHome);
   expect(promptedConfig.includes("AFFINE_WORKSPACE_ID=workspace-two"), "interactive workspace selection did not save the valid choice");
@@ -204,7 +205,7 @@ try {
   });
   const cancelledBefore = readConfig(cancelledHome);
   const cancelled = await runCli(["workspace"], cleanEnvironment(cancelledHome), "q\n");
-  expect(!cancelled.timedOut && cancelled.code !== 0, "q should cancel workspace selection");
+  expect(cancelled.code !== 0, "q should cancel workspace selection");
   expect(cancelled.stderr.includes("cancelled") && readConfig(cancelledHome) === cancelledBefore, "q changed config");
 
   const eofWorkspaceHome = path.join(tempRoot, "eof-workspace");
@@ -216,7 +217,7 @@ try {
   });
   const eofWorkspaceBefore = readConfig(eofWorkspaceHome);
   const eofWorkspace = await runCli(["workspace"], cleanEnvironment(eofWorkspaceHome), "");
-  expect(!eofWorkspace.timedOut && eofWorkspace.code !== 0, "EOF should cancel workspace selection");
+  expect(eofWorkspace.code !== 0, "EOF should cancel workspace selection");
   expect(eofWorkspace.stderr.includes("Input ended") && readConfig(eofWorkspaceHome) === eofWorkspaceBefore, "workspace EOF changed config");
 
   const switched = await runCli(["workspace", "workspace-two", "--json"], savedEnv);
@@ -271,7 +272,7 @@ try {
     headerOnlyEnv,
     "renewed-cookie\n",
   );
-  expect(!headerOnlyGuard.timedOut && headerOnlyGuard.code !== 0, "header-only credentials should require --force");
+  expect(headerOnlyGuard.code !== 0, "header-only credentials should require --force");
   expect(headerOnlyGuard.stderr.includes("--force is required"), "header-only overwrite guard was unclear");
   expect(readConfig(headerOnlyHome) === headerOnlyBefore, "header-only overwrite guard changed config");
 
@@ -280,7 +281,7 @@ try {
     headerOnlyEnv,
     "renewed-cookie\n",
   );
-  expect(!headerOnlyRenewal.timedOut && headerOnlyRenewal.code === 0, `header-only renewal failed: ${headerOnlyRenewal.stderr}`);
+  expect(headerOnlyRenewal.code === 0, `header-only renewal failed: ${headerOnlyRenewal.stderr}`);
   const renewedConfig = readConfig(headerOnlyHome);
   expect(renewedConfig.includes("AFFINE_COOKIE=renewed-cookie"), "header-only renewal did not save the new credential");
   expect(!renewedConfig.includes("stale-header-token") && renewedConfig.includes("X-Tenant\":\"preserve-me"), "header-only renewal did not sanitize auth headers");
@@ -291,7 +292,7 @@ try {
   expect(!renewedSnippetEnv.AFFINE_HEADERS_JSON.includes("Authorization") && renewedSnippetEnv.AFFINE_HEADERS_JSON.includes("X-Tenant"), "snippet copied an auth header instead of canonical headers");
 
   const realtimeDoctor = await runCli(["doctor", "--json"], savedEnv);
-  expect(!realtimeDoctor.timedOut && realtimeDoctor.code !== 0, "doctor should fail when realtime root metadata is unavailable");
+  expect(realtimeDoctor.code !== 0, "doctor should fail when realtime root metadata is unavailable");
   const realtimeDoctorJson = JSON.parse(realtimeDoctor.stdout);
   expect(realtimeDoctorJson.checks.some(check => check.name === "realtime-root-read" && !check.ok), "doctor reported unavailable realtime root as healthy");
 
@@ -300,7 +301,7 @@ try {
     AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: "workspace-two", AFFINE_NATIVE_MCP_TOKEN: nativeToken,
   });
   const nativeSetup = await runCli(["setup", "--mode", "native", "--profile", "full", "--client", "codex", "--use-env"], setupEnv);
-  expect(!nativeSetup.timedOut && nativeSetup.code === 0, `native setup failed: ${nativeSetup.stderr}`);
+  expect(nativeSetup.code === 0, `native setup failed: ${nativeSetup.stderr}`);
   assert.equal(nativeSetup.stdout.trim(), "codex mcp add affine -- affine-mcp");
   expect(readConfig(setupHome).includes("AFFINE_MCP_MODE=native"), "setup did not save native mode");
   expect(!readConfig(setupHome).includes(nativeToken), "setup copied the environment token into saved config");
@@ -438,7 +439,7 @@ try {
     const syncEnv = cleanEnvironment(savedHome, { AFFINE_WS_CONNECT_TIMEOUT_MS: "500" });
     syncCompatibility = "0.27.5-beta.2";
     const unsupported = await runCli(["doctor", "--json"], syncEnv);
-    expect(!unsupported.timedOut && unsupported.code !== 0, "doctor should reject an unsupported sync version");
+    expect(unsupported.code !== 0, "doctor should reject an unsupported sync version");
     const versionCheck = JSON.parse(unsupported.stdout).checks.find(check => check.name === "realtime-root-read");
     assert.deepEqual(versionCheck, {
       name: "realtime-root-read",
@@ -449,7 +450,7 @@ try {
 
     syncCompatibility = "0.27.5-beta.3";
     const lifecycle = await runCli(["doctor", "--json"], syncEnv);
-    expect(!lifecycle.timedOut && lifecycle.code !== 0, "doctor should report a workspace lifecycle mismatch");
+    expect(lifecycle.code !== 0, "doctor should report a workspace lifecycle mismatch");
     const lifecycleCheck = JSON.parse(lifecycle.stdout).checks.find(check => check.name === "realtime-root-read");
     expect(lifecycleCheck?.code === "WORKSPACE_SYNC_UNAVAILABLE" && lifecycleCheck.detail.includes("AFFINE_WS_PROTOCOL_VERSION"), "doctor omitted the lifecycle diagnosis");
     expect(!lifecycle.stdout.includes(upstreamError) && !lifecycle.stderr.includes(upstreamError), "doctor exposed raw upstream detail");
@@ -470,7 +471,7 @@ try {
     ["doctor", "--json"],
     cleanEnvironment(savedHome, { AFFINE_TOOL_PROFILE: "invalid-profile" }),
   );
-  expect(!invalidProfileDoctor.timedOut && invalidProfileDoctor.code !== 0, "doctor should reject an invalid tool profile");
+  expect(invalidProfileDoctor.code !== 0, "doctor should reject an invalid tool profile");
   const invalidProfileJson = JSON.parse(invalidProfileDoctor.stdout);
   expect(invalidProfileJson.checks.some(check => check.name === "tool-filter" && !check.ok), "doctor reported an invalid tool profile as healthy");
 
@@ -481,9 +482,20 @@ try {
     AFFINE_WORKSPACE_ID: "workspace-missing",
   });
   const unknownWorkspaceDoctor = await runCli(["doctor", "--json"], cleanEnvironment(unknownWorkspaceHome));
-  expect(!unknownWorkspaceDoctor.timedOut && unknownWorkspaceDoctor.code !== 0, "doctor should fail for an unknown default workspace");
+  expect(unknownWorkspaceDoctor.code !== 0, "doctor should fail for an unknown default workspace");
   const unknownWorkspaceJson = JSON.parse(unknownWorkspaceDoctor.stdout);
   expect(unknownWorkspaceJson.checks.some(check => check.name === "workspace-membership" && !check.ok), "doctor reported an unknown default workspace as healthy");
+
+  // Force a diagnostic larger than the pipe buffer. A failed check must
+  // still deliver complete JSON before the CLI exits with status 1.
+  const diagnosticHome = path.join(tempRoot, "piped-diagnostic");
+  const longId = "Grüße文".repeat(52_000);
+  writeConfig(diagnosticHome, { AFFINE_BASE_URL: baseUrl, AFFINE_WORKSPACE_ID: longId });
+  const diagnostic = await runCli(["doctor", "--json"], cleanEnvironment(diagnosticHome));
+  assert.equal(diagnostic.code, 1);
+  const report = parsePipedJson("doctor --json", diagnostic.stdout);
+  assert.equal(report.ok, false);
+  expect(report.config.workspaceId === longId, "piped doctor output lost part of the configured value");
 
   const freshHome = path.join(tempRoot, "fresh-login");
   const retriedLogin = await runCli(
@@ -538,6 +550,7 @@ try {
       "snippet snapshot warning",
       "isolated native and hybrid snapshots with resolved mode and profile",
       "strict auth-method retry",
+      "complete piped diagnostics on failure",
       "piped login EOF recovery",
     ],
   }, null, 2));

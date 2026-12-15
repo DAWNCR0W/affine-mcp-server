@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { extractRelativeMarkdownTargets } from "../scripts/docs-drift-lib.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDirectory = path.resolve(__dirname, "..");
@@ -111,6 +112,15 @@ function verifyInstalledSecurityDependencies(distEntry, dependencies) {
   }
 }
 
+function verifyInstalledGuides(installedDirectory) {
+  const readme = fs.readFileSync(path.join(rootDirectory, "README.md"), "utf8");
+  for (const target of ["README.md", ...extractRelativeMarkdownTargets(readme)]) {
+    const installed = fs.readFileSync(path.join(installedDirectory, target));
+    const source = fs.readFileSync(path.join(rootDirectory, target));
+    assert.ok(installed.equals(source), `Installed ${target} differs from the validated source`);
+  }
+}
+
 async function verifyServerSurface(installedDirectory, installedManifest) {
   const entryPoint = path.join(installedDirectory, "dist", "index.js");
   const client = new Client(
@@ -143,6 +153,19 @@ async function verifyServerSurface(installedDirectory, installedManifest) {
       response.tools.every(tool => tool.description && tool.inputSchema),
       "every packed tool must expose a description and input schema"
     );
+    // This example is an offline conversion. Run it through the installed
+    // MCP server so mismatched source headers or mappings fail packaging.
+    const guide = fs.readFileSync(path.join(installedDirectory, "docs/integration-rows.md"), "utf8");
+    const example = /```json\s+([\s\S]*?)```/.exec(guide);
+    assert.ok(example, "Missing JSON row import example");
+    const args = JSON.parse(example[1]);
+    const result = await client.callTool({ name: "prepare_external_import", arguments: args });
+    assert.ok(!result.isError, result.content[0]?.text);
+    assert.deepEqual(result.structuredContent.warnings, []);
+    const rows = result.structuredContent.rows;
+    assert.deepEqual(rows.map(row => [row.title, row["estimated-hours"]]),
+      args.payload.values.slice(1).map(([, title, hours]) => [title, hours]));
+    assert.equal(new Set(rows.map(row => row[args.options.keyColumn])).size, rows.length);
   } finally {
     await transport.close();
   }
@@ -248,6 +271,7 @@ try {
   assert.equal(installedPackage.version, expectedPackage.version);
   assert.equal(installedManifest.version, expectedPackage.version);
   assert.deepEqual(installedManifest, expectedManifest, "packed tool manifest must match the validated source");
+  verifyInstalledGuides(installedDirectory);
 
   const binEntry = path.join(installedDirectory, "bin", "affine-mcp");
   const distEntry = path.join(installedDirectory, "dist", "index.js");
@@ -276,7 +300,7 @@ try {
     tarball: tarballPath,
     package: `${installedPackage.name}@${installedPackage.version}`,
     tools: installedManifest.tools.length,
-    checks: ["installed package", "patched runtime dependencies", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "installed proxy to HTTP tools/list"],
+    checks: ["installed package", "installed README and linked guides", "patched runtime dependencies", "bin version", "dist version", "CLI help", "installed CLI onboarding", "installed CLI TTY login", "MCP tools/list", "documented row import", "installed proxy to HTTP tools/list"],
   }, null, 2));
 } finally {
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });

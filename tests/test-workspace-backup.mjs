@@ -5,7 +5,7 @@ import * as Y from "yjs";
 import { loadSnapshotDocument } from "../dist/documentSnapshot.js";
 import { collectSourceBlobKeys, registerBackupTools } from "../dist/tools/backup.js";
 import {
-  describeNativeBackupDocument, makeWorkspaceBackupBundle, validateWorkspaceBackupBundle,
+  describeNativeBackupDocument, fitWorkspaceBackupCaptureBudget, makeWorkspaceBackupBundle, validateWorkspaceBackupBundle,
   WorkspaceBackupBundleSchema,
 } from "../dist/workspaceBackup.js";
 
@@ -96,6 +96,90 @@ test("native code captions survive backup and mark the Markdown supplement as lo
     } finally {
       cloned.destroy();
     }
+  } finally {
+    doc.destroy();
+  }
+});
+
+function tableFixture(flat, content = "Reviewed") {
+  const doc = fixture();
+  const blocks = doc.getMap("blocks");
+  const bookmark = block("bookmark", "affine:bookmark");
+  bookmark.set("prop:caption", new Y.Text("Release notes"));
+  bookmark.set("prop:url", "https://example.com/release");
+  blocks.set("bookmark", bookmark);
+  const table = block("table", "affine:table");
+  const value = new Y.Text();
+  value.insert(0, content, { italic: true });
+  if (flat) {
+    table.set("prop:rows.body.order", "a1");
+    table.set("prop:rows.header.order", "a0");
+    table.set("prop:columns.status.order", "a0");
+    table.set("prop:columns.status.width", 220);
+    table.set("prop:cells.header:status.text", new Y.Text("Status"));
+    table.set("prop:cells.body:status.text", value);
+    table.set("prop:cells.hidden:status.text", new Y.Text("Unlisted"));
+  } else {
+    table.set("prop:rows", { body: { order: "a1" }, header: { order: "a0" } });
+    table.set("prop:columns", { status: { order: "a0", width: 220 } });
+    table.set("prop:cells", new Y.Map([
+      ["header:status", { text: "Status" }],
+      ["body:status", new Y.Map([["text", value]])],
+      ["hidden:status", { text: "Unlisted" }],
+    ]));
+  }
+  blocks.set("table", table);
+  blocks.get("page").get("sys:children").push(["bookmark", "table"]);
+  return doc;
+}
+
+test("backup Markdown uses visible table cells, display order, formatting and native captions", async () => {
+  for (const flat of [true, false]) {
+    const doc = tableFixture(flat);
+    try {
+      const archived = describeNativeBackupDocument("source", doc, true);
+      assert.ok(archived.markdown.includes("[Release notes](https://example.com/release)"));
+      assert.ok(archived.markdown.includes("| Status |\n| --- |\n| *Reviewed* |"), archived.markdown);
+      assert.doesNotMatch(archived.markdown, /Unlisted/);
+      assert.equal(archived.markdownLossy, true, "the native checkpoint carries column widths");
+      const bundle = makeWorkspaceBackupBundle("workspace", [archived], []);
+      assert.equal((await offlineValidator()(bundle)).structuredContent.ok, true);
+    } finally {
+      doc.destroy();
+    }
+  }
+});
+
+test("large tables retain the native checkpoint without overflowing the combined Markdown budget", () => {
+  const docs = ["first", "second"].map(id => {
+    const doc = tableFixture(true, "x".repeat(270_000));
+    try { return describeNativeBackupDocument(id, doc, true); }
+    finally { doc.destroy(); }
+  });
+  const original = docs.map(page => page.nativeBase64);
+  const nativeBytes = original.reduce((size, data) => size + Buffer.byteLength(data, "base64"), 0);
+  fitWorkspaceBackupCaptureBudget(docs, nativeBytes);
+  assert.ok(docs[0].markdown.includes("x".repeat(270_000)));
+  assert.ok(docs[1].markdown.includes("| |\n| --- |"));
+  assert.equal(docs[1].markdownLossy, true);
+  assert.deepEqual(docs.map(page => page.nativeBase64), original);
+  const result = validateWorkspaceBackupBundle(makeWorkspaceBackupBundle("workspace", docs, []));
+  assert.ok(result.markdownBytes <= 512 * 1024);
+  assert.throws(() => fitWorkspaceBackupCaptureBudget(docs, 2 * 1024 * 1024 + 1), { code: "workspace_backup_size" });
+});
+
+test("sparse table dimensions are checked before expanding the backup matrix", () => {
+  const doc = tableFixture(true);
+  try {
+    const table = doc.getMap("blocks").get("table");
+    for (let i = 0; i < 500; i++) {
+      table.set("prop:rows.r" + i + ".order", String(i));
+      table.set("prop:columns.c" + i + ".order", String(i));
+    }
+    const archived = describeNativeBackupDocument("source", doc, true);
+    assert.equal(archived.markdownLossy, true);
+    assert.ok(archived.markdown.includes("| |\n| --- |"));
+    assert.ok(archived.markdown.length < 1024);
   } finally {
     doc.destroy();
   }

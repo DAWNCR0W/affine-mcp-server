@@ -5,6 +5,14 @@ import { parseMarkdownToOperations } from "../dist/markdown/parse.js";
 
 const linkedPages = { "Notes/Design.md": "affine-design", "22222222222222222222222222222222": "affine-notion" };
 
+for (const cluster of ["📝", "e\u0301", "👩🏽‍💻", "कि"]) {
+  const title = "a".repeat(499) + cluster + " notes";
+  const result = convertExternalDocuments("obsidian", { files: [{ path: "Title.md", title, markdown: title }] });
+  assert.equal(result.documents[0].title, "a".repeat(499));
+  assert.equal(result.documents[0].markdown, title);
+  assert.match(result.warnings[0], /shortened/);
+}
+
 const obsidian = convertExternalDocuments("obsidian", { files: [
   { path: "Notes/Start.md", markdown: [
     "---", "title: 'Project start'", "tags: [planning]", "---",

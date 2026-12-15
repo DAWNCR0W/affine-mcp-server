@@ -109,6 +109,12 @@ try {
   assert.equal(selectMarkdown('😀'.repeat(100000), { maxChars: 3 }).markdown, '😀😀…');
   const longBlock = { ...full.blocks.find(b => b.id === 'b02'), text: 'a'.repeat(79) + '😀b'.repeat(100000) };
   assert.equal(readBlockView(longBlock, 'outline').text, 'a'.repeat(79) + '😀');
+  for (const cluster of ['e\u0301', '👩🏽‍💻', '🇧🇷', 'कि']) {
+    const text = 'a'.repeat(79) + cluster + ' next';
+    assert.equal(readBlockView({ ...longBlock, text }, 'outline').text, 'a'.repeat(79));
+    assert.equal(selectMarkdown('a' + cluster + ' next', { maxChars: 3 }).markdown, 'a…');
+    assert.equal(readBlockView({ ...longBlock, text }, 'compact').text, text);
+  }
   console.log('PASS: last 3 of 10 dated sections, heading lookup, fenced/Setext headings and explicit truncation');
 
   for (const [name, args] of legacyCases.filter(([name]) => !['read_doc', 'export_doc_markdown', 'read_database_cells'].includes(name))) {

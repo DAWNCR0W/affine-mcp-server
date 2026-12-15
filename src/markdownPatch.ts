@@ -6,6 +6,7 @@ import { normalizeLinkedPageReferenceDeltas, richTextValueToDeltas } from "./mar
 import { hasUnsafeMarkdownLinkScheme } from "./markdown/safety.js";
 import type { MarkdownOperation, TextDelta } from "./markdown/types.js";
 import { ToolFailure } from "./util/mcp.js";
+import { wholeGraphemeSlice } from "./util/unicode.js";
 
 export type MarkdownBlockEdit = { blockId: string; markdown: string };
 export type MarkdownSection = { headingBlockId: string; markdown: string };
@@ -196,7 +197,7 @@ function nextBlockState(state: BlockState, operation: MarkdownOperation): BlockS
   };
 }
 
-function markdownPreview(state: BlockState): string {
+function markdownPreview(state: BlockState) {
   const rendered = renderBlocksToMarkdown({
     rootBlockIds: [state.id],
     blocksById: new Map([[state.id, {
@@ -205,7 +206,9 @@ function markdownPreview(state: BlockState): string {
       parentId: null, childIds: [], url: null, sourceId: null, caption: null, tableData: null,
     }]]),
   }).markdown;
-  return rendered.length > MAX_DIFF_CHARS ? rendered.slice(0, MAX_DIFF_CHARS - 1) + "…" : rendered;
+  const truncated = rendered.length > MAX_DIFF_CHARS;
+  const text = truncated ? wholeGraphemeSlice(rendered, 0, MAX_DIFF_CHARS - 1) + "…" : rendered;
+  return { text, truncated };
 }
 
 function sectionEdits(section: MarkdownSection, targets: Map<string, NativeTarget>): { id: string; operation: MarkdownOperation }[] {
@@ -235,6 +238,7 @@ export function planMarkdownPatch(doc: Y.Doc, request: PatchRequest): MarkdownPa
   const changes: MarkdownPatchChange[] = [];
   const writes: PlannedWrite[] = [];
   const warnings: string[] = [];
+  let shortened = false;
   const seen = new Set<string>();
   if ("edits" in request && request.edits.reduce((length, edit) => length + edit.markdown.length, 0) > MAX_PATCH_CHARS) {
     throw new ToolFailure(`Markdown patch text exceeds ${MAX_PATCH_CHARS} characters.`, "invalid_patch");
@@ -253,15 +257,18 @@ export function planMarkdownPatch(doc: Y.Doc, request: PatchRequest): MarkdownPa
     const next = nextBlockState(previous, operation);
     const hash = stateHash(next);
     const changed = stateHash(previous) !== hash;
-    changes.push({ blockId: id, kind: previous.type ?? previous.flavour, before: markdownPreview(previous), after: markdownPreview(next), changed, hash });
+    const before = markdownPreview(previous);
+    const after = markdownPreview(next);
+    shortened ||= before.truncated || after.truncated;
+    changes.push({ blockId: id, kind: previous.type ?? previous.flavour, before: before.text, after: after.text, changed, hash });
     if (changed) writes.push({
       block: target.block,
       state: next,
       textChanged: JSON.stringify(previous.deltas) !== JSON.stringify(next.deltas),
     });
   }
-  if (changes.some(change => change.before.endsWith("…") || change.after.endsWith("…"))) {
-    warnings.push("Some Markdown previews may be shortened. Hashes cover the complete selected block content.");
+  if (shortened) {
+    warnings.push("Some Markdown previews were shortened. Hashes cover the complete selected block content.");
   }
   return { changes, writes, warnings };
 }

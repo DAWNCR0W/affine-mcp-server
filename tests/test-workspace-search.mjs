@@ -28,7 +28,8 @@ function add(id, flavour, children, fields = {}) {
 }
 const richText = value => new Y.Text(value);
 add("page", "affine:page", ["note", "surface", "canvas-note"], { "prop:title": richText("Release fixture " + "a".repeat(260) + " rare-title-needle") });
-add("note", "affine:note", ["sentence", "greek", "table", "database"]);
+add("note", "affine:note", ["sentence", "greek", "multilingual", "table", "database"]);
+add("multilingual", "affine:paragraph", [], { "prop:text": richText("版本 发布计划 · 開発 スケジュール · Протокол · مراجعة") });
 add("sentence", "affine:paragraph", [], { "prop:text": richText("앞부분. 첫 회의록  릴리스 일정은 월요일.".normalize("NFD")) });
 add("greek", "affine:paragraph", [], { "prop:text": richText("ΟΣΑ literal [a.] text") });
 add("canvas-note", "affine:note", ["canvas-note-text"], { "prop:displayMode": "edgeless" });
@@ -222,6 +223,10 @@ try {
   assert(!JSON.stringify(indexed).includes("Restricted"));
   assert(!JSON.stringify(indexed).includes("Root record"));
 
+  const complete = await search({ query: "release", limit: 1 });
+  assert.equal(complete.status, "matches", "a full page with no candidates left is complete");
+  assert.equal(complete.coverage.resultLimitReached, false);
+  assert.deepEqual(complete.warnings, []);
   saturateIndex = true;
   const narrowed = await search({ query: "release", limit: 1 });
   assert.deepEqual(narrowed.results.map(result => result.docId), [visible]);
@@ -351,6 +356,7 @@ try {
   const limited = await search({ query: "릴리스 일정", docIds: [visible], limit: 1 });
   assert.equal(limited.results.length, 1);
   assert.equal(limited.coverage.resultLimitReached, true);
+  assert.match(limited.warnings.join(" "), /mode "local".*pagination/);
   assert.equal((await search({ query: "orphan-only", docIds: [visible] })).results.length, 0);
 
   localizedDocumentErrors = true;
@@ -362,6 +368,16 @@ try {
   const greek = await search({ query: "ΟΣ", docIds: [visible] });
   assert.equal(greek.results[0]?.snippet, "ΟΣΑ literal [a.] text");
   assert.equal((await search({ query: "[a.]", docIds: [visible] })).results[0]?.locator.blockId, "greek");
+  for (const query of ["版本发布计划", "開発スケジュール"]) {
+    const scoped = { query, docIds: [visible, inaccessible], kinds: ["block"] };
+    assert.deepEqual((await search(scoped)).results, [], "a default scoped scan requires literal spacing");
+    for (const mode of ["local", "hybrid"]) {
+      const result = await search({ ...scoped, mode });
+      assert.equal(result.coverage.skippedDocuments, 1);
+      assert.deepEqual(result.results.map(hit => [hit.locator.blockId, hit.match]), [["multilingual", "spacing"]]);
+      assert.ok(!JSON.stringify(result).includes(inaccessible));
+    }
+  }
   assert.equal(findWorkspaceSearchSnippet("Α " + "İ".repeat(81) + "needle" + "x".repeat(300), "needle")?.includes("needle"), true);
   const title = (await search({ query: "rare-title-needle", docIds: [visible], kinds: ["title"] })).results[0];
   assert.equal(title.title.length, 240);

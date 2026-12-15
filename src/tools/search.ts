@@ -3,13 +3,12 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
 import { createLocalWorkspaceSearch, searchStatus } from "../localWorkspaceSearch.js";
+import { createSearchMatcher } from "../searchText.js";
 import { text, ToolFailure } from "../util/mcp.js";
 import {
   collectWorkspaceSearchCorpus,
-  findWorkspaceSearchSnippet,
   MAX_SCAN_DOCUMENTS,
   MAX_SEARCH_LIMIT,
-  normalizeWorkspaceSearchText,
   SEARCH_KINDS,
   searchWorkspaceIndex,
   validSearchId,
@@ -25,7 +24,7 @@ export function registerSearchTools(server: McpServer, gql: GraphQLClient, defau
     description: "Search AFFiNE content. Auto uses the server index and falls back to permission-checked local search if unavailable. Local and hybrid need no document IDs or search provider. Check status and follow coverage.nextCursor before concluding there are no matches.",
     inputSchema: {
       workspaceId: id.optional(),
-      query: z.string().trim().min(1).max(300).describe("Search text. Local and hybrid also match Hangul across spacing variations."),
+      query: z.string().trim().min(1).max(300).describe("Unicode search text. Local and hybrid also match spacing variations within Chinese, Japanese, Korean, Thai, Lao, Khmer and Myanmar text."),
       mode: z.enum(["auto", "indexed", "scan", "local", "hybrid"]).optional().describe("Auto by default. Indexed requires the server index. Scan requires docIds. Local matches text. Hybrid adds offline topic ranking."),
       docIds: z.array(id).min(1).max(MAX_SCAN_DOCUMENTS).optional().describe("Restrict the search to these documents. Defaults to scan when supplied."),
       limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional().describe("Maximum results per page. Defaults to 20."),
@@ -85,11 +84,11 @@ export function registerSearchTools(server: McpServer, gql: GraphQLClient, defau
       kinds: args.kinds,
       signal,
     });
-    const needle = normalizeWorkspaceSearchText(args.query);
+    const matchText = createSearchMatcher(args.query);
     const results = [];
     let resultLimitReached = false;
     for (const { text: content, ...hit } of entries) {
-      const snippet = findWorkspaceSearchSnippet(content, needle);
+      const snippet = matchText(content)?.snippet;
       if (snippet === undefined) continue;
       if (results.length >= limit) {
         resultLimitReached = true;
@@ -104,6 +103,7 @@ export function registerSearchTools(server: McpServer, gql: GraphQLClient, defau
     const warnings = [];
     if (coverage.skippedDocuments > 0) warnings.push("Some selected documents could not be scanned.");
     if (coverage.corpusTruncated) warnings.push("The scan reached a size or time limit. Narrow the document scope and try again.");
+    if (resultLimitReached) warnings.push('More matches are available. Increase limit up to 50, narrow the scan or use mode "local" with the same docIds for pagination.');
     return text({
       workspaceId,
       mode,

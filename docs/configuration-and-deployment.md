@@ -232,7 +232,12 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_WS_CONNECT_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket connection, after optional discovery (at most `AFFINE_WS_INFO_TIMEOUT_MS`) |
 | `AFFINE_WS_ACK_TIMEOUT_MS` | No | `10000` | Environment-only milliseconds to wait for a workspace socket acknowledgement. Automatic registration reads share this budget across all attempts and delays. |
 
-Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Decisions expire after 60 seconds (5 seconds for unavailable metadata); at most 100 decisions are cached per process. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period. Discovery responses over 64 KiB follow the same unavailable-metadata fallback.
+Use whole milliseconds from 1 to 2,147,483,647 for the three WebSocket timeout
+settings above. Invalid values fall back to the documented defaults. If the
+compatibility string is missing or unrecognized, the result stays cached for
+five seconds. The next connection after expiry triggers a new discovery request.
+
+Discovery requests use the same resolved upstream Cookie/Bearer credentials as the socket, only at the server origin, with redirects blocked. Inbound MCP HTTP/OAuth client credentials are never used for discovery. Concurrent probes share one request per origin and upstream credential identity. Recognized versions stay cached for 60 seconds. Each process caches up to 100 decisions. Each probe, including its response body, has a separate `AFFINE_WS_INFO_TIMEOUT_MS` budget (2 seconds by default, enough for a fresh TLS round trip through a CDN), so a healthy legacy socket does not wait for the full connection timeout and a stalled `/info` costs at most one budget per cache period. Discovery responses over 64 KiB follow the same unavailable-metadata fallback.
 
 Batch joins subscribe to the workspace root and each document before reads, in batches of up to 100 entries. Subscriptions are scoped to the socket and reset after disconnect or `NOT_IN_SPACE`. On a batch document read that returns `NOT_IN_SPACE`, the client renews the subscription and retries the read once within the original timeout. It never replays a write for this error. Short-lived tool sockets do not reconnect automatically. Protocol-1 pushes send `intent: create` for both new documents and existing-document updates, matching AFFiNE's legacy upsert semantics.
 
@@ -257,7 +262,7 @@ Important note for AFFiNE Cloud:
 Prebuilt images are published to GHCR:
 
 - `ghcr.io/dawncr0w/affine-mcp-server:latest`
-- `ghcr.io/dawncr0w/affine-mcp-server:3.19.0`
+- `ghcr.io/dawncr0w/affine-mcp-server:3.20.0`
 
 Example:
 
@@ -270,7 +275,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.19.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.20.0
 ```
 
 Health endpoints:
@@ -435,6 +440,13 @@ When a managed host already runs the HTTP transport, use
 `affine-mcp-http-proxy` for a local stdio client instead of starting another
 full MCP server process. The bridge forwards one stdio session to the existing
 loopback `/mcp` listener and sends `DELETE /mcp` when stdin closes.
+
+For an event stream, the bridge forwards progress notifications immediately.
+The client can also answer a server request such as `ping` while a tool runs.
+Once the matching result or error arrives, the bridge closes that response
+stream and starts the next queued request. The same 16 MiB response limit and
+`AFFINE_MCP_HTTP_PROXY_TIMEOUT_MS` deadline cover the entire exchange, including
+progress events. A heartbeat does not reset the deadline.
 
 It requires `AFFINE_MCP_HTTP_TOKEN` in its inherited environment. Keep that
 token in the host/container environment: do not put it in a command line or

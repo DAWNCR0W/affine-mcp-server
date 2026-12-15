@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import { decodeDocumentSnapshotBase64 } from "./documentSnapshot.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { ToolFailure } from "./util/mcp.js";
+import { wholeGraphemeSlice } from "./util/unicode.js";
 import { hasDocumentAccess, validSearchId, waitForSearch } from "./workspaceSearch.js";
 import {
   connectWorkspaceSocket, joinWorkspace, listWorkspaceLifecycleDocs, loadDoc,
@@ -33,7 +34,7 @@ export type AuditPage = AuditTarget & {
   references: Set<string>;
 };
 
-type Status = "readable" | "unreadable" | "missing" | "trashed";
+type Status = "readable" | "unreadable" | "missing" | "trashed" | "unscanned";
 type Inventory = {
   scope: "selected_documents" | "visible_lifecycle_inventory" | "legacy_registered_inventory";
   targets: AuditTarget[];
@@ -62,7 +63,7 @@ function titleValue(value: unknown): string | null {
 
 function displayTitle(value: string | null): string | null {
   if (!value || value.length <= 512) return value;
-  return value.slice(0, 511).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  return wholeGraphemeSlice(value, 0, 511) + "…";
 }
 
 function readNativeUpdate(update: Uint8Array): Y.Doc {
@@ -77,7 +78,7 @@ function readNativeUpdate(update: Uint8Array): Y.Doc {
   }
 }
 
-function localInlineDocId(raw: unknown, context: AuditLinkContext | undefined): string | undefined {
+function localDocumentLink(raw: unknown, context: AuditLinkContext | undefined): string | undefined {
   if (typeof raw !== "string" || !context) return;
   const value = raw.trim();
   try {
@@ -109,7 +110,7 @@ function collectReferences(blocks: Y.Map<unknown>, rootId: string, context?: Aud
   function add(id: unknown) {
     if (typeof id === "string" && validSearchId(id)) references.add(id);
   }
-  function walk(value: unknown, depth = 0): void {
+  function walk(value: unknown, depth = 0, skipDatabaseCells = false): void {
     if (++values > MAX_NATIVE_VALUES || depth > MAX_NATIVE_DEPTH) throw new Error("Document audit read limit");
     const visit = (child: unknown) => walk(child, depth + 1);
     if (value instanceof Y.Text) {
@@ -122,8 +123,38 @@ function collectReferences(blocks: Y.Map<unknown>, rootId: string, context?: Aud
       const reference = fieldsValue(value, "reference");
       if (fieldsValue(reference, "type") === "LinkedPage") add(fieldsValue(reference, "pageId"));
       const attributes = fieldsValue(value, "attributes");
-      add(localInlineDocId(fieldsValue(attributes, "link"), context));
-      entries.forEach(([, child]) => visit(child));
+      add(localDocumentLink(fieldsValue(attributes, "link"), context));
+      for (const [key, child] of entries) {
+        if (skipDatabaseCells && key === "prop:cells") continue;
+        visit(child);
+      }
+    }
+  }
+  function walkDatabaseCells(block: Y.Map<unknown>, rowIds: string[]): void {
+    const stored = block.get("prop:columns");
+    const columns = stored instanceof Y.Array ? stored.toArray() : stored;
+    if (!Array.isArray(columns)) return;
+    const types = new Map<string, unknown>();
+    for (const column of columns) {
+      const id = fieldsValue(column, "id");
+      if (typeof id === "string") types.set(id, fieldsValue(column, "type"));
+    }
+    // Deleted rows and columns can leave cell records behind. Visit only
+    // populated cells of current rows instead of building a dense grid.
+    const cells = block.get("prop:cells");
+    for (const rowId of new Set(rowIds)) {
+      if (!(blocks.get(rowId) instanceof Y.Map)) continue;
+      const row = nativeFields(fieldsValue(cells, rowId));
+      if (!row) continue;
+      if (++values > MAX_NATIVE_VALUES) throw new Error("Document audit read limit");
+      for (const [id, cell] of row) {
+        if (!types.has(id)) {
+          if (++values > MAX_NATIVE_VALUES) throw new Error("Document audit read limit");
+          continue;
+        }
+        if (types.get(id) === "link") add(localDocumentLink(fieldsValue(cell, "value"), context));
+        walk(cell, 3);
+      }
     }
   }
   const pending = [rootId];
@@ -138,11 +169,14 @@ function collectReferences(blocks: Y.Map<unknown>, rootId: string, context?: Aud
     if (flavour === "affine:embed-linked-doc" || flavour === "affine:embed-synced-doc") {
       add(block.get("prop:pageId"));
     }
-    walk(block);
+    if (flavour === "affine:bookmark") add(localDocumentLink(block.get("prop:url"), context));
+    walk(block, 0, flavour === "affine:database");
     const children = block.get("sys:children");
     const childIds = children instanceof Y.Array ? children.toArray() : children;
     if (Array.isArray(childIds)) {
-      for (const child of childIds.flat(1)) if (typeof child === "string") pending.push(child);
+      const ids = childIds.flat(1).filter((child): child is string => typeof child === "string");
+      if (flavour === "affine:database") walkDatabaseCells(block, ids);
+      for (const child of ids) pending.push(child);
     }
   }
   return references;
@@ -321,6 +355,7 @@ export function summarizeWorkspaceAudit(
     const trashed: string[] = [];
     let unreadable = 0;
     let outsideScope = 0;
+    let unscanned = 0;
     for (const target of page.references) {
       if (target === page.docId) continue;
       switch (statuses.get(target)) {
@@ -328,16 +363,21 @@ export function summarizeWorkspaceAudit(
         case "missing": broken.push(target); break;
         case "trashed": trashed.push(target); break;
         case "unreadable": unreadable++; break;
+        case "unscanned": unscanned++; break;
         default: outsideScope++; break;
       }
     }
-    if (broken.length || trashed.length || unreadable || outsideScope) {
-      referenceIssues.push({ sourceDocId: page.docId, brokenTargetDocIds: broken, trashedTargetDocIds: trashed, unreadableTargets: unreadable, outsideScopeTargets: outsideScope });
+    if (broken.length || trashed.length || unreadable || outsideScope || unscanned) {
+      referenceIssues.push({
+        sourceDocId: page.docId, brokenTargetDocIds: broken, trashedTargetDocIds: trashed,
+        unreadableTargets: unreadable, outsideScopeTargets: outsideScope,
+        ...(unscanned ? { unscannedTargets: unscanned } : {}),
+      });
     }
   }
   const incomingBacklinks = [...incoming].map(([docId, sourceDocIds]) => ({ docId, sourceDocIds }));
-  const orphanCandidates = incomingBacklinks
-    .filter(item => !item.sourceDocIds.length && !pages.find(page => page.docId === item.docId)?.inTrash)
+  const orphanCandidates = pages
+    .filter(page => !incoming.get(page.docId)?.length && !page.inTrash)
     .map(({ docId }) => ({ docId, reason: "no_incoming_links_from_audited_documents" }));
 
   const warnings = ["Hidden, unreadable, and unscanned documents may still link to these pages. Treat orphan candidates as review items."];
@@ -444,6 +484,9 @@ export async function auditWorkspace(gql: AuditGraphQL, input: AuditInput, calle
           break;
         }
       }
+    }
+    if (truncated) {
+      for (const target of inventory.targets.slice(targetIndex)) statuses.set(target.docId, "unscanned");
     }
     const nextOffset = truncated && inventory.scope !== "selected_documents"
       ? (offset ?? 0) + targetIndex

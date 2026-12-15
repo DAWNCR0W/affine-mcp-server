@@ -78,6 +78,48 @@ const inline = inspectAuditPage(makePage("inline", "Root", [], "", [
 ]), { docId: "inline" }, { workspaceId, baseUrl });
 assert.deepEqual([...inline.references], ["local-page", "same-origin", "native-uri", "desktop-link", "plain-native-link"]);
 
+function linkedBlocks(useMaps) {
+  const doc = new Y.Doc();
+  const blocks = doc.getMap("blocks");
+  const record = fields => useMaps ? new Y.Map(Object.entries(fields)) : fields;
+  const columns = [
+    record({ id: "related", type: "link" }),
+    record({ id: "text", type: "rich-text" }),
+    record({ id: "external", type: "link" }),
+  ];
+  const columnList = new Y.Array();
+  if (useMaps) columnList.push(columns);
+  blocks.set("page", new Y.Map([
+    ["sys:flavour", "affine:page"], ["sys:children", ["database", "bookmark"]],
+  ]));
+  blocks.set("bookmark", new Y.Map([
+    ["sys:flavour", "affine:bookmark"],
+    ["prop:url", "/prefix/workspace/audit-workspace/bookmark-target?mode=edgeless#heading"],
+  ]));
+  blocks.set("database", new Y.Map([
+    ["sys:flavour", "affine:database"], ["sys:children", ["row", "missing-row"]],
+    ["prop:columns", useMaps ? columnList : columns],
+    ["prop:cells", record({
+      row: record({
+        related: record({ value: "affine://doc/link-target" }),
+        text: record({ value: "affine://doc/literal-text" }),
+        external: record({ value: "https://elsewhere.example/prefix/workspace/audit-workspace/external" }),
+        removed: record({ value: "affine://doc/removed-column" }),
+      }),
+      "missing-row": record({ related: record({ value: "affine://doc/missing-row-target" }) }),
+      deleted: record({ related: record({ value: "affine://doc/deleted-row" }) }),
+    })],
+  ]));
+  blocks.set("row", new Y.Map([["sys:flavour", "affine:paragraph"]]));
+  const update = Y.encodeStateAsUpdate(doc);
+  doc.destroy();
+  return update;
+}
+for (const useMaps of [true, false]) {
+  const page = inspectAuditPage(linkedBlocks(useMaps), { docId: "links" }, { workspaceId, baseUrl });
+  assert.deepEqual([...page.references].sort(), ["bookmark-target", "link-target"]);
+}
+
 function surfacePage(populated) {
   const document = new Y.Doc();
   const blocks = document.getMap("blocks");
@@ -187,16 +229,28 @@ try {
   assert.deepEqual(inventory.referenceIssues.find(row => row.sourceDocId === nativePageId)?.trashedTargetDocIds, [archivedId]);
   assert.equal(inventory.coverage.nextOffset, null);
 
+  const prefix = "x".repeat(509);
+  snapshots.set("long-title", makePage("long-title", prefix + "👩🏽‍💻 notes", []));
+  const longTitle = await auditWorkspace(gql, { workspaceId, docIds: ["long-title"] });
+  assert.equal(longTitle.documents[0].title, prefix + "…");
+
   const budgetIds = Array.from({ length: 8 }, (_, index) => `budget-${index}`);
   snapshots.set(workspaceId, makeInventory(budgetIds));
   const padding = "a".repeat(3_500_000);
-  for (const docId of budgetIds.slice(1, 6)) snapshots.set(docId, makePage(docId, "Budget", [], padding));
+  for (const docId of budgetIds.slice(1, 6)) {
+    const links = docId === budgetIds[1] ? [budgetIds[5], budgetIds[7], outsideId] : [];
+    snapshots.set(docId, makePage(docId, "Budget", links, padding));
+  }
   snapshots.set(budgetIds[6], Buffer.alloc(4 * 1024 * 1024 + 1));
   snapshots.set(budgetIds[7], makePage(budgetIds[7], "Last", []));
   const budgetPage = await auditWorkspace(gql, { workspaceId, offset: 1 });
   assert.equal(budgetPage.coverage.truncated, true);
   assert.equal(budgetPage.coverage.scannedDocuments, 4);
   assert.equal(budgetPage.coverage.nextOffset, 5, "resume on the first page that did not fit");
+  assert.deepEqual(budgetPage.referenceIssues, [{
+    sourceDocId: budgetIds[1], brokenTargetDocIds: [], trashedTargetDocIds: [],
+    unreadableTargets: 0, outsideScopeTargets: 1, unscannedTargets: 2,
+  }], "targets beyond the byte budget have no read verdict");
   assert.equal(observedLoads.at(-1), budgetIds[5]);
   observedLoads.length = 0;
   const remainder = await auditWorkspace(gql, { workspaceId, offset: budgetPage.coverage.nextOffset });

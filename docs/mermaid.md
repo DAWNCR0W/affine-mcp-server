@@ -12,18 +12,18 @@ requirements.
 the same as `TB`, the default. A node without an explicit label displays its ID.
 Use `A[Label]` for a rectangle, `A(Label)` or `A([Label])` for a rounded shape,
 `A((Label))` for an ellipse, and `A{Question?}` for a diamond. Quote labels with
-punctuation or Unicode, as in `A["예약 확인"]`. A later explicit declaration of the
+punctuation or Unicode, as in `A["Check booking"]`. A later explicit declaration of the
 same ID replaces its label and shape.
 
 Use `-->` for an arrow and `---` for a line. Add an edge label with
-`A -->|승인| B` or `A -- 승인 --> B`. The same label forms work for an undirected
+`A -->|Approved| B` or `A -- Approved --> B`. The same label forms work for an undirected
 line. A line can chain edges, and semicolons can separate statements.
 
 ```mermaid
 flowchart LR
-  Request["예약 접수"] --> Eligible{"이용 자격 확인?"}
-  Eligible -->|예| Confirm(["예약 확정"])
-  Eligible -->|아니오| Review["담당자 확인"]
+  Request["Booking request"] --> Eligible{"Eligible?"}
+  Eligible -->|Yes| Confirm(["Confirm booking"])
+  Eligible -->|No| Review["Manual review"]
   Review --> Eligible
 ```
 
@@ -35,12 +35,12 @@ unique. The outline is imported with left-to-right placement and editable lines.
 
 ```mermaid
 mindmap
-  root(("서비스 준비"))
-    운영 설정
-      노선 등록
-      일정 확인
-    사용자 검수
-      예약 테스트
+  root(("Service launch"))
+    Set up operations
+      Add routes
+      Check schedules
+    User testing
+      Test a booking
 ```
 
 ## Limits and errors

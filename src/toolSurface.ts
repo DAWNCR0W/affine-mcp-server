@@ -1,6 +1,5 @@
-import type { ServerConfig } from "./config.js";
+import { nativeMode, type ServerConfig } from "./config.js";
 import { createAccessPolicy } from "./accessPolicy.js";
-import { nativeMode } from "./nativeMcp.js";
 import { createToolFilterEnvironment } from "./oauthServicePolicy.js";
 
 export const ALL_TOOLS = [

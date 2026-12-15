@@ -21,6 +21,9 @@ npm ci
 npm run build
 ```
 
+Keep the README and its examples in English. Put multilingual input samples
+in regression tests so contributors can exercise the behavior directly.
+
 ## Local Validation
 
 Run these before opening a PR:

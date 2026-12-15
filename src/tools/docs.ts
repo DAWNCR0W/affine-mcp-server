@@ -43,10 +43,12 @@ import { secureAffineId, secureRandomInt31 } from "../util/random.js";
 import { currentDocumentRevision, staleDocumentRevision } from "../toolCoordination.js";
 import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "../util/documentRevision.js";
 import { activeDocumentMutation } from "../util/documentMutation.js";
-import { unicodeLiteralPattern } from "../workspaceSearch.js";
+import { findOriginalMatch, unicodeLiteralPattern } from "../searchText.js";
+import { wholeGraphemeSlice } from "../util/unicode.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   assertSyncWritable,
+  WS_ACK_TIMEOUT_MS,
   wsUrlFromGraphQLEndpoint,
   connectWorkspaceSocket,
   isTransientWorkspaceMetadataError,
@@ -70,6 +72,7 @@ import { parseMarkdownToOperations } from "../markdown/parse.js";
 import { renderBlocksToMarkdown } from "../markdown/render.js";
 import { implicitDatabaseViewColumnWidth, registerDatabaseMutationTools } from "./databaseMutation.js";
 import { addBatch, compactSurfaceElement, isValidSurfaceIndex, type BatchItem } from "./surfaceBatch.js";
+import { databasePageInput, databasePage, compareDatabaseKeys, type DatabasePageInput } from "./databasePage.js";
 import { registerDatabaseSyncTools, type DatabaseCsvExportInput, type DatabaseSyncInput } from "./databaseSync.js";
 import { formatDatabaseCsv, MAX_DATABASE_SYNC_COLUMNS, MAX_DATABASE_SYNC_ROWS, parseDatabaseCsv, unescapeDatabaseCsvText } from "../databaseSyncCsv.js";
 import { normalizeDatabaseNumericKey, normalizeDatabaseSyncValue } from "../databaseSyncValues.js";
@@ -81,6 +84,7 @@ import {
   richTextValueToString,
 } from "../markdown/richText.js";
 import { buildMarkdownFrontmatter } from "../markdown/safety.js";
+import { extractTableData, readTableCell, readTableColumnWidth, type TableStorage } from "../nativeTable.js";
 import { registerTableMutationTools, writableTableLayout, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, MAX_TABLE_CELLS } from "./tableMutation.js";
 import type { MarkdownOperation, MarkdownRenderableBlock, TextDelta } from "../markdown/types.js";
 import { addOrganizeLinkToFolder, generateFractionalIndexingKeyBetween } from "./organize.js";
@@ -787,7 +791,7 @@ type UpdateTableColumnWidthsInput = {
 
 export const TABLE_COLUMN_MIN_WIDTH = 60;
 export const TABLE_COLUMN_MAX_WIDTH = 4096;
-type TableStorage = "nested" | "flat";
+export { readTableColumnWidth };
 
 /** Narrow unknown JSON values to plain records without matching Yjs shared types. */
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -803,35 +807,6 @@ export function totalTableColumnWidth(
   return widths.every(width => width !== null)
     ? widths.reduce((sum, width) => sum + (width ?? 0), 0)
     : null;
-}
-
-/** Read a native table width without changing its nested, object, or flat storage shape. */
-export function readTableColumnWidth(
-  block: Y.Map<any>,
-  columnId: string,
-  storage?: TableStorage,
-): number | null {
-  const columns = block.get("prop:columns");
-  if (storage !== "flat" && columns instanceof Y.Map) {
-    const column = columns.get(columnId);
-    const width = column instanceof Y.Map
-      ? column.get("width")
-      : column && typeof column === "object"
-        ? (column as Record<string, unknown>).width
-        : undefined;
-    return typeof width === "number" && Number.isFinite(width) ? width : null;
-  }
-
-  if (storage !== "flat" && isPlainObjectRecord(columns)) {
-    const column = columns[columnId];
-    const width = isPlainObjectRecord(column)
-      ? column.width
-      : undefined;
-    return typeof width === "number" && Number.isFinite(width) ? width : null;
-  }
-
-  const width = block.get(`prop:columns.${columnId}.width`);
-  return typeof width === "number" && Number.isFinite(width) ? width : null;
 }
 
 /** Write a native table width while preserving the column container's storage shape. */
@@ -1573,9 +1548,13 @@ export function registerDocTools(
 
   function canonicalDeltas(content: string | TextDelta[], isHeader = false): TextDelta[] {
     const doc = new Y.Doc();
-    const value = isHeader ? makeTableCellText(content, true) : makeText(content);
-    doc.getMap("root").set("text", value);
-    return richTextValueToDeltas(value) ?? [];
+    try {
+      const value = isHeader ? makeTableCellText(content, true) : makeText(content);
+      doc.getMap("root").set("text", value);
+      return richTextValueToDeltas(value) ?? [];
+    } finally {
+      doc.destroy();
+    }
   }
 
   function canonicalTextDeltas(content: TextDelta[]): TextDelta[] {
@@ -1594,28 +1573,19 @@ export function registerDocTools(
     return makeText(delta);
   }
 
-  /**
-   * Extract inline LinkedPage reference IDs from native text or normalized
-   * legacy deltas. AFFiNE stores the page ID in the sentinel delta's attributes.
-   */
-  function extractLinkedPageRefs(propText: unknown, legacyDeltas: TextDelta[] = []): string[] {
-    const delta = propText instanceof Y.Text ? propText.toDelta() : legacyDeltas;
-    const refs: string[] = [];
-    for (const d of delta) {
+  // Read native formatting once. Legacy rows can store the same references
+  // as plain delta arrays. Native embeds can also carry a reference on their own.
+  function readReferencedText(value: unknown) {
+    const native = value instanceof Y.Text ? value.toDelta() : undefined;
+    const deltas = richTextValueToDeltas(native ?? value) ?? [];
+    const linkedDocIds: string[] = [];
+    for (const d of native ?? deltas) {
       const reference = d.attributes?.reference;
       if (reference?.type === "LinkedPage" && typeof reference.pageId === "string" && reference.pageId.length > 0) {
-        refs.push(reference.pageId);
+        linkedDocIds.push(reference.pageId);
       }
     }
-    return refs;
-  }
-
-  /**
-   * Extract a linked-doc page ID from a database row block's prop:text,
-   * if it contains a LinkedPage reference delta. Returns null otherwise.
-   */
-  function readLinkedDocId(rowBlock: Y.Map<any>): string | null {
-    return extractLinkedPageRefs(rowBlock.get("prop:text"))[0] ?? null;
+    return { text: deltas.map(d => d.insert).join(""), deltas, linkedDocIds };
   }
 
   function asText(value: unknown): string {
@@ -1628,6 +1598,11 @@ export function registerDocTools(
     return value instanceof Y.Text || typeof value === "string"
       ? asText(value)
       : richTextValueToString(value);
+  }
+
+  function blockCaption(block: Y.Map<unknown>): string | null {
+    const caption = block.get("prop:caption");
+    return typeof caption === "string" ? caption : asBlockText(caption) || null;
   }
 
   function childIdsFrom(value: unknown): string[] {
@@ -1661,8 +1636,8 @@ export function registerDocTools(
         visited.add(blockId);
         const block = blocks.get(blockId);
         if (!(block instanceof Y.Map)) continue;
-        yield { id: blockId, block };
         const children = childIdsFrom(block.get("sys:children"));
+        yield { id: blockId, block, children };
         for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]!);
       }
     }
@@ -1673,14 +1648,7 @@ export function registerDocTools(
     if (text.length <= maxLength) return text;
     const context = Math.max(0, Math.floor((maxLength - matchLength) / 2));
     const start = Math.max(0, Math.min(matchIndex - context, text.length - maxLength));
-    const end = start + maxLength;
-    // Avoid returning half of a UTF-16 surrogate pair at either boundary.
-    const first = text.charCodeAt(start);
-    const last = text.charCodeAt(end - 1);
-    return text.slice(
-      start + Number(first >= 0xdc00 && first <= 0xdfff),
-      end - Number(last >= 0xd800 && last <= 0xdbff),
-    );
+    return wholeGraphemeSlice(text, start, start + maxLength);
   }
 
   function linkedPageTextOffset(value: unknown, pageId: string): number {
@@ -4175,7 +4143,7 @@ export function registerDocTools(
       name: asStringOrNull(raw.get("prop:name")),
       size: asNumberOrNull(raw.get("prop:size")),
       mimeType: asStringOrNull(raw.get("prop:type")),
-      caption: asStringOrNull(raw.get("prop:caption")),
+      caption: blockCaption(raw),
       embed: typeof embed === "boolean" ? embed : null,
     };
   }
@@ -4192,151 +4160,6 @@ export function registerDocTools(
       return Object.entries(value as Record<string, any>);
     }
     return [];
-  }
-
-  function extractTableData(block: Y.Map<any>): {
-    tableData: string[][];
-    tableCellDeltas: TextDelta[][][];
-    rowIds: string[];
-    columnIds: string[];
-    columnWidths: Array<number | null>;
-    storage: TableStorage;
-  } | null {
-    const compareOrder = (left: string, right: string) => {
-      if (left < right) return -1;
-      if (left > right) return 1;
-      return 0;
-    };
-    const rowsValue = block.get("prop:rows");
-    const columnsValue = block.get("prop:columns");
-    const cellsValue = block.get("prop:cells");
-    const mapField = (payload: unknown, field: string): unknown => {
-      if (payload instanceof Y.Map) return payload.get(field);
-      if (payload && typeof payload === "object") return (payload as any)[field];
-      return undefined;
-    };
-
-    let rowEntries = mapEntries(rowsValue)
-      .map(([rowId, payload]) => ({
-        rowId,
-        order:
-          typeof mapField(payload, "order") === "string"
-            ? mapField(payload, "order") as string
-            : rowId,
-      }))
-      .sort((a, b) => compareOrder(a.order, b.order));
-
-    let columnEntries = mapEntries(columnsValue)
-      .map(([columnId, payload]) => ({
-        columnId,
-        order:
-          typeof mapField(payload, "order") === "string"
-            ? mapField(payload, "order") as string
-            : columnId,
-        width: readTableColumnWidth(block, columnId),
-      }))
-      .sort((a, b) => compareOrder(a.order, b.order));
-
-    let cells = new Map<string, { text: string; deltas: TextDelta[] }>();
-    let storage: TableStorage = "nested";
-
-    if (rowEntries.length === 0 || columnEntries.length === 0) {
-      // Fallback: AFFiNE self-hosted stores table props as flat dot-notation keys
-      // directly on the block Y.Map instead of nested Y.Maps:
-      //   prop:rows.{rowId}.order
-      //   prop:columns.{colId}.order
-      //   prop:cells.{rowId}:{colId}.text  (Y.Text)
-      const flatRows = new Map<string, string>(); // rowId -> order
-      const flatColumns = new Map<string, string>(); // colId -> order
-      const flatCells = new Map<string, { text: string; deltas: TextDelta[] }>(); // rowId:colId -> content
-
-      block.forEach((value: unknown, key: string) => {
-        const rowMatch = key.match(/^prop:rows\.([^.]+)\.order$/);
-        if (rowMatch) {
-          flatRows.set(rowMatch[1], typeof value === "string" ? value : rowMatch[1]);
-          return;
-        }
-        const colMatch = key.match(/^prop:columns\.([^.]+)\.order$/);
-        if (colMatch) {
-          flatColumns.set(colMatch[1], typeof value === "string" ? value : colMatch[1]);
-          return;
-        }
-        const cellMatch = key.match(/^prop:cells\.([^.]+:[^.]+)\.text$/);
-        if (cellMatch) {
-          flatCells.set(cellMatch[1], {
-            text: richTextValueToString(value),
-            deltas: richTextValueToDeltas(value) ?? [],
-          });
-        }
-      });
-
-      if (flatRows.size > 0 && flatColumns.size > 0) {
-        storage = "flat";
-        rowEntries = Array.from(flatRows.entries())
-          .map(([rowId, order]) => ({ rowId, order }))
-          .sort((a, b) => compareOrder(a.order, b.order));
-        columnEntries = Array.from(flatColumns.entries())
-          .map(([columnId, order]) => ({
-            columnId,
-            order,
-            width: readTableColumnWidth(block, columnId, storage),
-          }))
-          .sort((a, b) => compareOrder(a.order, b.order));
-        cells = flatCells;
-      }
-    } else {
-      for (const [cellKey, payload] of mapEntries(cellsValue)) {
-        if (payload instanceof Y.Map) {
-          const textValue = payload.get("text");
-          cells.set(cellKey, {
-            text: richTextValueToString(textValue),
-            deltas: richTextValueToDeltas(textValue) ?? [],
-          });
-          continue;
-        }
-        if (payload instanceof Y.Text || typeof payload === "string") {
-          cells.set(cellKey, {
-            text: richTextValueToString(payload),
-            deltas: richTextValueToDeltas(payload) ?? [],
-          });
-          continue;
-        }
-        if (payload && typeof payload === "object" && "text" in payload) {
-          const textValue = (payload as any).text;
-          cells.set(cellKey, {
-            text: richTextValueToString(textValue),
-            deltas: richTextValueToDeltas(textValue) ?? [],
-          });
-        }
-      }
-    }
-
-    if (rowEntries.length === 0 || columnEntries.length === 0) {
-      return null;
-    }
-
-    const tableData: string[][] = [];
-    const tableCellDeltas: TextDelta[][][] = [];
-    for (const { rowId } of rowEntries) {
-      const row: string[] = [];
-      const rowDeltas: TextDelta[][] = [];
-      for (const { columnId } of columnEntries) {
-        const cell = cells.get(`${rowId}:${columnId}`);
-        row.push(cell?.text ?? "");
-        rowDeltas.push(cell?.deltas ?? []);
-      }
-      tableData.push(row);
-      tableCellDeltas.push(rowDeltas);
-    }
-
-    return {
-      tableData,
-      tableCellDeltas,
-      rowIds: rowEntries.map(({ rowId }) => rowId),
-      columnIds: columnEntries.map(({ columnId }) => columnId),
-      columnWidths: columnEntries.map(({ width }) => width),
-      storage,
-    };
   }
 
   function writeTableCellText(
@@ -4371,6 +4194,10 @@ export function registerDocTools(
     doc: Y.Doc,
     tagOptionsById: Map<string, WorkspaceTagOption> = new Map(),
     workspaceTags?: readonly string[],
+    decoded?: ReadonlyMap<string, {
+      childIds: string[]; text: string | null; deltas: TextDelta[];
+      tableData?: string[][]; tableCellDeltas?: TextDelta[][][];
+    }>,
   ): {
     title: string;
     tags: string[];
@@ -4383,7 +4210,6 @@ export function registerDocTools(
     const pageId = findBlockIdByFlavour(blocks, "affine:page");
     const noteId = findBlockIdByFlavour(blocks, "affine:note");
     const blocksById = new Map<string, MarkdownRenderableBlock>();
-    const visited = new Set<string>();
 
     let title = "";
     const rootBlockIds: string[] = [];
@@ -4391,7 +4217,7 @@ export function registerDocTools(
       const pageBlock = findBlockById(blocks, pageId);
       if (pageBlock) {
         title = asText(pageBlock.get("prop:title"));
-        rootBlockIds.push(...childIdsFrom(pageBlock.get("sys:children")));
+        for (const child of childIdsFrom(pageBlock.get("sys:children"))) rootBlockIds.push(child);
       }
     } else if (noteId) {
       rootBlockIds.push(noteId);
@@ -4403,51 +4229,33 @@ export function registerDocTools(
       }
     }
 
-    const visit = (blockId: string) => {
-      if (visited.has(blockId)) {
-        return;
-      }
-      visited.add(blockId);
-
-      const block = findBlockById(blocks, blockId);
-      if (!block) {
-        return;
-      }
-
-      const childIds = childIdsFrom(block.get("sys:children"));
-      const textValue = block.get("prop:text");
-      const table = block.get("sys:flavour") === "affine:table" ? extractTableData(block) : null;
+    // The renderer follows child IDs in document order. Build its lookup
+    // without recursively visiting descendants or decoding their text twice.
+    for (const [blockId, block] of blocks) {
+      if (!(block instanceof Y.Map)) continue;
+      const row = decoded?.get(blockId);
+      const childIds = row?.childIds ?? childIdsFrom(block.get("sys:children"));
+      const textDeltas = row?.deltas ?? richTextValueToDeltas(block.get("prop:text"));
+      const table = row ?? (block.get("sys:flavour") === "affine:table" ? extractTableData(block) : null);
       const entry: MarkdownRenderableBlock = {
         id: blockId,
         parentId: asStringOrNull(block.get("sys:parent")),
         flavour: asStringOrNull(block.get("sys:flavour")),
         type: asStringOrNull(block.get("prop:type")),
-        text: richTextValueToString(textValue) || null,
-        textDeltas: richTextValueToDeltas(textValue),
+        text: row ? row.text : textDeltas?.map(delta => delta.insert).join("") || null,
+        textDeltas,
         checked: typeof block.get("prop:checked") === "boolean" ? Boolean(block.get("prop:checked")) : null,
         language: asStringOrNull(block.get("prop:language")),
         childIds,
         url: asStringOrNull(block.get("prop:url")),
         sourceId: asStringOrNull(block.get("prop:sourceId")),
-        caption: asStringOrNull(block.get("prop:caption")),
+        caption: blockCaption(block),
         name: asStringOrNull(block.get("prop:name")),
         tableData: table?.tableData ?? null,
         tableCellDeltas: table?.tableCellDeltas ?? null,
         latex: asStringOrNull(block.get("prop:latex")),
       };
       blocksById.set(blockId, entry);
-
-      for (const childId of childIds) {
-        visit(childId);
-      }
-    };
-
-    for (const rootId of rootBlockIds) {
-      visit(rootId);
-    }
-
-    for (const [id] of blocks) {
-      visit(String(id));
     }
 
     return {
@@ -4651,7 +4459,7 @@ export function registerDocTools(
     if (text.length <= maxLength) {
       return text;
     }
-    return `${text.slice(0, maxLength - 1)}…`;
+    return `${wholeGraphemeSlice(text, 0, maxLength - 1)}…`;
   }
 
   function substituteTemplateVariables(input: string, ctx: NativeTemplateCloneContext): string {
@@ -4849,7 +4657,7 @@ export function registerDocTools(
     if (pageId) {
       const pageBlock = findBlockById(blocks, pageId);
       if (pageBlock) {
-        rootBlockIds.push(...childIdsFrom(pageBlock.get("sys:children")));
+        for (const child of childIdsFrom(pageBlock.get("sys:children"))) rootBlockIds.push(child);
       }
     } else if (noteId) {
       rootBlockIds.push(noteId);
@@ -5930,9 +5738,8 @@ export function registerDocTools(
     socket: WorkspaceSocket, workspaceId: string, ids: string[], allowUnavailable = false,
   ): Promise<Map<string, string | null>> {
     const titles = new Map<string, string | null>();
-    const ackTimeoutMs = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS);
     // A list page should keep its inventory even when upstream title reads stall.
-    const listBudget = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
+    const listBudget = Math.min(WS_ACK_TIMEOUT_MS, 5_000);
     const budgetMs = allowUnavailable ? listBudget : 15_000;
     const deadline = performance.now() + budgetMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -6907,6 +6714,60 @@ export function registerDocTools(
   const withWriteResponse = (name: string, handler: (args: any) => Promise<any>) => async (args: any) =>
     writeResponse(name, args.return, await handler(args));
 
+  // The UI often stores the hierarchy only on parents. Build the index
+  // lazily and share it across all returned blocks in the same snapshot.
+  function blockParentLookup(blocks: Y.Map<any>) {
+    let parentByChild: Map<string, string> | undefined;
+    return (blockId: string, raw: Y.Map<any>): string | null => {
+      const explicit = raw.get("sys:parent");
+      if (typeof explicit === "string" && explicit.trim()) return explicit;
+      if (!parentByChild) {
+        parentByChild = new Map();
+        for (const [parentId, block] of blocks) {
+          if (!(block instanceof Y.Map)) continue;
+          for (const childId of childIdsFrom(block.get("sys:children"))) {
+            if (!parentByChild.has(childId)) parentByChild.set(childId, parentId);
+          }
+        }
+      }
+      return parentByChild.get(blockId) ?? null;
+    };
+  }
+
+  async function withDocumentRead<T>(
+    workspaceId: string,
+    docId: string,
+    read: (source: {
+      doc: Y.Doc | null;
+      registered: boolean;
+      tagOptionsById: Map<string, WorkspaceTagOption>;
+      workspaceTags?: string[];
+    }) => T,
+  ) {
+    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+    const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    const doc = new Y.Doc();
+    const workspaceDoc = new Y.Doc();
+    try {
+      await joinWorkspace(socket, workspaceId);
+      const workspace = await loadDoc(socket, workspaceId, workspaceId);
+      if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing);
+      const page = workspacePageById(workspaceDoc, docId);
+      const snapshot = await loadDoc(socket, workspaceId, docId);
+      if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing);
+      return await read({
+        doc: snapshot.missing ? doc : null,
+        registered: page !== null,
+        tagOptionsById: getWorkspaceTagOptionMaps(workspaceDoc.getMap("meta")).byId,
+        workspaceTags: page ? getStringArray(getTagArray(page)) : undefined,
+      });
+    } finally {
+      workspaceDoc.destroy();
+      doc.destroy();
+      socket.disconnect();
+    }
+  }
+
   /** Read document blocks, plain text and optional markdown. */
   const readDocHandler = async (parsed: { workspaceId?: string; docId: string; includeMarkdown?: boolean; blockIds?: string[] } & ReadOptions) => {
     validateReadSelection(parsed);
@@ -6917,31 +6778,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    const doc = new Y.Doc();
-    const workspaceDoc = new Y.Doc();
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      let registered = false;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
-        const workspaceMeta = workspaceDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-        registered = isDocumentRegistered(workspaceDoc, parsed.docId);
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, registered, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           title: null,
@@ -6956,148 +6794,79 @@ export function registerDocTools(
         });
       }
 
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, registered);
 
       const tags = resolveTagLabels(getDocumentTagValues(doc, workspaceTags), tagOptionsById);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const pageId = findBlockIdByFlavour(blocks, "affine:page");
-      const noteId = findBlockIdByFlavour(blocks, "affine:note");
-      const visited = new Set<string>();
-      let parentByChild: Map<string, string> | undefined;
-      const parentFromChildren = (blockId: string): string | null => {
-        if (!parentByChild) {
-          parentByChild = new Map();
-          for (const [parentId, block] of blocks) {
-            if (!(block instanceof Y.Map)) continue;
-            for (const childId of childIdsFrom(block.get("sys:children"))) {
-              if (!parentByChild.has(childId)) parentByChild.set(childId, parentId);
-            }
-          }
-        }
-        return parentByChild.get(blockId) ?? null;
-      };
-      const blockRows: Array<{
-        id: string;
-        parentId: string | null;
-        flavour: string | null;
-        type: string | null;
-        text: string | null;
-        deltas: TextDelta[];
-        tableData?: string[][];
-        tableCellDeltas?: TextDelta[][][];
-        tableColumnWidths?: Array<number | null>;
-        linkedDocIds: string[];
-        checked: boolean | null;
-        language: string | null;
-        preview: boolean | null;
-        calloutIcon?: string | null;
-        calloutColor?: string | null;
-        childIds: string[];
-        sourceId?: string | null;
-        blobUri?: string | null;
-        caption?: string | null;
-        bounds?: ReturnType<typeof parseXywhString>;
-        name?: string | null;
-        size?: number | null;
-        mimeType?: string | null;
-        embed?: boolean | null;
-      }> = [];
+      const parentFor = blockParentLookup(blocks);
+      const structure = [];
       let title = "";
       let totalBlockCount = 0;
-
-      const visit = (blockId: string): string[] => {
-        if (visited.has(blockId)) return [];
-        visited.add(blockId);
-
-        const raw = blocks.get(blockId);
-        if (!(raw instanceof Y.Map)) return [];
-
+      for (const { id, block, children } of orderedBlocks(blocks)) {
         totalBlockCount++;
-        const childIds = childIdsFrom(raw.get("sys:children"));
-        if (requestedBlockIds === undefined || requestedBlockIds.delete(blockId)) {
-          const flavour = raw.get("sys:flavour");
-          const explicitParent = raw.get("sys:parent");
-          const parentId = typeof explicitParent === "string" && explicitParent.trim()
-            ? explicitParent
-            : parentFromChildren(blockId);
-          const type = raw.get("prop:type");
-          const propText = raw.get("prop:text");
-          const textValue = asBlockText(propText);
-          const deltas = richTextValueToDeltas(propText) ?? [];
-          const table = flavour === "affine:table" ? extractTableData(raw) : null;
-          const linkedDocIds = extractLinkedPageRefs(propText, deltas);
-          const language = raw.get("prop:language");
-          const preview = raw.get("prop:preview");
-          const checked = raw.get("prop:checked");
-
-          if (flavour === "affine:page") {
-            title = asText(raw.get("prop:title")) || title;
-          }
-
-          blockRows.push({
-            id: blockId,
-            parentId,
-            flavour: typeof flavour === "string" ? flavour : null,
-            type: typeof type === "string" ? type : null,
-            text: textValue.length > 0 ? textValue : null,
-            deltas,
-            ...(table ? {
-              tableData: table.tableData,
-              tableCellDeltas: table.tableCellDeltas,
-              tableColumnWidths: table.columnWidths,
-            } : {}),
-            linkedDocIds,
-            checked: typeof checked === "boolean" ? checked : null,
-            language: typeof language === "string" ? language : null,
-            preview: typeof preview === "boolean" ? preview : null,
-            ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
-            childIds,
-            ...(flavour === "affine:image"
-              ? (() => {
-                  const sourceId = asStringOrNull(raw.get("prop:sourceId"));
-                  return {
-                    sourceId,
-                    blobUri: blobUriOrNull(sourceId),
-                    caption: asStringOrNull(raw.get("prop:caption")),
-                    bounds: parseXywhString(raw.get("prop:xywh")),
-                  };
-                })()
-              : flavour === "affine:attachment"
-                ? readAttachmentFields(raw)
-                : {}),
-          });
-        }
-
-        return childIds;
-      };
-
-      const visitFrom = (rootId: string) => {
-        const pending = [rootId];
-        while (pending.length > 0) {
-          const childIds = visit(pending.pop()!);
-          for (let index = childIds.length - 1; index >= 0; index--) {
-            pending.push(childIds[index]);
-          }
-        }
-      };
-
-      if (pageId) {
-        visitFrom(pageId);
-      } else if (noteId) {
-        visitFrom(noteId);
+        if (requestedBlockIds && !requestedBlockIds.delete(id)) continue;
+        const flavour = block.get("sys:flavour");
+        const type = block.get("prop:type");
+        if (flavour === "affine:page") title = asText(block.get("prop:title")) || title;
+        structure.push({
+          id, raw: block, childIds: children, parentId: parentFor(id, block),
+          flavour: typeof flavour === "string" ? flavour : null,
+          type: typeof type === "string" ? type : null,
+        });
       }
-      for (const [id] of blocks) {
-        const blockId = String(id);
-        if (!visited.has(blockId)) {
-          visitFrom(blockId);
-        }
-      }
+
+      // Section and pagination decisions require topology, not formatted
+      // text or table cells. Only materialize content in the selected window.
+      const full = parsed.view === undefined || parsed.view === "full";
+      const selectedBlocks = selectReadBlocks(structure, parsed).map(({ id, raw, childIds, parentId, flavour, type }) => {
+        const value = raw.get("prop:text");
+        const { text: textValue, deltas, linkedDocIds } = parsed.view === "outline" && !parsed.includeMarkdown
+          ? { text: asBlockText(value), deltas: [], linkedDocIds: [] }
+          : readReferencedText(value);
+        const table = (full || parsed.includeMarkdown) && flavour === "affine:table" ? extractTableData(raw) : null;
+        const language = raw.get("prop:language");
+        const preview = raw.get("prop:preview");
+        const checked = raw.get("prop:checked");
+
+        return {
+          id,
+          parentId,
+          flavour,
+          type,
+          text: textValue.length > 0 ? textValue : null,
+          deltas,
+          ...(table ? {
+            tableData: table.tableData,
+            tableCellDeltas: table.tableCellDeltas,
+            tableColumnWidths: table.columnWidths,
+          } : {}),
+          linkedDocIds,
+          checked: typeof checked === "boolean" ? checked : null,
+          language: typeof language === "string" ? language : null,
+          preview: typeof preview === "boolean" ? preview : null,
+          ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
+          childIds,
+          ...(flavour === "affine:image"
+            ? (() => {
+                const sourceId = asStringOrNull(raw.get("prop:sourceId"));
+                return {
+                  sourceId,
+                  blobUri: blobUriOrNull(sourceId),
+                  caption: blockCaption(raw),
+                  bounds: parseXywhString(raw.get("prop:xywh")),
+                };
+              })()
+            : flavour === "affine:attachment"
+              ? readAttachmentFields(raw)
+              : {}),
+        };
+      });
 
       // If includeMarkdown is requested, reuse the same render path as export_doc_markdown
       let markdown: string | undefined;
       if (parsed.includeMarkdown) {
-        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags);
+        const decoded = new Map(selectedBlocks.map(block => [block.id, block]));
+        const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags, decoded);
         const rendered = renderBlocksToMarkdown({
           rootBlockIds: collected.rootBlockIds,
           blocksById: collected.blocksById,
@@ -7105,7 +6874,6 @@ export function registerDocTools(
         markdown = rendered.markdown;
       }
 
-      const selectedBlocks = selectReadBlocks(blockRows, parsed);
       return text({
         docId: parsed.docId,
         title: title || null,
@@ -7119,11 +6887,7 @@ export function registerDocTools(
         ...(requestedBlockIds !== undefined ? { missingBlockIds: [...requestedBlockIds] } : {}),
         ...(markdown !== undefined ? { markdown } : {}),
       });
-    } finally {
-      workspaceDoc.destroy();
-      doc.destroy();
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "read_doc",
@@ -7175,10 +6939,11 @@ export function registerDocTools(
       applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, isDocumentRegistered(workspaceDoc, parsed.docId));
       const blocks = doc.getMap("blocks");
-      const query = parsed.query === undefined ? undefined : unicodeLiteralPattern(parsed.query);
+      const query = parsed.query === undefined ? undefined : unicodeLiteralPattern(parsed.query.normalize("NFKC"));
       const heading = parsed.headingText === undefined ? undefined : unicodeLiteralPattern(parsed.headingText.normalize("NFKC"));
       let sectionLevel: number | undefined;
       const matches = [];
+      const parentFor = blockParentLookup(blocks);
       for (const { id, block } of orderedBlocks(blocks)) {
         const flavour = asStringOrNull(block.get("sys:flavour"));
         const type = asStringOrNull(block.get("prop:type"));
@@ -7206,11 +6971,11 @@ export function registerDocTools(
           if (!(linkedBlock && block.get("prop:pageId") === parsed.linkedPageId) &&
               linkedPageOffset === -1) continue;
         }
-        const match = query?.exec(blockText);
+        const match = query && findOriginalMatch(blockText, query);
         if (query && !match) continue;
         matches.push({
-          id, flavour, type, parentId: resolveBlockParentId(blocks, id),
-          snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.[0].length ?? 0),
+          id, flavour, type, parentId: parentFor(id, block),
+          snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.length ?? 0),
         });
         if (matches.length >= (parsed.limit ?? 20)) break;
       }
@@ -7229,7 +6994,7 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
-        query: z.string().min(1).max(1000).optional().describe("Case-insensitive substring of block plain text."),
+        query: z.string().min(1).max(1000).optional().describe("Case-insensitive substring of block text after Unicode NFKC normalization. Snippets keep the original text."),
         type: z.string().min(1).optional().describe("Stored block type (e.g. h2 or bulleted) or editable block kind (e.g. heading or list)."),
         flavour: z.string().min(1).optional().describe("Exact AFFiNE flavour, e.g. affine:list."),
         headingText: z.string().min(1).optional().describe("Exact heading text, ignoring case. Includes the heading and subsequent blocks up to the next heading of the same or higher level."),
@@ -7321,6 +7086,8 @@ export function registerDocTools(
       database: {
         filter: true,
         compactRead: true,
+        rowPagination: true,
+        csvPagination: true,
         sort: true,
         limit: true,
         supported: true,
@@ -7379,27 +7146,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const workspaceDoc = new Y.Doc();
-        applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
-        const workspaceMeta = workspaceDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           exists: false,
@@ -7408,8 +7156,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const summary = summarizeDocFidelity(doc, tagOptionsById, workspaceTags);
 
       return text({
@@ -7417,9 +7163,7 @@ export function registerDocTools(
         exists: true,
         ...summary,
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "analyze_doc_fidelity",
@@ -7991,28 +7735,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const wsDoc = new Y.Doc();
-        applyReadableDocumentUpdate(wsDoc, workspaceSnapshot.missing);
-        const workspaceMeta = wsDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           title: null,
@@ -8029,8 +7753,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags);
       const rendered = renderBlocksToMarkdown({
         rootBlockIds: collected.rootBlockIds,
@@ -8058,9 +7780,7 @@ export function registerDocTools(
         lossy: rendered.lossy,
         stats: rendered.stats,
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "export_doc_markdown",
@@ -8089,28 +7809,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const wsDoc = new Y.Doc();
-        applyReadableDocumentUpdate(wsDoc, workspaceSnapshot.missing);
-        const workspaceMeta = wsDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           exists: false,
@@ -8124,8 +7824,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const summary = summarizeDocFidelity(doc, tagOptionsById, workspaceTags);
       let markdown = summary.markdown;
 
@@ -8155,9 +7853,7 @@ export function registerDocTools(
           stats: summary.stats,
         },
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "export_with_fidelity_report",
@@ -9273,6 +8969,11 @@ export function registerDocTools(
     name: string;
     type: string;
     options: Array<{ id: string; value: string; color: string }>;
+    optionIndex?: {
+      byId: Map<string, string>;
+      duplicateIds: Set<string>;
+      byLabel: Map<string, string | null>;
+    };
     raw: any;
     source: Y.Array<unknown>;
     sourceIndex: number;
@@ -9900,16 +9601,38 @@ export function registerDocTools(
     return undefined;
   }
 
+  // Build once per loaded column. Reads keep the first stored label, while
+  // sync must still reject duplicate IDs and writes reject ambiguous labels.
+  function databaseOptions(col: DatabaseColumnDef) {
+    if (col.optionIndex) return col.optionIndex;
+    const byId = new Map<string, string>();
+    const duplicateIds = new Set<string>();
+    const byLabel = new Map<string, string | null>();
+    for (const { id, value } of col.options) {
+      if (byId.has(id)) duplicateIds.add(id);
+      else byId.set(id, value);
+      byLabel.set(value, byLabel.has(value) ? null : id);
+    }
+    col.optionIndex = { byId, duplicateIds, byLabel };
+    return col.optionIndex;
+  }
+
+  function uniqueOptionLabel(col: DatabaseColumnDef, id: unknown) {
+    if (typeof id !== "string") return;
+    const { byId, duplicateIds } = databaseOptions(col);
+    return duplicateIds.has(id) ? undefined : byId.get(id);
+  }
+
   /** Find or create a select option for a column, mutating the column's data in place */
   function resolveSelectOptionId(
     col: DatabaseColumnDef,
     valueText: string,
     createOption: boolean = true,
   ): string {
-    // Try exact match first
-    const matches = col.options.filter(o => o.value === valueText);
-    if (matches.length > 1) throw new Error(`Column "${col.name}": option label "${valueText}" is ambiguous.`);
-    if (matches.length === 1) return matches[0].id;
+    const { byLabel, byId } = databaseOptions(col);
+    const match = byLabel.get(valueText);
+    if (match === null) throw new Error(`Column "${col.name}": option label "${valueText}" is ambiguous.`);
+    if (match !== undefined) return match;
     if (!createOption) {
       throw new Error(`Column "${col.name}": option "${valueText}" not found`);
     }
@@ -9944,6 +9667,8 @@ export function registerDocTools(
       }
     }
     col.options.push(newOpt);
+    byLabel.set(valueText, newId);
+    byId.set(newId, valueText);
     return newId;
   }
 
@@ -9959,24 +9684,23 @@ export function registerDocTools(
 
     switch (col.type) {
       case "rich-text":
-      case "title":
-        return {
-          ...base,
-          value: richTextValueToString(rawValue) || null,
-          deltas: richTextValueToDeltas(rawValue) ?? [],
-        };
+      case "title": {
+        const deltas = richTextValueToDeltas(rawValue) ?? [];
+        return { ...base, value: deltas.map(delta => delta.insert).join("") || null, deltas };
+      }
       case "select": {
         const optionId = asStringOrNull(rawValue);
-        const option = col.options.find(entry => entry.id === optionId) || null;
+        const label = optionId === null ? undefined : databaseOptions(col).byId.get(optionId);
         return {
           ...base,
-          value: option?.value ?? optionId ?? null,
+          value: label ?? optionId ?? null,
           optionId: optionId ?? null,
         };
       }
       case "multi-select": {
         const optionIds = databaseArrayValues(rawValue).map(entry => String(entry));
-        const values = optionIds.map(optionId => col.options.find(entry => entry.id === optionId)?.value ?? optionId);
+        const { byId } = databaseOptions(col);
+        const values = optionIds.map(optionId => byId.get(optionId) ?? optionId);
         return {
           ...base,
           value: values,
@@ -10332,8 +10056,7 @@ export function registerDocTools(
     compact?: boolean;
     where?: DatabaseWhere[];
     sort?: DatabaseSort[];
-    limit?: number;
-  }) => {
+  } & DatabasePageInput) => {
     const workspaceId = parsed.workspaceId || defaults.workspaceId;
     if (!workspaceId) throw new Error("workspaceId is required");
     const ctx = await loadDatabaseDocContext(workspaceId, parsed.docId, parsed.databaseBlockId);
@@ -10359,7 +10082,6 @@ export function registerDocTools(
       };
       const filters = (parsed.where ?? []).map(filter => ({ filter, col: queryColumn(filter.column) }));
       const sorting = (parsed.sort ?? []).map(sort => ({ ...sort, col: queryColumn(sort.column) }));
-      const neededColumnIds = new Set([...requestedColumnIds, ...filters.map(item => item.col.id), ...sorting.map(item => item.col.id)]);
       if (sorting.some(({ col }) => col.type === "attachment")) {
         throw new Error("Database attachment columns do not support sorting.");
       }
@@ -10375,103 +10097,68 @@ export function registerDocTools(
         }
       }
 
-      let rows = requestedRows.map(rowBlockId => {
+      function readCell(rowBlock: Y.Map<any>, rowBlockId: string, col: DatabaseColumnDef) {
+        if (col.type === "created-by" || col.type === "created-time") {
+          // Computed columns always use row metadata, even with stale stored cells.
+          const raw = rowBlock.get(col.type === "created-by" ? "prop:meta:createdBy" : "prop:meta:createdAt");
+          const value = col.type === "created-by"
+            ? (typeof raw === "string" && raw.trim() ? raw : null)
+            : (typeof raw === "number" && Number.isFinite(raw) ? raw : null);
+          return { cell: { columnId: col.id, type: col.type, value } as Record<string, unknown>, raw };
+        }
+        const entry = databaseRecordValue(ctx.cellsMap.get(rowBlockId), col.id);
+        if (entry === undefined) return;
+        return { cell: decodeDatabaseCellValue(col, entry), raw: databaseRecordValue(entry, "value") };
+      }
+
+      // Validate the entire row selection, but only decode fields needed for
+      // filtering and sorting before slicing. Never decode cells in a comparator.
+      const matches: { rowBlockId: string; rowBlock: Y.Map<any>; keys: unknown[] }[] = [];
+      for (const rowBlockId of requestedRows) {
         const rowBlock = getDatabaseRowBlock(ctx, parsed.databaseBlockId, rowBlockId);
-        const titleValue = rowBlock.get("prop:text");
-        const title = richTextValueToString(titleValue) || null;
-        const rowCells = ctx.cellsMap.get(rowBlockId);
-        const cells: Record<string, Record<string, unknown>> = Object.create(null);
-
-        for (const col of ctx.columnDefs) {
-          if (ctx.titleCol && col.id === ctx.titleCol.id) {
-            continue;
-          }
-          if (!neededColumnIds.has(col.id)) {
-            continue;
-          }
-          // Native computed columns read row metadata, even when stored cells are
-          // absent or stale (for example after changing a column's type in AFFiNE).
-          if (col.type === "created-by" || col.type === "created-time") {
-            const rawValue = rowBlock.get(col.type === "created-by"
-              ? "prop:meta:createdBy"
-              : "prop:meta:createdAt");
-            const value = col.type === "created-by"
-              ? (typeof rawValue === "string" && rawValue.trim().length > 0 ? rawValue : null)
-              : (typeof rawValue === "number" && Number.isFinite(rawValue) ? rawValue : null);
-            cells[col.id] = { columnId: col.id, type: col.type, value };
-            continue;
-          }
-          const cellEntry = databaseRecordValue(rowCells, col.id);
-          if (cellEntry === undefined) {
-            continue;
-          }
-          cells[col.id] = decodeDatabaseCellValue(col, cellEntry);
-        }
-
-        return {
-          rowBlockId,
-          title,
-          titleDeltas: richTextValueToDeltas(titleValue) ?? [],
-          linkedDocId: readLinkedDocId(rowBlock),
-          cells,
+        const valueFor = (col: DatabaseColumnDef) => {
+          if (col.id === ctx.titleCol?.id) return richTextValueToString(rowBlock.get("prop:text")) || null;
+          const entry = readCell(rowBlock, rowBlockId, col);
+          return entry?.cell.warning ? undefined : displayCell(entry?.cell, entry?.raw);
         };
-      });
-
-      const rowValue = (row: typeof rows[number], col: DatabaseColumnDef) => {
-        if (col.id === ctx.titleCol?.id) return row.title;
-        if (col.type === "created-time" || col.type === "created-by") {
-          return displayCell(row.cells[col.id]);
-        }
-        const rawCells = ctx.cellsMap.get(row.rowBlockId);
-        const entry = databaseRecordValue(rawCells, col.id);
-        const rawValue = databaseRecordValue(entry, "value");
-        return displayCell(row.cells[col.id], rawValue);
-      };
-      if (filters.length) rows = rows.filter(row => filters.every(({ filter, col }) =>
-        !row.cells[col.id]?.warning &&
-        matchesDatabaseFilter(rowValue(row, col), filter, col.type === "date" || col.type === "created-time")));
-      if (sorting.length) rows.sort((left, right) => {
-        for (const { col, dir } of sorting) {
-          const a = rowValue(left, col), b = rowValue(right, col);
-          // Missing values sort last in both directions. Equal keys keep native row order.
-          if (a === b) continue;
-          if (a === null) return 1;
-          if (b === null) return -1;
-          const order = typeof a === "number" && typeof b === "number" ? a - b
-            : String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
-          if (order) return dir === "desc" ? -order : order;
-        }
-        return 0;
-      });
-      if (parsed.limit !== undefined) rows = rows.slice(0, parsed.limit);
+        if (!filters.every(({ filter, col }) => {
+          const value = valueFor(col);
+          return value !== undefined && matchesDatabaseFilter(value, filter, col.type === "date" || col.type === "created-time");
+        })) continue;
+        const keys = sorting.map(({ col }) => valueFor(col));
+        matches.push({ rowBlockId, rowBlock, keys });
+      }
+      if (sorting.length) matches.sort((a, b) => compareDatabaseKeys(a.keys, b.keys, sorting));
+      const { items, page } = databasePage(ctx.doc, matches, parsed);
       const outputColumns = (parsed.compact ? [...new Set(requestedColumns)] : ctx.columnDefs)
         .filter(col => requestedColumnIds.has(col.id) && col.id !== ctx.titleCol?.id)
         .map(col => ({ col, key: databaseColumnOutputKey(col, ctx) }));
-      if (parsed.compact) {
-        return text({ rows: rows.map(row => {
-          const cells = Object.fromEntries(outputColumns
-            .filter(({ col }) => Object.hasOwn(row.cells, col.id))
-            .map(({ col, key }) => {
-              const cell = row.cells[col.id];
-              const value = rowValue(row, col);
-              const display = cell.warning ? { value, warning: cell.warning }
-                : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
-              return [key, display];
-            }));
-          return {
-            rowBlockId: row.rowBlockId, title: row.title,
-            ...(row.linkedDocId ? { linkedDocId: row.linkedDocId } : {}),
-            ...(hasReferences(row.titleDeltas) ? { titleDeltas: row.titleDeltas } : {}),
-            cells,
-          };
-        }) });
-      }
-      // Query-only columns never leak into the selected output.
-      return text({ rows: rows.map(row => ({
-        ...row, cells: Object.fromEntries(outputColumns
-          .filter(({ col }) => Object.hasOwn(row.cells, col.id))
-          .map(({ col, key }) => [key, row.cells[col.id]])),
-      })) });
+      const rows = items.map(({ rowBlockId, rowBlock }) => {
+        const { text: titleText, deltas: titleDeltas, linkedDocIds } = readReferencedText(rowBlock.get("prop:text"));
+        const title = titleText || null;
+        const linkedDocId = linkedDocIds[0] ?? null;
+        const cells: Record<string, unknown> = Object.create(null);
+        for (const { col, key } of outputColumns) {
+          const entry = readCell(rowBlock, rowBlockId, col);
+          if (!entry) continue;
+          const { cell, raw } = entry;
+          if (parsed.compact) {
+            const value = displayCell(cell, raw);
+            cells[key] = cell.warning ? { value, warning: cell.warning }
+              : hasReferences(cell.deltas) ? { value, deltas: cell.deltas } : value;
+          } else {
+            cells[key] = cell;
+          }
+        }
+        if (!parsed.compact) return { rowBlockId, title, titleDeltas, linkedDocId, cells };
+        return {
+          rowBlockId, title,
+          ...(linkedDocId ? { linkedDocId } : {}),
+          ...(hasReferences(titleDeltas) ? { titleDeltas } : {}),
+          cells,
+        };
+      });
+      return text({ rows, ...page });
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();
@@ -10481,7 +10168,7 @@ export function registerDocTools(
     "read_database_cells",
     {
       title: "Read Database Cells",
-      description: "Read database rows with optional compact display values, ANDed filters, sorting and a limit. Defaults are unchanged. Rich-text titles and cells include both plain values and formatting-preserving deltas.",
+      description: "Read database rows with optional compact display values, ANDed filters, sorting and a limit. Set offset to 0 for page metadata. Rich-text titles and cells include both plain values and formatting-preserving deltas.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Workspace ID (optional if default set)"),
         docId: DocId.describe("Document ID containing the database"),
@@ -10501,7 +10188,8 @@ export function registerDocTools(
           }
         })).max(100).optional().describe("ANDed display-value filters by column name or ID. Text is case-sensitive; in tests scalar membership (or any multi-select label); contains tests substring or multi-select label. empty takes no value and is the only attachment filter. ISO YYYY-MM-DD date comparisons use UTC days; timestamps compare instants. Missing values match empty and eq null."),
         sort: z.array(z.object({ column: z.string().min(1), dir: z.enum(["asc", "desc"]) }).strict()).max(100).optional().describe("Sort by display values in order; stable ties and missing values last in both directions. Attachment columns cannot be sorted."),
-        limit: z.number().int().min(1).max(10000).optional().describe("Maximum rows after filtering and sorting."),
+        ...databasePageInput,
+        limit: z.number().int().min(1).max(10000).optional().describe("Maximum rows after filtering, sorting and offset."),
       },
     },
     readDatabaseCellsHandler as any
@@ -10635,12 +10323,12 @@ export function registerDocTools(
       case "checkbox":
         return typeof raw === "boolean";
       case "select":
-        return typeof raw === "string" && col.options.filter(option => option.id === raw).length === 1;
+        return uniqueOptionLabel(col, raw) !== undefined;
       case "multi-select": {
         if (!(raw instanceof Y.Array) && !Array.isArray(raw)) return false;
         const ids = databaseArrayValues(raw);
         return new Set(ids).size === ids.length &&
-          ids.every(id => typeof id === "string" && col.options.filter(option => option.id === id).length === 1);
+          ids.every(id => uniqueOptionLabel(col, id) !== undefined);
       }
       case "link":
         return typeof raw === "string";
@@ -10699,8 +10387,8 @@ export function registerDocTools(
           if (typeof raw === "string") return raw;
           break;
         case "select": {
-          const options = col.options.filter(option => option.id === raw);
-          if (options.length === 1 && options[0].value.trim()) return options[0].value;
+          const label = uniqueOptionLabel(col, raw);
+          if (label?.trim()) return label;
           break;
         }
         case "rich-text":
@@ -10792,7 +10480,7 @@ export function registerDocTools(
             if (col.type === "attachment") cell = normalizeDatabaseAttachmentValue(cell, col.name);
             if (col.type === "select" || col.type === "multi-select") {
               for (const label of Array.isArray(cell) ? cell : [cell]) {
-                if (col.options.filter(option => option.value === label).length > 1) {
+                if (typeof label === "string" && databaseOptions(col).byLabel.get(label) === null) {
                   throw new Error(`Ambiguous select option in column '${col.id}'.`);
                 }
               }
@@ -10894,18 +10582,25 @@ export function registerDocTools(
       }
       const rowIds = getDatabaseRowIds(ctx.dbBlock);
       if (rowIds.length !== ctx.rowIds.size) throw new Error("Database has duplicate row block IDs.");
-      if (rowIds.length > MAX_DATABASE_SYNC_ROWS) throw new Error("CSV export has more than 200 rows.");
+      const paged = input.offset !== undefined || input.limit !== undefined || input.pageRevision !== undefined;
+      if (!paged && rowIds.length > MAX_DATABASE_SYNC_ROWS) {
+        throw new Error("CSV export has more than 200 rows. Specify offset 0 to export in pages.");
+      }
+      const { items, page } = databasePage(ctx.doc, rowIds, paged ? { ...input, offset: input.offset ?? 0 } : input);
       const columnIds = columns.map(col => col.id);
-      const rows = rowIds.map(rowId => {
-        getDatabaseRowBlock(ctx, databaseBlockId, rowId);
-        return columns.map(col => {
-          const { value, invalid } = readDatabaseSyncCell(ctx, rowId, col);
-          if (invalid) throw new Error(`Invalid stored value on row '${rowId}', column '${col.id}'. Repair the cell before exporting.`);
-          return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
-            ? new Date(value).toISOString() : value;
-        });
-      });
-      return { docId, databaseBlockId, columns: columnIds, rowCount: rows.length, csv: formatDatabaseCsv([columnIds, ...rows]) };
+      function* records() {
+        yield columnIds;
+        for (const rowId of items) {
+          getDatabaseRowBlock(ctx, databaseBlockId, rowId);
+          yield columns.map(col => {
+            const { value, invalid } = readDatabaseSyncCell(ctx, rowId, col);
+            if (invalid) throw new Error(`Invalid stored value on row '${rowId}', column '${col.id}'. Repair the cell before exporting.`);
+            return col.type === "date" && typeof value === "number" && Number.isFinite(new Date(value).getTime())
+              ? new Date(value).toISOString() : value;
+          });
+        }
+      }
+      return { docId, databaseBlockId, columns: columnIds, rowCount: items.length, csv: formatDatabaseCsv(records()), ...page };
     } finally {
       ctx.doc.destroy();
       ctx.socket.disconnect();
@@ -13137,35 +12832,29 @@ export function registerDocTools(
         );
       }
 
-      writableTableLayout(block);
-      const table = extractTableData(block);
-      if (!table) {
-        throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
-      }
-      if (params.row >= table.rowIds.length) {
+      const { row, column, storage } = writableTableLayout(block);
+      if (params.row >= row.entries.length) {
         throw new Error(
-          `Table row ${params.row} is out of range (row count: ${table.rowIds.length}).`
+          `Table row ${params.row} is out of range (row count: ${row.entries.length}).`
         );
       }
-      if (params.column >= table.columnIds.length) {
+      if (params.column >= column.entries.length) {
         throw new Error(
-          `Table column ${params.column} is out of range (column count: ${table.columnIds.length}).`
+          `Table column ${params.column} is out of range (column count: ${column.entries.length}).`
         );
       }
 
-      const rowId = table.rowIds[params.row];
-      const columnId = table.columnIds[params.column];
-      const previousText = table.tableData[params.row][params.column];
-      const previousDeltas = table.tableCellDeltas[params.row][params.column];
+      const rowId = row.entries[params.row].id;
+      const columnId = column.entries[params.column].id;
+      const { text: previousText, deltas: previousDeltas } = readTableCell(block, rowId, columnId, storage);
       const isHeader = params.row === 0;
-      const nextText = makeTableCellText(params.text, isHeader);
       const nextDeltas = canonicalDeltas(params.text, isHeader);
       const changed = typeof params.text === "string"
         ? previousText !== params.text
         : !isDeepStrictEqual(previousDeltas, nextDeltas);
 
       if (changed) {
-        writeTableCellText(block, rowId, columnId, nextText, table.storage);
+        writeTableCellText(block, rowId, columnId, makeTableCellText(params.text, isHeader), storage);
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(
           socket,
@@ -13187,7 +12876,7 @@ export function registerDocTools(
           deltas: previousDeltas,
         },
         cell: {
-          text: changed ? richTextValueToString(nextText) : previousText,
+          text: changed ? nextDeltas.map(delta => delta.insert).join("") : previousText,
           deltas: changed ? nextDeltas : previousDeltas,
         },
       });
@@ -13232,17 +12921,15 @@ export function registerDocTools(
         );
       }
 
-      writableTableLayout(block);
-      const table = extractTableData(block);
-      if (!table) {
-        throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
-      }
-      if (params.widths.length !== table.columnIds.length) {
+      const { row, column, storage } = writableTableLayout(block);
+      const columnIds = column.entries.map(entry => entry.id);
+      if (params.widths.length !== columnIds.length) {
         throw new Error(
-          `widths length must match table column count (${table.columnIds.length}).`
+          `widths length must match table column count (${columnIds.length}).`
         );
       }
 
+      const previousWidths = columnIds.map(id => readTableColumnWidth(block, id, storage));
       const changedColumns: Array<{
         column: number;
         columnId: string;
@@ -13250,10 +12937,10 @@ export function registerDocTools(
         width: number | null;
       }> = [];
       params.widths.forEach((width, column) => {
-        const previousWidth = table.columnWidths[column];
+        const previousWidth = previousWidths[column];
         if (previousWidth === width) return;
-        const columnId = table.columnIds[column];
-        writeTableColumnWidth(block, columnId, width, table.storage);
+        const columnId = columnIds[column];
+        writeTableColumnWidth(block, columnId, width, storage);
         changedColumns.push({ column, columnId, previousWidth, width });
       });
 
@@ -13270,13 +12957,13 @@ export function registerDocTools(
       return text({
         updated: changedColumns.length > 0,
         blockId: params.blockId,
-        rowCount: table.rowIds.length,
-        columnCount: table.columnIds.length,
-        columnIds: table.columnIds,
+        rowCount: row.entries.length,
+        columnCount: columnIds.length,
+        columnIds,
         changedColumns,
         previous: {
-          widths: table.columnWidths,
-          totalWidth: totalTableColumnWidth(table.columnWidths),
+          widths: previousWidths,
+          totalWidth: totalTableColumnWidth(previousWidths),
         },
         table: {
           widths: params.widths,

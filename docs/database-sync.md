@@ -15,8 +15,8 @@ Use `upsert_database_rows` for structured records from an adapter. Use `import_d
   "databaseBlockId": "orders-db",
   "keyColumn": "external-id",
   "rows": [
-    { "external-id": "crm-order-17", "title": "설계 검토", "estimated-hours": 4 },
-    { "external-id": "crm-order-23", "title": "정기 점검", "estimated-hours": 2 }
+    { "external-id": "crm-order-17", "title": "Design review", "estimated-hours": 4 },
+    { "external-id": "crm-order-23", "title": "Routine maintenance", "estimated-hours": 2 }
   ],
   "dryRun": true
 }
@@ -25,6 +25,26 @@ Use `upsert_database_rows` for structured records from an adapter. Use `import_d
 Key values are compared exactly, including case and whitespace for text. Supply nonblank keys and use the same value type on each run. Use a text column for numeric-looking IDs that would need rounding, including integers outside JavaScript's safe range. Duplicate input or stored keys and malformed stored keys stop the batch. Existing rows without external keys remain outside the sync. An unchanged replay returns the same row IDs without a write. A changed batch produces one AFFiNE document update and verifies matching keys, row IDs, and supplied cells in a fresh read. A failure to verify means the update might already be stored. Read the database before retrying.
 
 This revision check serializes writers through one MCP server. AFFiNE editors or other processes can make concurrent updates. Inspect any unverified results and resolve duplicate external keys before the next batch.
+
+## Read or export in pages
+
+Start with `offset: 0` to get page metadata from `read_database_cells` or `export_database_csv`. For example, to export the first 100 orders, call `export_database_csv` with this input.
+
+```json
+{
+  "docId": "orders-document",
+  "databaseBlockId": "orders-db",
+  "columns": ["external-id", "title", "estimated-hours"],
+  "offset": 0,
+  "limit": 100
+}
+```
+
+Keep the same selection and pass `nextOffset` as the next `offset`. Include the first response's `pageRevision` on each later request. A change anywhere in the document then produces `database_page_changed`. Discard the earlier pages and restart at offset zero without a revision. This check detects changes between reads. It does not lock the document.
+
+`totalCount` counts matching rows before pagination. Stop when `nextOffset` is null. For row reads, the server filters and sorts before paging. CSV pages follow database order. Each CSV page starts with the same column ID header, so keep just the first header if joining pages into one file. When importing, submit each page separately with its header.
+
+Pages default to 200 rows. Choose a smaller `limit` if your CSV exceeds 2 MiB. Without pagination, `read_database_cells` keeps its existing response shape and `export_database_csv` rejects databases with more than 200 rows. A CSV `limit` alone also starts a paged export.
 
 ## CSV
 

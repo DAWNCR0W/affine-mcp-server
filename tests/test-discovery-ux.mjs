@@ -574,6 +574,20 @@ async function testReadDocIterationAndParents() {
       ["legacy-text", "Linked content "], ["native-text", "Linked content "],
     ]);
 
+    const original = "Ｃａｆｅ\u0301 [office] 한";
+    const longText = "ﬃ".repeat(140) + original + " tail".repeat(80);
+    fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
+      ["normalized", { text: new Y.Text(longText) }],
+      ["different", { text: new Y.Text("Cafe [office] 한") }],
+    ]));
+    const found = parseResult(await find({ docId: "doc-1", query: "café [office] 한" }));
+    assert.equal(found.blocks.length, 1);
+    const [hit] = found.blocks;
+    assert.equal(hit.id, "normalized");
+    assert.ok(hit.snippet.length <= 160);
+    assert.ok(hit.snippet.includes(original), "normalized offsets must map back to the original block");
+    assert.ok(longText.includes(hit.snippet));
+
     const partial = new Y.Doc();
     partial.getText("content").insert(0, "base");
     const initialState = Y.encodeStateVector(partial);
@@ -588,12 +602,19 @@ async function testReadDocIterationAndParents() {
       ["page", { flavour: "affine:page", children: ["note"] }],
       ["note", { flavour: "affine:note", children: ["0"] }],
       ...Array.from({ length: chainLength }, (_, index) => [
-        String(index), { children: index + 1 < chainLength ? [String(index + 1)] : [] },
+        String(index), { children: index + 1 < chainLength ? [String(index + 1)] : [], text: "p" + index },
       ]),
     ]));
     const limited = parseResult(await read({ docId: "doc-1", limit: 1 }));
     assert.equal(limited.totalBlockCount, chainLength + 2);
     assert.deepEqual(limited.blocks.map(block => [block.id, block.parentId]), [["0", "note"]]);
+    const expected = Array.from({ length: chainLength }, (_, index) => "p" + index).join("\n");
+    const included = parseResult(await read({ docId: "doc-1", includeMarkdown: true, view: "outline" }));
+    assert.equal(included.markdown, expected);
+    for (const tool of ["export_doc_markdown", "export_with_fidelity_report"]) {
+      const result = parseResult(await fixture.registry.tools.get(tool).handler({ docId: "doc-1" }));
+      assert.equal(result.markdown, expected, tool);
+    }
   } finally { await fixture.close(); }
 }
 

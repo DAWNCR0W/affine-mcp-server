@@ -8,7 +8,7 @@ Find text in pages, database cells and Edgeless canvases. Preview a Markdown
 patch, sync rows by external key or turn a diagram into editable shapes.
 Connect to AFFiNE Cloud or a self-hosted instance.
 
-[![Release version](https://img.shields.io/badge/version-3.19.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.20.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -21,8 +21,8 @@ Connect to AFFiNE Cloud or a self-hosted instance.
 Use Node.js **24** for the local CLI (minimum **20.18.1**) and a server-backed
 AFFiNE workspace. Browser-local workspaces are inaccessible to this server.
 
-> **Upgrading from 3.18.0?** See the [3.19.0 release notes](RELEASE_NOTES.md#version-3190-2026-12-14)
-> for changes to saved credentials, CSV imports and Markdown links.
+> **Upgrading from 3.19.0?** See the [3.20.0 release notes](RELEASE_NOTES.md#version-3200-2026-12-15)
+> for database pagination, table backups and import changes.
 
 ### 1. Install and sign in
 
@@ -141,9 +141,9 @@ trigger a broader search.
 
 | Need | What to use |
 | --- | --- |
-| Find a recent edit before reindexing | `search_workspace` with `mode: "local"`. It also matches Hangul across spacing differences such as `릴리스일정` and `릴리스 일정`. |
+| Find a recent edit before reindexing | Use `mode: "local"` to check current page text, including [multilingual text and spacing variations](docs/workspace-search.md#text-and-locations). |
 | Prefer exact matches, then related passages | `mode: "hybrid"` ranks locally. This search option works in an extended deployment without an official key. |
-| Limit the search to known pages | Supply 1–20 permitted `docIds`. They are required with a document allowlist. |
+| Limit the search to known pages | Supply 1–20 permitted `docIds`. This defaults to a literal scan. Set `mode: "local"` or `"hybrid"` explicitly for ranked matches. |
 | Require the server index | `mode: "indexed"` reports an unavailable index without falling back to document downloads. |
 | Use only the official MCP credential | `native_search` can check Markdown for supplied `docIds` when the provider is unavailable. Without IDs it cannot enumerate the workspace in this case. |
 
@@ -154,6 +154,9 @@ is present, repeat the same request in the same session with that value in
 for skipped or truncated content. Local matching reads from AFFiNE and keeps
 its optional SQLite index in memory. It does not search file contents.
 
+If your server restricts access to specific documents, supply permitted
+`docIds` on every request, including continuations.
+
 [Search modes and limits](docs/workspace-search.md) · [Semantic search in selected pages](docs/semantic-search.md) · [Official search fallback](docs/native-mcp.md#search-without-a-provider)
 
 ## Tool Surface
@@ -161,11 +164,12 @@ its optional SQLite index in memory. It does not search file contents.
 | Workflow | Start here |
 | --- | --- |
 | Edit a page | Find the block with `find_blocks`, [preview a patch](docs/markdown-patch.md) and pass its `revision` as `expectedRevision` to `patch_doc_markdown`. Check the result with `verify_doc_changes`. |
+| Read a large database | Start `read_database_cells` or `export_database_csv` with `offset: 0`. Follow [the next page](docs/database-sync.md#read-or-export-in-pages) with `nextOffset` and the original `pageRevision`. |
 | Maintain a database | [Preview upserts or CSV imports](docs/database-sync.md) by external key. Apply with `dryRun: false` and the preview revision. Use `spreadsheetEscaped: true` when reimporting this server's CSV exports. |
 | Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
-| Organize a workspace | [Audit duplicate pages and broken links](docs/workspace-audit.md), then review the candidates before changing tags, collections or page placement. |
+| Organize a workspace | [Audit duplicates and backlinks](docs/workspace-audit.md), including bookmarks and database link cells. Review the candidates before changing tags, collections or page placement. |
 | Migrate data | Use `prepare_external_import` on caller-supplied [documents](docs/integration-documents.md) or [rows](docs/integration-rows.md). Review warnings before writing. |
-| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. |
+| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md) with a readable Markdown copy of table cells. Restore creates new pages and remaps links within the selection. |
 | Collaborate | [Read comments, check notifications and handle attachments](docs/tool-reference.md). |
 
 A single server process [coordinates writes per workspace](docs/configuration-and-deployment.md#concurrent-writes).
@@ -173,6 +177,10 @@ On `STALE_DOCUMENT_REVISION`, read and preview again. Other processes and
 AFFiNE editors can still write concurrently. For repeated jobs, enable
 [operation receipts](docs/operations.md) and use one ID per intended write.
 Check an interrupted write before retrying.
+
+When migrating records, review the warnings from `prepare_external_import`.
+Incomplete GitHub labels and Notion relations are omitted so a partial list
+cannot replace the complete set stored in an existing row.
 
 Before a Markdown migration, run `export_with_fidelity_report`. Markdown
 stores image and attachment links without the files. Reimporting those links
@@ -214,7 +222,7 @@ docker run -d \
   -e AFFINE_EMAIL -e AFFINE_PASSWORD \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN \
-  ghcr.io/dawncr0w/affine-mcp-server:3.19.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.20.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -241,6 +249,8 @@ headers when finished to release their session. [Docker and health checks](docs/
 
 If an HTTP server already runs on the same host as a stdio client, connect through
 the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-bridge-for-a-local-http-listener) to reuse it.
+The bridge forwards progress as it arrives and returns the matching result even
+if the HTTP listener keeps the event stream open.
 
 ## Compatibility Matrix
 
@@ -287,6 +297,7 @@ minimal write receipts to keep large documents and edits manageable.
 | --- | --- |
 | Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
+| Continue a long page | Pass the last returned content block ID as `afterBlockId` with a `limit`. Compare revisions before combining pages. |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
 | Attach a file to a database row | `upload_blob`, then `append_block` with `type: "attachment"` in the database document. Pass the same `sourceId` and file name to the cell. [Attachment workflow](docs/tool-reference.md#database-blocks) |
 
@@ -314,8 +325,11 @@ minimal write receipts to keep large documents and edits manageable.
 | `affine-mcp config-path` | Locate the saved config |
 | `affine-mcp snippet codex` | Print a registration command that uses the saved login |
 
-Use `affine-mcp help <command>` for subcommand options. Snippets for
-`claude`, `cursor`, or `all` are also available. Add `--env` only when you want
+You can use `--version`, `--help`, `config-path` and `show-config` offline.
+Run `affine-mcp help <command>` to see its options. For example,
+`affine-mcp --help doctor` and `affine-mcp doctor --help` both show the diagnostic options.
+
+Snippets for `claude`, `cursor`, or `all` are also available. Add `--env` only when you want
 an explicit environment snapshot that can include credentials.
 Settings that support saved config resolve in the order environment, saved
 config, then defaults. Saved credentials, headers and the GraphQL path apply

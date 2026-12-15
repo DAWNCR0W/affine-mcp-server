@@ -1,22 +1,23 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { parsePipedJson } from "./support/cli-output.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const DIST_ENTRY = path.join(ROOT, "dist", "index.js");
 const BIN_ENTRY = path.join(ROOT, "bin", "affine-mcp");
 
-const tempRoot = path.join(os.tmpdir(), `affine-mcp-cli-test-${process.pid}`);
+const tempRoot = mkdtempSync(path.join(os.tmpdir(), "affine-mcp-cli-test-"));
 const xdgConfigHome = path.join(tempRoot, "config-home");
 const configDir = path.join(xdgConfigHome, "affine-mcp");
 const expectedConfigPath = path.join(configDir, "config");
 
-rmSync(tempRoot, { recursive: true, force: true });
 mkdirSync(configDir, { recursive: true });
+process.once("exit", () => rmSync(tempRoot, { recursive: true, force: true }));
 writeFileSync(expectedConfigPath, [
   "AFFINE_BASE_URL=https://example.affine.test",
   "AFFINE_GRAPHQL_PATH=/api/graphql",
@@ -24,16 +25,23 @@ writeFileSync(expectedConfigPath, [
   "AFFINE_WORKSPACE_ID=workspace-123",
 ].join("\n"));
 
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  !key.startsWith("AFFINE_") && key !== "MCP_TRANSPORT" && key !== "PORT",
+));
+
 function run(label, args, extraEnv = {}) {
-  const result = spawnSync("node", args, {
+  const result = spawnSync(process.execPath, args, {
     cwd: ROOT,
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: 30_000,
     encoding: "utf8",
     env: {
-      ...process.env,
+      ...cleanEnv,
       XDG_CONFIG_HOME: xdgConfigHome,
       ...extraEnv,
     },
   });
+  if (result.error) throw result.error;
   return { label, ...result };
 }
 
@@ -46,7 +54,7 @@ function expectSuccess(result, label = result.label) {
 }
 
 function expectFailure(result, label = result.label) {
-  expect(result.status !== 0, `${label} unexpectedly succeeded`);
+  expect(result.status === 1, `${label} should exit with 1, got ${result.status}`);
 }
 
 const helpDist = run("dist --help", [DIST_ENTRY, "--help"]);
@@ -88,6 +96,14 @@ const allSnippetJson = JSON.parse(allSnippet.stdout);
 expect(allSnippetJson.claude.mcpServers.affine.command === "affine-mcp", "snippet all should include claude payload");
 expect(typeof allSnippetJson.codex === "string" && allSnippetJson.codex.includes("codex mcp add affine"), "snippet all should include codex command");
 
+expect(JSON.stringify(allSnippetJson.claude) === JSON.stringify(claudeJson), "snippet all should match snippet claude");
+expect(JSON.stringify(allSnippetJson.cursor) === JSON.stringify(claudeJson), "snippet all should match the client payload");
+expect(allSnippetJson.codex === codexSnippet.stdout.trim(), "snippet all should match snippet codex");
+
+const missingTarget = run("missing snippet target", [DIST_ENTRY, "snippet"]);
+expectFailure(missingTarget);
+expect(missingTarget.stderr.includes("<claude|cursor|codex|all>"), "snippet usage should include all targets");
+
 const unknown = run("unknown command", [DIST_ENTRY, "wat"]);
 expectFailure(unknown);
 expect(unknown.stderr.includes("Unknown command"), "unknown command should print error");
@@ -120,6 +136,45 @@ const defaultSnippet = run("snippet claude", [DIST_ENTRY, "snippet", "claude"]);
 expectSuccess(defaultSnippet);
 expect(defaultSnippet.stderr.includes("omit --env"), "default snippet should recommend saved config");
 
+// Exercise the same built entry point in a standalone folder, without the
+// server runtime or installed dependencies. Avoid wall-clock assertions.
+const standalone = path.join(tempRoot, "standalone");
+mkdirSync(standalone);
+copyFileSync(path.join(ROOT, "package.json"), path.join(standalone, "package.json"));
+cpSync(path.join(ROOT, "dist"), path.join(standalone, "dist"), {
+  recursive: true,
+  filter: source => !["server.js", "tools"].includes(path.basename(source)),
+});
+const offline = path.join(standalone, "dist", "index.js");
+for (const [args, reference] of [
+  [["--help"], helpDist], [["config-path"], configPath], [["show-config", "--json"], showConfig],
+  [["--help", "doctor"], commandHelp], [["-h", "doctor"], commandHelp], [["doctor", "--help"], commandHelp],
+  [["help", "doctor"], commandHelp], [["snippet", "claude"], defaultSnippet], [["wat"], unknown],
+]) {
+  const result = run("standalone " + args.join(" "), [offline, ...args]);
+  expect(result.status === reference.status, result.label + " exit status changed: " + result.stderr);
+  expect(result.stdout === reference.stdout && result.stderr === reference.stderr, result.label + " output changed");
+}
+const version = run("standalone --version", [offline, "--version"]);
+expectSuccess(version);
+expect(helpDist.stdout.startsWith("affine-mcp " + version.stdout.trim() + "\n"), "standalone version must match help");
+
+// A successful process exit must leave a complete JSON document on the pipe,
+// even when the output is larger than the operating system's pipe buffer.
+const sample = "àü文".repeat(65_000);
+writeFileSync(expectedConfigPath, [
+  "AFFINE_BASE_URL=https://example.invalid",
+  "AFFINE_HEADERS_JSON=" + JSON.stringify({ "X-Text": sample }),
+].join("\n"));
+const piped = run("large piped output", [BIN_ENTRY, "snippet", "all", "--env"]);
+expect(piped.status === 0, "large piped output should succeed");
+const payload = parsePipedJson("snippet all --env", piped.stdout);
+for (const client of [payload.claude, payload.cursor]) {
+  const headers = JSON.parse(client.mcpServers.affine.env.AFFINE_HEADERS_JSON);
+  expect(headers["X-Text"] === sample, "piped output should preserve multibyte characters");
+}
+expect(payload.codex.includes(sample), "piped output should include the complete Codex command");
+
 console.log(JSON.stringify({
   ok: true,
   cases: [
@@ -130,11 +185,14 @@ console.log(JSON.stringify({
     "snippet claude --env",
     "snippet codex --env",
     "snippet all --env",
+    "missing snippet target",
     "unknown command",
+    "complete multibyte JSON over a pipe",
     "help doctor",
     "command-specific help flags",
     "help workspaces",
     "help workspace",
     "snippet snapshot warning",
+    "standalone CLI without the server or dependency tree",
   ],
 }, null, 2));

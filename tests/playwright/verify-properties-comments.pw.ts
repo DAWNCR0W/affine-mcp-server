@@ -137,11 +137,19 @@ test.describe('Native property and comment contracts', () => {
     }
     // Both server versions expose the same control, with different English copy.
     const createJournal = page.getByTestId('confirm-create-journal-button');
+    const weekButton = (date: string) => page.getByRole('button', { name: date, exact: true });
+    const titleDate = page.getByTestId('journal-title').getByTestId('date');
+    const formatter = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+    async function expectTitleDate(date: string) {
+      await expect(titleDate).toBeVisible();
+      await expect(titleDate).toHaveText(formatter.format(new Date(date)));
+    }
     async function expectNoJournal(date: string) {
       await openDate(date);
       await expect(createJournal).toBeVisible();
       await expect(createJournal).toHaveAccessibleName(/^(?:Create Daily Journal|Create journal)$/);
       await expect(page.getByText(/^(?:No Journal|No journal for this day)$/)).toBeVisible();
+      await expectTitleDate(date);
       await expect(page).toHaveURL(url =>
         url.pathname === `/workspace/${workspaceId}/journals` && url.searchParams.get('date') === date
       );
@@ -151,7 +159,8 @@ test.describe('Native property and comment contracts', () => {
       await openDate(date);
       await expect(page).toHaveURL(url => url.pathname === `/workspace/${workspaceId}/${journalDocId}`);
       await expect(page.getByTestId('page-info-collapse')).toBeVisible();
-      await expect(page.getByRole('button', { name: date, exact: true })).toBeVisible();
+      await expect(weekButton(date)).toBeVisible();
+      await expectTitleDate(date);
       await expect(page.getByText(content, { exact: true })).toBeVisible();
       await expect(createJournal).toHaveCount(0);
     }
@@ -161,10 +170,17 @@ test.describe('Native property and comment contracts', () => {
     await expectJournal('2026-10-06');
 
     expect(await call('set_doc_journal', { workspaceId, docId: journalDocId, date: '2026-10-07' })).toMatchObject({ date: '2026-10-07', updated: true });
+    // Both dates are already visible in the week picker. Only the live title
+    // confirms that the editor has received the move before we leave it.
+    await expectTitleDate('2026-10-07');
+    await expect(page.getByText(content, { exact: true })).toBeVisible();
     await expectNoJournal('2026-10-06');
     await expectJournal('2026-10-07');
 
     expect(await call('set_doc_journal', { workspaceId, docId: journalDocId, date: null })).toMatchObject({ date: null, updated: true });
+    await expect(titleDate).toHaveCount(0);
+    await expect(weekButton('2026-10-07')).toHaveCount(0);
+    await expect(page.getByText(content, { exact: true })).toBeVisible();
     await expectNoJournal('2026-10-07');
     const listed = await call('list_doc_properties', { workspaceId, docId: journalDocId });
     expect(listed.properties.find((entry: any) => entry.propertyId === customJournal.propertyId)?.value).toBe('2026-10-06');

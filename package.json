@@ -1,6 +1,6 @@
 {
   "name": "affine-mcp-server",
-  "version": "3.19.0",
+  "version": "3.20.0",
   "private": false,
   "type": "module",
   "description": "Model Context Protocol server for AFFiNE - enables AI assistants to interact with AFFiNE workspaces, documents, and collaboration features.",
@@ -131,6 +131,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "cors": "^2.8.6",
+    "eventsource-parser": "^3.1.1",
     "express": "^5.2.1",
     "form-data": "^4.0.7",
     "fractional-indexing": "^4.0.0",

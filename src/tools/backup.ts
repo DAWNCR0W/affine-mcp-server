@@ -12,7 +12,7 @@ import { requireMatchingConfirmation } from "../util/inputSchemas.js";
 import { text, toolError } from "../util/mcp.js";
 import {
   BACKUP_MAX_BYTES, BACKUP_MAX_DOCUMENTS, BackupId, WorkspaceBackupBundleSchema, backupFailure,
-  canonicalBackupBaseUrl, checkWorkspaceBackupCaptureBudget, describeNativeBackupDocument, makeWorkspaceBackupBundle,
+  canonicalBackupBaseUrl, describeNativeBackupDocument, fitWorkspaceBackupCaptureBudget, makeWorkspaceBackupBundle,
   validateWorkspaceBackupBundle, type WorkspaceBackupBundle, type WorkspaceBackupDocument,
 } from "../workspaceBackup.js";
 import {
@@ -138,7 +138,7 @@ async function captureWorkspaceBackup(gql: GraphQLClient, workspaceId: string, d
         const page = describeNativeBackupDocument(docId, doc, registered.has(docId));
         documents.push(page);
         nativeBytes += Buffer.byteLength(page.nativeBase64, "base64");
-        checkWorkspaceBackupCaptureBudget(documents, nativeBytes);
+        fitWorkspaceBackupCaptureBudget(documents, nativeBytes);
         collectSourceBlobKeys(doc, blobSources, docId);
       } finally {
         doc.destroy();

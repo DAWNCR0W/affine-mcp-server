@@ -25,8 +25,10 @@ A successful apply returns an AFFiNE `elementId` for each node and connector.
 Use `get_edgeless_canvas` or `list_surface_elements` to inspect the saved
 diagram. You can edit labels, positions and connectors in AFFiNE.
 
-The tool sizes shapes for their labels and lays new diagrams below existing
-content by default. Set `origin` with `x` and `y` to choose the starting canvas
+The tool estimates label widths in whole characters, keeping combining marks
+and joined emoji together. The editor's fonts may affect the final appearance.
+New diagrams start below existing content by default.
+Set `origin` with `x` and `y` to choose the starting canvas
 position. Mermaid node IDs belong to the source and can be reused across
 imports. Reapplying against a fresh revision creates another diagram.
 

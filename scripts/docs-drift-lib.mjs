@@ -1,4 +1,69 @@
 import path from "node:path";
+import MarkdownIt from "markdown-it";
+
+const markdown = new MarkdownIt({ html: true });
+
+function relativePath(href) {
+  const [file] = href.split(/[?#]/, 1);
+  if (!file || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(file)) return;
+  const target = path.posix.normalize(decodeURIComponent(file));
+  if (target === ".." || target.startsWith("../") || target.startsWith("/")) {
+    throw new Error(`README.md links outside the package: ${href}`);
+  }
+  return target;
+}
+
+// Only the English headings used by our guides are needed here. GitHub
+// suffixes repeated headings, e.g. the second "HTTP mode" is #http-mode-1.
+function headingIds(source) {
+  const ids = new Set();
+  const tokens = markdown.parse(source, {});
+  for (const [index, token] of tokens.entries()) {
+    if (token.type !== "heading_open") continue;
+    const heading = tokens[index + 1].children.map(child => child.content).join("");
+    const base = heading.toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, "").replaceAll(" ", "-");
+    let id = base;
+    for (let number = 1; ids.has(id); number++) id = base + "-" + number;
+    ids.add(id);
+  }
+  return ids;
+}
+
+export function validateReadme(source, readGuide) {
+  const errors = [];
+  for (const [index, line] of source.split(/\r?\n/).entries()) {
+    // Catch pasted examples as well as prose. Allow typographic punctuation.
+    if (/(?![A-Za-z])[\p{L}\p{M}]/u.test(line)) {
+      errors.push(`README.md:${index + 1}: Use English text and examples. Keep multilingual fixtures in tests.`);
+    }
+  }
+  const headings = new Map();
+  for (const token of markdown.parse(source, {})) {
+    if (token.type === "fence" && token.info.trim() === "json") {
+      try {
+        JSON.parse(token.content);
+      } catch {
+        errors.push(`README.md:${token.map[0] + 1}: Invalid JSON example.`);
+      }
+    }
+    for (const child of token.children ?? []) {
+      if (child.type !== "link_open") continue;
+      const href = child.attrGet("href");
+      const target = /^([^:#?]*\.md)?(?:\?[^#]*)?#(.+)$/i.exec(href);
+      if (!target) continue;
+      const [, rawFile, fragment] = target;
+      const file = rawFile ? relativePath(rawFile) : "README.md";
+      if (!file) continue;
+      if (!headings.has(file)) {
+        const content = file === "README.md" ? source : readGuide(file);
+        if (content === undefined) continue; // The package path check reports missing files.
+        headings.set(file, headingIds(content));
+      }
+      if (!headings.get(file).has(fragment)) errors.push(`README.md links to a missing heading: ${href}.`);
+    }
+  }
+  return errors;
+}
 
 function sortedUnique(values) {
   return [...new Set(values)].sort((left, right) => left.localeCompare(right));
@@ -58,26 +123,34 @@ export function extractRuntimeConfigVariables(sourceTexts) {
   return sortedUnique(variables);
 }
 
-export function extractRelativeMarkdownTargets(markdown) {
+export function extractRelativeMarkdownTargets(source) {
   const targets = [];
-  const linkPattern = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  const links = [];
   // README uses a <picture> for its light and dark canvas examples.
   const imagePattern = /<(?:img|source)\b[^>]*?\s(src|srcset)=["']([^"']+)["']/gi;
-  const links = Array.from(markdown.matchAll(linkPattern), match => match[1]);
-  for (const [, attribute, value] of markdown.matchAll(imagePattern)) {
-    if (value.startsWith("data:")) continue;
-    if (attribute.toLowerCase() === "srcset") {
-      links.push(...value.split(",").map(item => item.trim().split(/\s+/, 1)[0]));
-    } else {
-      links.push(value);
+  function collectImages(html) {
+    for (const [, attribute, value] of html.matchAll(imagePattern)) {
+      if (value.startsWith("data:")) continue;
+      if (attribute.toLowerCase() === "srcset") {
+        links.push(...value.split(",").map(item => item.trim().split(/\s+/, 1)[0]));
+      } else {
+        links.push(value);
+      }
+    }
+  }
+  // Resolve inline and reference-style links with the same parser as the
+  // heading check. A Markdown example in a code fence is not a link.
+  for (const token of markdown.parse(source, {})) {
+    if (token.type === "html_block") collectImages(token.content);
+    for (const child of token.children ?? []) {
+      if (child.type === "link_open") links.push(child.attrGet("href"));
+      if (child.type === "image") links.push(child.attrGet("src"));
+      if (child.type === "html_inline") collectImages(child.content);
     }
   }
   for (const link of links) {
-    let target = link.replace(/^<|>$/g, "");
-    if (/^(?:[a-z]+:|#)/i.test(target)) continue;
-    target = target.split("#", 1)[0].split("?", 1)[0];
-    if (!target) continue;
-    targets.push(path.posix.normalize(target.replace(/^\.\//, "")));
+    const target = relativePath(link);
+    if (target) targets.push(target);
   }
   return sortedUnique(targets);
 }

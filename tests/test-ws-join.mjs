@@ -13,13 +13,26 @@ let testContext;
 const test = (name, run) => nodeTest(name, { timeout: 4000 }, async context => { testContext = context; await run(); });
 process.env.AFFINE_WS_CONNECT_TIMEOUT_MS = '500';
 process.env.AFFINE_WS_ACK_TIMEOUT_MS = '150';
-process.env.AFFINE_WS_INFO_TIMEOUT_MS = '250';
+process.env.AFFINE_WS_INFO_TIMEOUT_MS = '1000';
 for (const name of ['AFFINE_WS_JOIN_MODE', 'AFFINE_WS_PROTOCOL_VERSION', 'AFFINE_WS_PROTOCOL_2_WRITES', 'AFFINE_WS_CLIENT_VERSION', 'AFFINE_CLIENT_VERSION']) delete process.env[name];
 const {
   applyWorkspaceDocLifecycle, assertToolSyncWritable, connectWorkspaceSocket, deleteDoc,
   ensureDocJoined, getWorkspaceLifecycleDoc, getWorkspaceSyncStatus, isExplicitDocumentTombstone, joinWorkspace,
   listWorkspaceLifecycleDocs, loadDoc, pushDocUpdate, pushPageDocUpdate, pushProtocol2NewDocument,
 } = await import('../dist/ws.js');
+
+test('invalid acknowledgement budgets use the default instead of an immediate timeout', async () => {
+  const previous = process.env.AFFINE_WS_ACK_TIMEOUT_MS;
+  try {
+    for (const raw of ['0', '-1', '0.5', 'bad', '2147483648']) {
+      process.env.AFFINE_WS_ACK_TIMEOUT_MS = raw;
+      const { WS_ACK_TIMEOUT_MS } = await import('../dist/ws.js?timeout=' + raw);
+      assert.equal(WS_ACK_TIMEOUT_MS, 10_000);
+    }
+  } finally {
+    process.env.AFFINE_WS_ACK_TIMEOUT_MS = previous;
+  }
+});
 
 // Discovery is cached by origin, so a recycled port could share another fixture's result.
 const fixturePorts = new Set();
@@ -38,6 +51,11 @@ async function listenOnUniqueFixturePort(server) {
 }
 
 async function fixture(version, run, options = {}) {
+  if (options.stallInfo) {
+    const previous = process.env.AFFINE_WS_INFO_TIMEOUT_MS;
+    process.env.AFFINE_WS_INFO_TIMEOUT_MS = '250';
+    testContext.after(() => { process.env.AFFINE_WS_INFO_TIMEOUT_MS = previous; });
+  }
   const events = [];
   const infoHeaders = [], handshakeHeaders = [];
   const sockets = [];
@@ -106,7 +124,6 @@ async function fixture(version, run, options = {}) {
           for (const space of payload.spaces) joined.add(`${space.spaceId}:${space.docId}`);
         }
         const joinAck = () => ack({ data: { success: true, ...(event === 'space:join-batch' ? { protocolVersion: payload.protocolVersion } : {}) } });
-        if (options.joinDelayMs) return void setTimeout(joinAck, options.joinDelayMs);
         return joinAck();
       }
       if (event === 'space:load-doc') {
@@ -276,6 +293,38 @@ test('disconnect during join reports the join event and reason', () => fixture('
   await assert.rejects(joinWorkspace(await connect(), 'workspace'), /space:join-batch failed because the socket disconnected: io server disconnect/);
 }, { batchOnly: true, disconnect: 'space:join-batch' }));
 
+test('a synchronous send failure releases its pending disconnect listener', () => fixture('0.27.4', async ({ connect }) => {
+  const socket = await connect();
+  const before = socket.listeners('disconnect').length;
+  const failure = new Error('send failed immediately');
+  const send = testContext.mock.method(socket, 'emit', () => { throw failure; });
+  try {
+    await assert.rejects(joinWorkspace(socket, 'workspace'), error => error === failure);
+    assert.equal(socket.listeners('disconnect').length, before);
+  } finally {
+    send.mock.restore();
+  }
+  await joinWorkspace(socket, 'workspace');
+}));
+
+test('a synchronous delete send failure releases its listener without starting verification', () =>
+  fixture('0.27.4', async ({ connect, events }) => {
+    const socket = await connect();
+    await joinWorkspace(socket, 'workspace');
+    const before = socket.listeners('disconnect').length;
+    const failure = new Error('delete send failed immediately');
+    const send = testContext.mock.method(socket, 'emit', () => { throw failure; });
+    try {
+      await assert.rejects(deleteDoc(socket, 'workspace', 'fixture-delete'), error => error === failure);
+      assert.equal(socket.listeners('disconnect').length, before);
+      assert.equal(send.mock.callCount(), 1);
+    } finally {
+      send.mock.restore();
+    }
+    await joinWorkspace(socket, 'workspace');
+    assert.equal(events.filter(({ event }) => event === 'space:load-doc').length, 0);
+  }));
+
 test('mode, protocol and client version overrides are explicit', async () => {
   process.env.AFFINE_WS_JOIN_MODE = 'batch';
   process.env.AFFINE_WS_PROTOCOL_VERSION = '2';
@@ -342,14 +391,20 @@ test('timed-out reads and deletes release Socket.IO acknowledgement callbacks', 
   assert.equal(events.filter(({ event }) => event === 'space:delete-doc').length, 1);
 }, { stallLoad: true }));
 
-test('subscription wait counts against the read budget', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
+test('subscription wait counts against the read budget', () => fixture('0.27.5-beta.3', async ({ connect }) => {
   const socket = await connect();
-  const started = performance.now();
-  await assert.rejects(loadDoc(socket, 'workspace', 'slow-doc'), /space:load-doc timeout after \d+ms/);
-  const elapsed = performance.now() - started;
-  assert.ok(elapsed < 220, `read took ${Math.round(elapsed)}ms, expected one 150ms budget`);
-  assert.equal(events.filter(e => e.event === 'space:load-doc').length, 1);
-}, { batchOnly: true, joinDelayMs: 120, stallLoad: true }));
+  // Advance the budget clock by exactly 120ms during the join. Keep a real
+  // connection and a stalled read without racing the host scheduler.
+  let now = 0;
+  testContext.mock.method(performance, 'now', () => now);
+  const outgoing = [];
+  socket.onAnyOutgoing(event => {
+    outgoing.push(event);
+    if (event === 'space:join-batch') now += 120;
+  });
+  await assert.rejects(loadDoc(socket, 'workspace', 'slow-doc'), /space:load-doc timeout after 30ms/);
+  assert.deepEqual(outgoing, ['space:join-batch', 'space:load-doc']);
+}, { batchOnly: true, stallLoad: true }));
 
 test('a read whose budget ends during the join is not sent and leaves the shared join running', () => fixture('0.27.5-beta.3', async ({ connect, events }) => {
   const socket = await connect();
@@ -414,6 +469,20 @@ for (const oversizedInfo of ['declared', 'streamed']) {
   }, { oversizedInfo }));
 }
 
+test('inconclusive compatibility metadata expires on the short retry interval', () => {
+  const options = {};
+  return fixture('unknown', async ({ connect, infoRequests, events }) => {
+    await joinWorkspace(await connect(), 'workspace');
+    assert.equal(events.at(-1).event, 'space:join');
+    options.version = '0.27.5-beta.3';
+    const now = Date.now();
+    testContext.mock.method(Date, 'now', () => now + 6000);
+    await joinWorkspace(await connect(), 'workspace');
+    assert.equal(infoRequests(), 2);
+    assert.equal(events.at(-1).event, 'space:join-batch');
+  }, options);
+});
+
 test('successful discovery expires and discovers server upgrades', () => {
   const options = {};
   return fixture('0.27.4', async ({ connect, infoRequests, events }) => {
@@ -429,14 +498,11 @@ test('successful discovery expires and discovers server upgrades', () => {
   }, options);
 });
 
-test('a slow /info inside the configured budget still selects batch', () => {
-  const previous = process.env.AFFINE_WS_INFO_TIMEOUT_MS;
-  process.env.AFFINE_WS_INFO_TIMEOUT_MS = '1000';
-  return fixture('0.27.5-beta.3', async ({ connect, events }) => {
+test('a slow /info inside the configured budget still selects batch', () =>
+  fixture('0.27.5-beta.3', async ({ connect, events }) => {
     await joinWorkspace(await connect(), 'workspace');
     assert.equal(events.at(-1).event, 'space:join-batch');
-  }, { batchOnly: true, infoDelayMs: 400 }).finally(() => { process.env.AFFINE_WS_INFO_TIMEOUT_MS = previous; });
-});
+  }, { batchOnly: true, infoDelayMs: 400 }));
 
 test('stalled discovery plus stalled socket has separate bounded budgets', () => fixture('0.27.4', async ({ connect }) => {
   const started = performance.now();

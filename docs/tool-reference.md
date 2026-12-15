@@ -113,7 +113,9 @@ Both targeted reads and revision lookup reduce the MCP response size and
 still load the document snapshot from AFFiNE.
 
 `find_blocks` combines filters and returns matches in document order. Its
-`query` is a case-insensitive literal substring. `type` accepts a stored value
+`query` matches a case-insensitive substring after Unicode NFKC normalization.
+Snippets retain the source spelling, including full-width characters and
+decomposed accents. Read the original block before editing it. `type` accepts a stored value
 such as `h2` or `bulleted`, or an editable kind such as `heading` or `list`.
 `headingText` matches the full heading text ignoring case and scopes the results
 to the heading and subsequent blocks up to the next heading of equal or higher
@@ -131,13 +133,19 @@ counts returned blocks and `revision` always describes the whole document.
 Capability discovery also advertises the added features. No tool is added or
 renamed, and `server.capabilityVersion` remains 1.
 
+For large documents, use `limit` and continue with `afterBlockId` set to the
+last returned content block ID. Repeat the same options and compare the
+whole-document `revision` across calls. Restart if it changes. Selection
+happens before decoding rich text and table cells. Each call still reads
+the document snapshot from AFFiNE.
+
 `read_doc` accepts:
 
 | Parameter | Behavior |
 | --- | --- |
 | `view: "full"` | Existing block shape, including deltas and native fields (default). |
 | `view: "compact"` | Each block is `{id, flavour, type, parentId, text, checked?}`; image and attachment blocks add `sourceId` and `blobUri`, attachments also `name`. Only blocks with delta attributes also include `deltas`; these are the **complete** runs, preserving positions and references. |
-| `view: "outline"` | Same basic fields (including the image and attachment blob fields), full heading text, and the first 80 Unicode characters of other block text. No deltas. |
+| `view: "outline"` | Same basic fields (including the image and attachment blob fields), full heading text, and up to 80 Unicode code points of other block text. No deltas. |
 | `includePlainText` | Include aggregated text for selected blocks. Defaults to true for full and false for compact/outline. |
 | `blockIds` | Existing selection of up to 200 distinct block IDs; missing IDs remain explicit. Works with all views. |
 | `section` | Heading block ID; includes that heading and subsequent content until the next heading of the same or higher level. Unknown/non-heading IDs are errors. |
@@ -178,7 +186,8 @@ sections; ATX and Setext headings both work. Frontmatter is added after section
 selection if requested. Optional `maxChars` caps the final Markdown in Unicode
 characters, including frontmatter and a `\n\n[... truncated ...]` marker (or `…`
 for a tiny budget). Supplying `maxChars` adds `truncated: true | false`; omitting
-it preserves the legacy shape. Truncated Markdown is a preview and may cut a
+it preserves the legacy shape. Outline and Markdown previews stop before an
+incomplete character cluster, such as an emoji sequence. Truncated Markdown may cut a
 formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
@@ -200,8 +209,13 @@ Reference-bearing cells use `{value, deltas}` with complete runs, and
 reference-bearing titles additionally retain `titleDeltas`. Other formatting
 does not add deltas to compact database output.
 
+Set `offset: 0` to [page through rows](database-sync.md#read-or-export-in-pages).
+Pages default to 200 rows and accept a `limit` from 1 to 10,000. Use `nextOffset`
+and `pageRevision` to continue. Without `offset` or `pageRevision`, reads
+return the original `rows` object with no extra metadata.
+
 Optional `where: [{column, op, value}]` filters are ANDed, then
-`sort: [{column, dir: "asc" | "desc"}]` is applied, then `limit`. Column lookup
+`sort: [{column, dir: "asc" | "desc"}]` is applied, then `offset` and `limit`. Column lookup
 uses the existing name/ID rules; filters and sorting can use columns omitted
 from `columns`. Unknown columns are errors. Filtering works with either full
 or compact output. Text comparisons are case-sensitive. `eq`/`ne` compare
@@ -366,6 +380,11 @@ affected row or column ID. `add_table_rows` returns the inserted `rowIds`
 and the resulting dimensions. All four accept `expectedRevision` and
 preserve other cell deltas and widths. The final remaining row and column
 are protected.
+
+`update_table_cell` reads the previous value of the selected cell only.
+`update_table_column_widths` reads layout metadata without decoding cell text.
+Document reads and [backup Markdown](workspace-backup.md) use the same row and
+column order for flat and nested native tables.
 Feature and creation limit discovery is available through `docs.tableMutation`.
 
 Document creation initializes the page's workspace `updatedDate`, and successful content edits advance it after the document write is acknowledged. This keeps AFFiNE's Updated lists and sorting in sync with MCP writes. Transient metadata failures, including `Too many concurrent writings` and transport timeouts, receive up to three retries after 500, 1000, and 2000 ms. Each retry reloads the workspace root and skips the write if its timestamp is already current; saved page content is never replayed. If the timestamp still cannot be confirmed, the tool returns `workspace_page_updated_date_failed` with `retryable: false`; inspect the saved document and repair its metadata rather than repeating the content edit.
@@ -707,14 +726,14 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
 | `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
 | `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
-| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. Use `indexed` to require the index or `local` or `hybrid` for provider-independent searches. Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
+| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. With `docIds`, the default is a literal scan. Choose `local` or `hybrid` for [spacing variants](workspace-search.md#text-and-locations). Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
 | `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
 | `patch_doc_markdown` | Update individual native text blocks | Requires the current `expectedRevision` from a preview or read. |
 | `replace_section` | Update text under a heading | Requires the current `expectedRevision` and one matching Markdown block per editable block. Retains native structure, media, and tables. |
 | `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
 | `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
 | `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
-| `export_database_csv` | Export selected database columns | Returns CSV and row count |
+| `export_database_csv` | Export selected database columns | Use `offset: 0` and an optional `limit` for [pages of up to 200 rows](database-sync.md#read-or-export-in-pages). Each page includes the column ID header. |
 | `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
 | `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |

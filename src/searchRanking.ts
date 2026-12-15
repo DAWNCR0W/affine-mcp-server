@@ -1,9 +1,6 @@
-import { buildSemanticPassages, MAX_LOCAL_PASSAGES, rankWithLocalSemantics } from "./semanticSearch.js";
-import {
-  findWorkspaceSearchSnippet,
-  normalizeWorkspaceSearchText,
-  type WorkspaceSearchCorpusEntry,
-} from "./workspaceSearch.js";
+import { buildSemanticPassages, MAX_LOCAL_PASSAGES, passagePreview, rankWithLocalSemantics } from "./semanticSearch.js";
+import { createSearchMatcher, normalizeWorkspaceSearchText } from "./searchText.js";
+import type { WorkspaceSearchCorpusEntry } from "./workspaceSearch.js";
 
 type WorkspaceRankedHit = {
   index: number;
@@ -11,15 +8,6 @@ type WorkspaceRankedHit = {
   match: "literal" | "spacing" | "semantic";
   score?: number;
 };
-
-function hangulSpacingPattern(query: string): RegExp | undefined {
-  // Ignore spacing between Hangul syllables, while leaving punctuation and
-  // Latin word boundaries significant. The normalized display uses one space.
-  if (!/^[가-힣]+(?: [가-힣]+)*$/u.test(query)) return;
-  const syllables = query.replaceAll(" ", "");
-  if (syllables.length < 2) return;
-  return new RegExp(Array.from(syllables).join(" ?"), "u");
-}
 
 function sourceKey({ docId, kind, locator }: WorkspaceSearchCorpusEntry): string {
   const { blockId, canvasBlockId, elementId, frameId, rowId, columnId, mode } = locator;
@@ -38,23 +26,17 @@ export function createWorkspaceRanker() {
     signal?.throwIfAborted();
     const normalized = normalizeWorkspaceSearchText(query);
     if (!normalized) return { hits: [], rankingTruncated: false };
-    const spacing = hangulSpacingPattern(normalized);
+    const matchText = createSearchMatcher(normalized, true);
     const literalHits: WorkspaceRankedHit[] = [];
     const spacingHits: WorkspaceRankedHit[] = [];
     for (const index of [...new Set(candidates)].sort((left, right) => left - right)) {
       signal?.throwIfAborted();
       const entry = entries[index];
       if (!entry) continue;
-      const literal = findWorkspaceSearchSnippet(entry.text, normalized);
-      if (literal !== undefined) {
-        literalHits.push({ index, snippet: literal, match: "literal" });
-        continue;
-      }
-      if (!spacing) continue;
-      const match = spacing.exec(normalizeWorkspaceSearchText(entry.text));
-      if (!match) continue;
-      const snippet = findWorkspaceSearchSnippet(entry.text, match[0]);
-      if (snippet !== undefined) spacingHits.push({ index, snippet, match: "spacing" });
+      const hit = matchText(entry.text);
+      if (!hit) continue;
+      const group = hit.match === "literal" ? literalHits : spacingHits;
+      group.push({ index, ...hit });
     }
     const keywords = literalHits.concat(spacingHits);
     if (!hybrid) return { hits: keywords, rankingTruncated: false };
@@ -74,7 +56,7 @@ export function createWorkspaceRanker() {
 
     // The semantic pass considers the current authorized corpus, including
     // entries excluded by the keyword index. It keeps no index between calls.
-    const { passages, total } = buildSemanticPassages(entries, MAX_LOCAL_PASSAGES);
+    const { passages, total, skippedOversizedCluster } = buildSemanticPassages(entries, MAX_LOCAL_PASSAGES);
     const { ranked } = rankWithLocalSemantics(passages, normalized, signal);
     for (const hit of ranked) {
       const passage = passages[hit.index];
@@ -83,11 +65,9 @@ export function createWorkspaceRanker() {
       const index = sourceIndices.get(source);
       if (index === undefined) continue;
       seen.add(source);
-      const excerpt = Array.from(passage.text);
-      const snippet = (passage.offset > 0 ? "…" : "") +
-        excerpt.slice(0, 260).join("") + (excerpt.length > 260 ? "…" : "");
+      const snippet = passagePreview(passage);
       hits.push({ index, snippet, match: "semantic", score: Math.round(hit.score * 10_000) / 10_000 });
     }
-    return { hits, rankingTruncated: total > passages.length };
+    return { hits, rankingTruncated: skippedOversizedCluster || total > passages.length };
   };
 }
