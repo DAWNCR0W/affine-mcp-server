@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createSearchFts } from "../dist/searchFts.js";
 import { createWorkspaceRanker } from "../dist/searchRanking.js";
-import { createSearchMatcher, normalizeWorkspaceSearchText } from "../dist/searchText.js";
+import { createSearchMatcher, findOriginalMatch, normalizeWorkspaceSearchText, unicodeLiteralPattern } from "../dist/searchText.js";
 import { buildSemanticPassages, passagePreview, rankWithLocalSemantics } from "../dist/semanticSearch.js";
 
 const entry = (text, index) => ({
@@ -38,6 +38,7 @@ for (const [query, different] of [
   ["東京大阪", "東京・大阪"], ["上海 2026", "上海2026"], ["第١٢章", "第 ١٢ 章"],
   ["API 設計", "API設 計"], ["東京서울", "東京 서울"], ["東京 [v2.0]", "東 京 [v2x0]"],
   ["แผน", "แ.ผน"],
+  ["a\u0e48b\u0e48", "a\u0e48 b\u0e48"],
   ["سلام", "س لام"], ["दिल्ली", "दि ल्ली"], ["новости", "ново сти"],
 ]) assert.equal(createSearchMatcher(query, true)(different), undefined, query);
 
@@ -62,6 +63,19 @@ for (const [i, [, query]] of literals.entries()) {
 assert.equal(index("workspace", rows, "𐐨𐐩").backend, "literal");
 assert.equal(createSearchMatcher("strasse", true)("Straße"), undefined);
 assert.equal(createSearchMatcher("ς")("Σ")?.match, "literal");
+
+// Normalization may reorder the marks or change the number of characters.
+for (const [source, query, index, length] of [
+  ["a\u0315\u0300", "\u0315", 1, 1],
+  ["a\u0315\u0300", "à", 0, 3],
+  ["a\u0315\u0300a\u0315\u0300z", "\u0315z", 4, 3],
+  ["ﬃxﬃ!", "fi!", 2, 2],
+  ["😀e\u0301", "é", 2, 2],
+]) assert.deepEqual(findOriginalMatch(source, unicodeLiteralPattern(query)), { index, length });
+const marks = "a" + "\u0301".repeat(300);
+assert.equal(createSearchMatcher("\u0301")(marks)?.snippet, marks.normalize("NFKC"));
+const lateMark = marks + "\u0315";
+assert.equal(createSearchMatcher("\u0315")(lateMark)?.snippet, lateMark.normalize("NFKC"));
 
 // Removing accents would collapse unrelated words with the same consonants.
 for (const [text, query, other] of [
@@ -88,6 +102,15 @@ const longCluster = "क" + "\u093c".repeat(680);
 const longParts = buildSemanticPassages([entry(longCluster + "x".repeat(200), 0)], 12);
 assert.equal(longParts.total, 2);
 assert.equal(longParts.passages[1].text, "x".repeat(200));
+assert.equal(longParts.skippedOversizedCluster, false);
+const oversized = [entry("क" + "\u093c".repeat(900) + " end", 0)];
+const skipped = buildSemanticPassages(oversized, 12);
+assert.equal(skipped.skippedOversizedCluster, true);
+assert.equal(skipped.passages[0].text, " end");
+const hybrid = rank("workspace", oversized, "क", [0], true);
+assert.equal(hybrid.rankingTruncated, true);
+assert.equal(hybrid.hits[0].match, "literal");
+assert.equal(hybrid.hits[0].snippet, oversized[0].text.slice(0, -4) + "…");
 assert.equal(passagePreview({ text: "x".repeat(259) + emoji, offset: 0 }), "x".repeat(259) + "…");
 const clipped = createSearchMatcher("needle")(emoji + "x".repeat(79) + "needle" + "y".repeat(134) + emoji);
 assert.equal(clipped.snippet, "…" + "x".repeat(79) + "needle" + "y".repeat(134) + "…");

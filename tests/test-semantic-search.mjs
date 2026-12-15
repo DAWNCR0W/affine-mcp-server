@@ -226,6 +226,11 @@ try {
   blocks.get("paragraph").set("prop:text", new Y.Text("intro ".repeat(60) + "发布 计划"));
   const spaced = await semantic({ ...args, query: "发布计划" });
   assert.ok(spaced.results[0]?.snippet.includes("发布 计划"), "a late spacing variant belongs in the returned excerpt");
+  blocks.get("paragraph").set("prop:text", new Y.Text("क" + "\u093c".repeat(900)));
+  const oversized = await semantic({ query: "क", docIds: [visible], kinds: ["block"] });
+  assert.equal(oversized.coverage.rankingTruncated, true);
+  assert.equal(oversized.coverage.passagesRanked, 0);
+  assert.match(oversized.warnings.join(" "), /passage size limit/);
   console.log("PASS semantic search, corpus relationships, multilingual excerpts, permission-scoped sources, direct local Ollama, redirect rejection and response validation");
 } finally {
   envKeys.forEach((key, index) => {

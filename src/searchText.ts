@@ -1,4 +1,4 @@
-import { graphemes, wholeGraphemeSlice } from "./util/unicode.js";
+import { graphemes, graphemeRange } from "./util/unicode.js";
 
 export function normalizeWorkspaceSearchText(value: string): string {
   return value.normalize("NFKC").replace(/\s+/gu, " ").trim();
@@ -29,7 +29,8 @@ export function hasSpacingScript(value: string): boolean {
 }
 
 export function spacingGroup(cluster: string): number {
-  return /^\p{L}/u.test(cluster) ? spacingGroups.findIndex(pattern => pattern.test(cluster)) : -1;
+  const base = /^\p{L}/u.exec(cluster)?.[0];
+  return base ? spacingGroups.findIndex(pattern => pattern.test(base)) : -1;
 }
 
 function spacingPattern(query: string): RegExp | undefined {
@@ -70,9 +71,11 @@ export function createSearchMatcher(needle: string, matchSpacing = false) {
     const hit = exact ?? spacing?.exec(display);
     if (!hit) return;
     const start = Math.max(0, hit.index - 80);
-    const end = Math.min(display.length, Math.max(hit.index + hit[0].length + 100, start + 220));
-    const snippet = (start > 0 ? "…" : "") + wholeGraphemeSlice(display, start, end) +
-      (end < display.length ? "…" : "");
+    const matchEnd = hit.index + hit[0].length;
+    const end = Math.min(display.length, Math.max(matchEnd + 100, start + 220));
+    const range = graphemeRange(display, start, end, { start: hit.index, end: matchEnd });
+    const snippet = (range.start > 0 ? "…" : "") + display.slice(range.start, range.end) +
+      (range.end < display.length ? "…" : "");
     return { snippet, match: exact ? "literal" as const : "spacing" as const };
   };
 }
@@ -88,19 +91,34 @@ export function findOriginalMatch(text: string, pattern: RegExp) {
   if (!match) return;
   if (text === comparable) return { index: match.index, length: match[0].length };
 
-  // NFKD has the same decomposed length before and after NFKC, even for a
-  // ligature expanded to several letters or several letters composed to one.
-  const from = comparable.slice(0, match.index).normalize("NFKD").length;
-  const to = from + match[0].normalize("NFKD").length;
-  // Only the final excerpt needs grapheme boundaries. Walking an entire
-  // large block through Intl.Segmenter is costly on older Node releases.
-  let offset = 0;
+  // NFKC can expand ligatures, compose letters and reorder different marks.
+  // Equal decomposed code points retain their relative order. Count their
+  // occurrences before and in the match, then locate those occurrences in
+  // the source. Only the distinct code points in the query need counters.
+  const wanted = new Map<string, { skip: number; take: number }>();
+  for (const unit of match[0].normalize("NFKD")) {
+    const counter = wanted.get(unit);
+    if (counter) counter.take++;
+    else wanted.set(unit, { skip: 0, take: 1 });
+  }
+  for (const unit of comparable.slice(0, match.index).normalize("NFKD")) {
+    const counter = wanted.get(unit);
+    if (counter) counter.skip++;
+  }
   let index = 0;
-  let start = 0;
+  let start: number | undefined;
   for (const character of text) {
-    if (offset <= from) start = index;
-    offset += character.normalize("NFKD").length;
+    for (const unit of character.normalize("NFKD")) {
+      const counter = wanted.get(unit);
+      if (!counter) continue;
+      if (counter.skip) {
+        counter.skip--;
+        continue;
+      }
+      start ??= index;
+      if (--counter.take === 0) wanted.delete(unit);
+      if (!wanted.size) return { index: start, length: index + character.length - start };
+    }
     index += character.length;
-    if (offset >= to) return { index: start, length: index - start };
   }
 }

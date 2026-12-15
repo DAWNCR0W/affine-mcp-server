@@ -56,7 +56,7 @@ export function createWorkspaceRanker() {
 
     // The semantic pass considers the current authorized corpus, including
     // entries excluded by the keyword index. It keeps no index between calls.
-    const { passages, total } = buildSemanticPassages(entries, MAX_LOCAL_PASSAGES);
+    const { passages, total, skippedOversizedCluster } = buildSemanticPassages(entries, MAX_LOCAL_PASSAGES);
     const { ranked } = rankWithLocalSemantics(passages, normalized, signal);
     for (const hit of ranked) {
       const passage = passages[hit.index];
@@ -68,6 +68,6 @@ export function createWorkspaceRanker() {
       const snippet = passagePreview(passage);
       hits.push({ index, snippet, match: "semantic", score: Math.round(hit.score * 10_000) / 10_000 });
     }
-    return { hits, rankingTruncated: total > passages.length };
+    return { hits, rankingTruncated: skippedOversizedCluster || total > passages.length };
   };
 }

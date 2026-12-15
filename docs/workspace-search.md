@@ -32,7 +32,7 @@ Both `local` and `hybrid` accept an optional explicit set of up to 20 document I
 - A continuation rechecks the inventory and access. A changed document list, changed source content within a page of hits or a restarted connection may invalidate it. On `workspace_search_cursor_invalid`, restart without a cursor. Results reflect the live workspace at each read.
 - For indexed search, the candidate budget is three times the requested result limit, bounded to 20–100. Document permissions are checked before returning hits. `resultLimitReached` and `indexCoverageLimited` flag possible omissions. Use local search for pagination or to check content before the index refreshes.
 
-Local and hybrid results label the match as `literal`, `spacing` or `semantic`. A semantic match can share a term with a passage containing a query term. The local ranker excludes passages with neither a direct match nor that connection. Topic ranking considers up to 512 passages distributed across the current page using the [local corpus model](semantic-search.md). It reports `rankingTruncated` when sampling was necessary. Ranking is per page.
+Local and hybrid results label the match as `literal`, `spacing` or `semantic`. A semantic match can share a term with a passage containing a query term. The local ranker excludes passages with neither a direct match nor that connection. Topic ranking considers up to 512 passages distributed across the current page using the [local corpus model](semantic-search.md). It reports `rankingTruncated` when the passage count or size limit prevents ranking all the collected text. Ranking is per page.
 
 ## Text and locations
 

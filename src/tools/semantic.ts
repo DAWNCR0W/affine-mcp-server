@@ -44,7 +44,9 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
     const query = normalizeWorkspaceSearchText(args.query);
     const limit = args.limit ?? 10;
     const corpus = await collectWorkspaceSearchCorpus(gql, workspaceId, args.docIds, { signal: extra?.signal, kinds: args.kinds });
-    const { passages, total } = buildSemanticPassages(corpus.entries, ollama ? MAX_OLLAMA_PASSAGES : MAX_LOCAL_PASSAGES);
+    const { passages, total, skippedOversizedCluster } = buildSemanticPassages(
+      corpus.entries, ollama ? MAX_OLLAMA_PASSAGES : MAX_LOCAL_PASSAGES,
+    );
 
     let ranking;
     if (ollama) {
@@ -75,10 +77,11 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
         deepLink: workspaceSearchDeepLink(gql.baseUrl, workspaceId, source.docId, source.locator),
       });
     }
-    const rankingTruncated = passages.length < total;
+    const rankingTruncated = skippedOversizedCluster || passages.length < total;
     const warnings: string[] = [];
     if (corpus.coverage.skippedDocuments > 0) warnings.push("Some selected documents could not be searched.");
-    if (corpus.coverage.corpusTruncated || rankingTruncated) warnings.push("The bounded corpus was truncated. Narrow the scope for more coverage.");
+    if (skippedOversizedCluster) warnings.push("A character exceeded the passage size limit and was skipped during ranking.");
+    if (corpus.coverage.corpusTruncated || passages.length < total) warnings.push("The bounded corpus was truncated. Narrow the scope for more coverage.");
     if (!ollama && passages.length && ranking.dimensions === 0) {
       warnings.push("The local corpus did not contain enough terms from this query. Try a term used in the source material.");
     }

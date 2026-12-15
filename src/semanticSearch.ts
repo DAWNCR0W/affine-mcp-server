@@ -18,6 +18,7 @@ export type RankedPassage = { index: number; score: number };
 
 export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEntry[], limit: number) {
   const byDocument = new Map<string, SemanticPassage[]>();
+  let skippedOversizedCluster = false;
   for (const entry of entries) {
     const value = normalizeWorkspaceSearchText(entry.text);
     if (!value) continue;
@@ -30,6 +31,7 @@ export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEnt
       const end = start + codePointPrefixEnd(rest, PASSAGE_SIZE);
       const text = value.slice(start, segments?.containing(end)?.index ?? end);
       if (text) passages.push({ ...entry, text, offset });
+      else skippedOversizedCluster = true;
       if (end === value.length) break;
       // Overlap from a complete character. If a single cluster fills the
       // entire step, advance past it instead of revisiting the same start.
@@ -50,7 +52,7 @@ export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEnt
       if (passages.length >= limit) break;
     }
   }
-  return { passages, total };
+  return { passages, total, skippedOversizedCluster };
 }
 
 export function passagePreview(passage: SemanticPassage): string {
