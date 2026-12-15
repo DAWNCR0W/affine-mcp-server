@@ -178,6 +178,10 @@ AFFiNE editors can still write concurrently. For repeated jobs, enable
 [operation receipts](docs/operations.md) and use one ID per intended write.
 Check an interrupted write before retrying.
 
+When migrating records, review the warnings from `prepare_external_import`.
+Incomplete GitHub labels and Notion relations are omitted so a partial list
+cannot replace the complete set stored in an existing row.
+
 Before a Markdown migration, run `export_with_fidelity_report`. Markdown
 stores image and attachment links without the files. Reimporting those links
 into a new page cannot restore the original attachments. Protect native
