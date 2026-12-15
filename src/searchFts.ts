@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { normalizeWorkspaceSearchText, type WorkspaceSearchCorpusEntry } from "./workspaceSearch.js";
+import { normalizeWorkspaceSearchText } from "./searchText.js";
+import type { WorkspaceSearchCorpusEntry } from "./workspaceSearch.js";
 
 const INDEX_TTL_MS = 30_000;
 const MAX_INDEX_ENTRIES = 5000;
@@ -15,10 +16,10 @@ type SearchFtsResult = {
 };
 
 function gramsText(value: string): string {
-  // Deleting separators makes this a candidate filter for both literal
-  // matching and Hangul spacing tolerance. Keep case folding predictable
-  // by indexing ASCII and the uncased modern Hangul syllables after NFKC.
-  return normalizeWorkspaceSearchText(value).replace(/[^A-Za-z0-9가-힣]/gu, "").toLowerCase();
+  // A coarse superset only. Lower then upper unifies both forms of Greek
+  // sigma and sharp S without relying on SQLite's case tables. Expansions
+  // and removed separators may add candidates, never decide final matches.
+  return normalizeWorkspaceSearchText(value).toLowerCase().toUpperCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "");
 }
 
 function literal(length: number): SearchFtsResult {
@@ -66,9 +67,10 @@ export function createSearchFts() {
     }
 
     const needle = gramsText(query);
-    // For three Hangul syllables there is only one token and no second
-    // trigram to narrow the substring. Verify these short phrases directly.
-    const useLiteral = needle.length < 3 || /^[가-힣]{3}$/u.test(needle);
+    // SQLite counts Unicode code points, not UTF-16 units. Keep the direct
+    // path for short non-ASCII phrases with only one possible trigram.
+    const length = Array.from(needle).length;
+    const useLiteral = length < 3 || (length === 3 && /[^A-Z0-9]/u.test(needle));
     try {
       if (db && (workspace !== workspaceId || performance.now() >= expiresAt)) clear();
       if (!db) {

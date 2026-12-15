@@ -9,6 +9,7 @@ import {
   extractRelativeMarkdownTargets,
   extractRuntimeConfigVariables,
   validateDocumentation,
+  validateReadme,
 } from "./docs-drift-lib.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -60,6 +61,7 @@ const errors = validateDocumentation({
   packageFiles: packageJson.files,
   existingPaths,
 });
+errors.push(...validateReadme(readme, file => existingPaths.has(file) ? readText(file) : undefined));
 
 if (errors.length > 0) {
   for (const error of errors) {

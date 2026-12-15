@@ -15,8 +15,8 @@ Use `upsert_database_rows` for structured records from an adapter. Use `import_d
   "databaseBlockId": "orders-db",
   "keyColumn": "external-id",
   "rows": [
-    { "external-id": "crm-order-17", "title": "설계 검토", "estimated-hours": 4 },
-    { "external-id": "crm-order-23", "title": "정기 점검", "estimated-hours": 2 }
+    { "external-id": "crm-order-17", "title": "Design review", "estimated-hours": 4 },
+    { "external-id": "crm-order-23", "title": "Routine maintenance", "estimated-hours": 2 }
   ],
   "dryRun": true
 }

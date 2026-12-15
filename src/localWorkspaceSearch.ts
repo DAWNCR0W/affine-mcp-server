@@ -87,7 +87,7 @@ export function createLocalWorkspaceSearch() {
     else if (skippedDocuments) warnings.push("Some documents could not be read. Only checked content is covered.");
     if (inventory.truncated) warnings.push("The workspace inventory contained incomplete metadata.");
     if (coverage.corpusTruncated) warnings.push("A size or time limit restricted the content checked on this page.");
-    if (rankingTruncated) warnings.push("Only a sample of passages was ranked by topic. Literal matching covers all collected entries.");
+    if (rankingTruncated) warnings.push("Passage limits prevented ranking all content by topic. Literal matching covers all collected entries.");
     if (nextCursor) warnings.push("Repeat this search with coverage.nextCursor as cursor to check the next page.");
     return {
       workspaceId, mode, status: searchStatus(warnings.length > 0, results.length),

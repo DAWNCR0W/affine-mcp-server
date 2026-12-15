@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Keep the README and examples in English. Check README headings, JSON examples and non-English lettering in CI.
+- Extend local and hybrid spacing matches to Han and Japanese kana, Thai, Lao, Khmer and Myanmar text alongside Hangul. Index Unicode text with SQLite when available and improve offline ranking for unspaced words and combining marks.
+
+### Fixed
+- Match normalized text in `find_blocks` while returning the original spelling. Avoid marking a complete index response as partial just because it fills the requested limit.
+- Keep character clusters intact in search excerpts, document and patch previews, and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.
+
 ## [3.19.0] - 2026-12-14
 
 ### Added

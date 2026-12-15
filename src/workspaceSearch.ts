@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { GraphQLResponseError, type GraphQLClient } from "./graphqlClient.js";
 import { richTextValueToString } from "./markdown/richText.js";
+import { wholeGraphemeSlice } from "./util/unicode.js";
 import { ToolFailure } from "./util/mcp.js";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, SocketAckTimeout, wsUrlFromGraphQLEndpoint } from "./ws.js";
 
@@ -138,9 +139,7 @@ export const validSearchId = (id: string) => ID_PATTERN.test(id);
 
 function boundedText(text: string, limit: number): string {
   const trimmed = text.trim();
-  if (trimmed.length <= limit) return trimmed;
-  // Leave surrogate pairs intact at an excerpt boundary.
-  return trimmed.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+  return wholeGraphemeSlice(trimmed, 0, limit);
 }
 
 function indexUnavailable() {
@@ -223,6 +222,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
   const hits: IndexedHit[] = [];
   const examined = new Set<string>();
   let readBudgetExhausted = false;
+  let checked = 0;
   try {
     for (let start = 0; start < candidates.length && hits.length < limit; start += 4) {
       signal?.throwIfAborted();
@@ -240,6 +240,7 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
         const highlight = item.highlight.replace(/<\/?b>/gi, "").replace(/\s+/g, " ");
         hits.push({ docId: item.docId, title: boundedText(item.title, 240), snippet: boundedText(highlight, 360), locator });
       }
+      checked = Math.min(start + 4, candidates.length);
     }
   } catch (error) {
     signal?.throwIfAborted();
@@ -249,7 +250,8 @@ export async function searchWorkspaceIndex(gql: SearchGraphQL, workspaceId: stri
   signal?.throwIfAborted();
   return {
     hits: hits.slice(0, limit),
-    resultLimitReached: hits.length >= limit,
+    // A full page is complete if the final batch contained the last hit.
+    resultLimitReached: hits.length > limit || (hits.length === limit && checked < candidates.length),
     indexCoverageLimited: readBudgetExhausted || data.workspace.searchDocs.length >= candidateLimit,
   };
 }
@@ -539,8 +541,8 @@ export async function collectWorkspaceSearchCorpus(
               break;
             }
             const text = boundedText(entry.text, remaining);
-            if (!text) continue;
             if (entry.text.trim().length > remaining) coverage.corpusTruncated = true;
+            if (!text) continue;
             entries.push({ ...entry, text });
             chars += text.length;
           }
@@ -578,24 +580,4 @@ export function workspaceSearchDeepLink(baseUrl: string, workspaceId: string, do
   return url.toString();
 }
 
-export function normalizeWorkspaceSearchText(value: string): string {
-  return value.normalize("NFKC").replace(/\s+/gu, " ").trim();
-}
-
-export function unicodeLiteralPattern(value: string): RegExp {
-  return new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
-}
-
-export function findWorkspaceSearchSnippet(value: string, needle: string): string | undefined {
-  const display = normalizeWorkspaceSearchText(value);
-  const query = normalizeWorkspaceSearchText(needle);
-  if (!query) return;
-  // Unicode case-insensitive regex matching uses simple folding (including
-  // sigma variants) and returns offsets directly in the display string.
-  const match = unicodeLiteralPattern(query).exec(display);
-  if (!match) return;
-  const start = Math.max(0, match.index - 80);
-  const end = Math.min(display.length, Math.max(match.index + match[0].length + 100, start + 220));
-  const snippet = display.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/gu, "");
-  return (start > 0 ? "…" : "") + snippet + (end < display.length ? "…" : "");
-}
+export { normalizeWorkspaceSearchText, findWorkspaceSearchSnippet, unicodeLiteralPattern } from "./searchText.js";

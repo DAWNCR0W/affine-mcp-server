@@ -113,6 +113,21 @@ try {
     ["body", "Before", "**After**"],
     ["task", "- [ ] Keep this label", "- [x] Keep this label"],
   ]);
+  const complete = await call("preview_doc_changes", {
+    edits: [{ blockId: "body", markdown: "x".repeat(799) + "…" }],
+  });
+  assert.equal(complete.changes[0].after, "x".repeat(799) + "…");
+  assert.deepEqual(complete.warnings, [], "a real ellipsis is not a truncation marker");
+  for (const [cluster, cut] of [["🚀", 1], ["👩🏽‍💻", 3], ["कु", 1]]) {
+    const prefix = "x".repeat(799 - cut);
+    const clipped = await call("preview_doc_changes", {
+      edits: [{ blockId: "body", markdown: prefix + cluster + " end" }],
+    });
+    assert.equal(clipped.changes[0].after, prefix + "…", "preview should retain only complete characters");
+    assert.match(clipped.warnings.join(" "), /shortened/);
+  }
+  assert.equal(pushes, 0);
+  assert.equal(documentRevision(document), beforeRevision);
   const checks = preview.changes.map(({ blockId, hash }) => ({ blockId, hash }));
   assert.equal((await call("verify_doc_changes", { checks })).verified, false);
   await assert.rejects(call("replace_section", section), /expectedRevision/);

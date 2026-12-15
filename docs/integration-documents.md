@@ -4,6 +4,8 @@ Use `prepare_external_import` to convert export records you supply into reviewab
 
 The converter reads the provided JSON and Markdown in memory. Export files, zip archives, web addresses, and local paths must be read by the caller. Binary assets and credentials are outside the input format.
 
+Titles longer than 500 UTF-16 code units are shortened at a whole character boundary. Check the returned warnings before creating a page. The title limit does not shorten the document body.
+
 ## Obsidian vaults
 
 Set `provider` to `obsidian` and supply Markdown notes in `payload.files`. Use each note's vault-relative path as `path`.

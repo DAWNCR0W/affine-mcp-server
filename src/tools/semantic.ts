@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
+import { createSearchMatcher, normalizeWorkspaceSearchText } from "../searchText.js";
 import { embedWithOllama, getOllamaConfig } from "../semanticOllama.js";
 import {
   buildSemanticPassages,
@@ -9,14 +10,13 @@ import {
   LOCAL_SEMANTIC_MODEL,
   MAX_LOCAL_PASSAGES,
   MAX_OLLAMA_PASSAGES,
+  passagePreview,
   rankEmbeddings,
 } from "../semanticSearch.js";
 import { text, ToolFailure } from "../util/mcp.js";
 import {
   collectWorkspaceSearchCorpus,
-  findWorkspaceSearchSnippet,
   MAX_SCAN_DOCUMENTS,
-  normalizeWorkspaceSearchText,
   SEARCH_KINDS,
   validSearchId,
   workspaceSearchDeepLink,
@@ -44,7 +44,9 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
     const query = normalizeWorkspaceSearchText(args.query);
     const limit = args.limit ?? 10;
     const corpus = await collectWorkspaceSearchCorpus(gql, workspaceId, args.docIds, { signal: extra?.signal, kinds: args.kinds });
-    const { passages, total } = buildSemanticPassages(corpus.entries, ollama ? MAX_OLLAMA_PASSAGES : MAX_LOCAL_PASSAGES);
+    const { passages, total, skippedOversizedCluster } = buildSemanticPassages(
+      corpus.entries, ollama ? MAX_OLLAMA_PASSAGES : MAX_LOCAL_PASSAGES,
+    );
 
     let ranking;
     if (ollama) {
@@ -55,10 +57,11 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
     }
 
     const seen = new Set<string>();
+    const matchText = createSearchMatcher(query, true);
     const results = [];
     let resultLimitReached = false;
     for (const hit of ranking.ranked) {
-      const { offset, text: passage, ...source } = passages[hit.index];
+      const { offset: _offset, text: passage, ...source } = passages[hit.index];
       const location = JSON.stringify([source.docId, source.kind, source.locator]);
       if (seen.has(location)) continue;
       if (results.length >= limit) {
@@ -66,11 +69,7 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
         break;
       }
       seen.add(location);
-      const exact = findWorkspaceSearchSnippet(passage, query);
-      const excerpt = Array.from(passage);
-      const snippet = exact ?? (
-        (offset > 0 ? "…" : "") + excerpt.slice(0, 260).join("") + (excerpt.length > 260 ? "…" : "")
-      );
+      const snippet = matchText(passage)?.snippet ?? passagePreview(passages[hit.index]);
       results.push({
         ...source,
         snippet,
@@ -78,10 +77,11 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
         deepLink: workspaceSearchDeepLink(gql.baseUrl, workspaceId, source.docId, source.locator),
       });
     }
-    const rankingTruncated = passages.length < total;
+    const rankingTruncated = skippedOversizedCluster || passages.length < total;
     const warnings: string[] = [];
     if (corpus.coverage.skippedDocuments > 0) warnings.push("Some selected documents could not be searched.");
-    if (corpus.coverage.corpusTruncated || rankingTruncated) warnings.push("The bounded corpus was truncated. Narrow the scope for more coverage.");
+    if (skippedOversizedCluster) warnings.push("A character exceeded the passage size limit and was skipped during ranking.");
+    if (corpus.coverage.corpusTruncated || passages.length < total) warnings.push("The bounded corpus was truncated. Narrow the scope for more coverage.");
     if (!ollama && passages.length && ranking.dimensions === 0) {
       warnings.push("The local corpus did not contain enough terms from this query. Try a term used in the source material.");
     }

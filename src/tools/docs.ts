@@ -43,7 +43,8 @@ import { secureAffineId, secureRandomInt31 } from "../util/random.js";
 import { currentDocumentRevision, staleDocumentRevision } from "../toolCoordination.js";
 import { documentMutationRevision, documentRevision, isDocumentRegistered, matchesLegacyDocumentRevision } from "../util/documentRevision.js";
 import { activeDocumentMutation } from "../util/documentMutation.js";
-import { unicodeLiteralPattern } from "../workspaceSearch.js";
+import { findOriginalMatch, unicodeLiteralPattern } from "../searchText.js";
+import { wholeGraphemeSlice } from "../util/unicode.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   assertSyncWritable,
@@ -1673,14 +1674,7 @@ export function registerDocTools(
     if (text.length <= maxLength) return text;
     const context = Math.max(0, Math.floor((maxLength - matchLength) / 2));
     const start = Math.max(0, Math.min(matchIndex - context, text.length - maxLength));
-    const end = start + maxLength;
-    // Avoid returning half of a UTF-16 surrogate pair at either boundary.
-    const first = text.charCodeAt(start);
-    const last = text.charCodeAt(end - 1);
-    return text.slice(
-      start + Number(first >= 0xdc00 && first <= 0xdfff),
-      end - Number(last >= 0xd800 && last <= 0xdbff),
-    );
+    return wholeGraphemeSlice(text, start, start + maxLength);
   }
 
   function linkedPageTextOffset(value: unknown, pageId: string): number {
@@ -4651,7 +4645,7 @@ export function registerDocTools(
     if (text.length <= maxLength) {
       return text;
     }
-    return `${text.slice(0, maxLength - 1)}…`;
+    return `${wholeGraphemeSlice(text, 0, maxLength - 1)}…`;
   }
 
   function substituteTemplateVariables(input: string, ctx: NativeTemplateCloneContext): string {
@@ -7175,7 +7169,7 @@ export function registerDocTools(
       applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, isDocumentRegistered(workspaceDoc, parsed.docId));
       const blocks = doc.getMap("blocks");
-      const query = parsed.query === undefined ? undefined : unicodeLiteralPattern(parsed.query);
+      const query = parsed.query === undefined ? undefined : unicodeLiteralPattern(parsed.query.normalize("NFKC"));
       const heading = parsed.headingText === undefined ? undefined : unicodeLiteralPattern(parsed.headingText.normalize("NFKC"));
       let sectionLevel: number | undefined;
       const matches = [];
@@ -7206,11 +7200,11 @@ export function registerDocTools(
           if (!(linkedBlock && block.get("prop:pageId") === parsed.linkedPageId) &&
               linkedPageOffset === -1) continue;
         }
-        const match = query?.exec(blockText);
+        const match = query && findOriginalMatch(blockText, query);
         if (query && !match) continue;
         matches.push({
           id, flavour, type, parentId: resolveBlockParentId(blocks, id),
-          snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.[0].length ?? 0),
+          snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.length ?? 0),
         });
         if (matches.length >= (parsed.limit ?? 20)) break;
       }
@@ -7229,7 +7223,7 @@ export function registerDocTools(
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
-        query: z.string().min(1).max(1000).optional().describe("Case-insensitive substring of block plain text."),
+        query: z.string().min(1).max(1000).optional().describe("Case-insensitive substring of block text after Unicode NFKC normalization. Snippets keep the original text."),
         type: z.string().min(1).optional().describe("Stored block type (e.g. h2 or bulleted) or editable block kind (e.g. heading or list)."),
         flavour: z.string().min(1).optional().describe("Exact AFFiNE flavour, e.g. affine:list."),
         headingText: z.string().min(1).optional().describe("Exact heading text, ignoring case. Includes the heading and subsequent blocks up to the next heading of the same or higher level."),

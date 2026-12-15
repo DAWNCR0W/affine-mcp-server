@@ -19,6 +19,16 @@ const source = String.raw`flowchart LR
 const origin = { x: 2000, y: 2000 };
 try {
   const input = { source, origin };
+  const labels = ["👩🏽‍💻", "📚", "é", "e\u0301"].map(cluster => cluster.repeat(9));
+  const sizes = await fixture.call("mermaid_to_canvas", {
+    source: "flowchart LR\n" + labels.map((label, index) => 'n' + index + '["' + label + '"]').join(" --> "),
+    origin,
+  });
+  assert.deepEqual(sizes.nodes.map(node => node.label), labels);
+  for (const i of [0, 2]) {
+    assert.equal(sizes.nodes[i].width, sizes.nodes[i + 1].width);
+    assert.equal(sizes.nodes[i].height, sizes.nodes[i + 1].height);
+  }
   const beforeRevision = (await fixture.call("get_doc_revision")).revision;
   const preview = await fixture.call("mermaid_to_canvas", input);
   assert.equal(preview.mode, "preview");

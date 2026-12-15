@@ -6,6 +6,7 @@ import {
   renderMarkdownLink,
   renderMarkdownLinkWithSafeLabel,
 } from "../markdown/safety.js";
+import { wholeGraphemeSlice } from "../util/unicode.js";
 import { ToolFailure } from "../util/mcp.js";
 
 export const EXTERNAL_DOCUMENT_PROVIDERS = ["obsidian", "notion", "google_docs", "confluence"] as const;
@@ -76,8 +77,8 @@ function compact(value: string): string {
 function documentTitle(value: string, warn: Warn): string {
   const title = compact(value) || "Untitled";
   if (title.length <= 500) return title;
-  warn("A document title was shortened to 500 characters.");
-  return title.slice(0, 500);
+  warn("A document title was shortened to fit the 500-character limit.");
+  return wholeGraphemeSlice(title, 0, 500) || "Untitled";
 }
 
 function stableId(value: unknown, description: string): string {
@@ -247,7 +248,7 @@ function markdownExport(
           const display = alias.join("|").trim() || target!.trim() || fragment?.trim() || reference;
           const id = target?.trim() ? resolveWikiTarget(target.trim(), entry.path, paths, mappings) : undefined;
           if (!id) {
-            localWarn(`Unresolved wiki reference '${compact(location!).slice(0, 160)}' was kept as text.`);
+            localWarn(`Unresolved wiki reference '${wholeGraphemeSlice(compact(location!), 0, 160)}' was kept as text.`);
             return escapeMarkdownPlainText(original);
           }
           if (fragment || embed) localWarn("A wiki heading, block, or embed was converted to a page link.");
@@ -268,7 +269,7 @@ function markdownExport(
         const notionId = notionPageId(decoded);
         const pageId = (path === null ? undefined : mappings.get(path)) ?? (notionId ? mappings.get(notionId) : undefined);
         if (!pageId) {
-          localWarn(`Unmapped Notion page '${compact(decoded).slice(0, 160)}' kept its original link.`);
+          localWarn(`Unmapped Notion page '${wholeGraphemeSlice(compact(decoded), 0, 160)}' kept its original link.`);
           return original;
         }
         if (fragment) localWarn("A Notion page fragment was converted to a page link.");
@@ -514,7 +515,7 @@ function adfMarkdown(doc: RecordValue, warn: Warn): string {
         warn("An embedded Confluence asset needs a separately uploaded file.");
         return `[Embedded asset${attrs.alt ? ` — ${escapeMarkdownPlainText(str(attrs.alt))}` : ""}]`;
       default: {
-        const name = compact(str(node.type)).slice(0, 60) || "unknown";
+        const name = wholeGraphemeSlice(compact(str(node.type)), 0, 60) || "unknown";
         warn(`Unsupported Confluence node '${name}' was flattened.`);
         return [`[Unsupported Confluence block: ${escapeMarkdownPlainText(name)}]`, ...children.map(blocks)].join("\n\n");
       }
