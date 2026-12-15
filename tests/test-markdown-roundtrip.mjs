@@ -576,4 +576,27 @@ testLinkedPageReferenceBoundaryExport();
 testFileNamesAndBareDomainsStayPlainText();
 testExplicitUrlsAndEmailsStayLinked();
 testStandaloneRelativeLinksAndImages();
+// A wide chunk must not be spread into a single function call.
+const ids = Array.from({ length: 70_000 }, (_, i) => String(i));
+const wide = new Map(ids.map(id => [id, { id, flavour: 'affine:paragraph', text: id }]));
+wide.set('wide', markdownBlock({ id: 'wide', flavour: 'affine:note', childIds: ids }));
+assert.equal(renderBlocksToMarkdown({ rootBlockIds: ['wide'], blocksById: wide }).markdown, ids.join('\n\n'));
+const padded = [...Array.from({ length: 5000 }, () => ({ insert: ' ' })),
+  { insert: ' padded ', attributes: { bold: true } }, { insert: '\n' }];
+assert.equal(renderSingleBlock(markdownBlock({ textDeltas: padded })).markdown, '**padded**');
+assert.equal(padded.at(-2).insert, ' padded ');
+
+// A cycle or shared child should never duplicate content. Keep quote prefixes
+// on blank separators and preserve list markers across container boundaries.
+const mixed = [
+  markdownBlock({ id: 'root', flavour: 'affine:note', childIds: ['a', 'shared'] }),
+  markdownBlock({ id: 'a', flavour: 'affine:callout', childIds: ['list', 'inner'] }),
+  markdownBlock({ id: 'list', flavour: 'affine:list', type: 'numbered', text: 'first', childIds: ['a'] }),
+  markdownBlock({ id: 'inner', flavour: 'affine:callout', childIds: ['shared', 'last'] }),
+  markdownBlock({ id: 'shared', text: 'second' }),
+  markdownBlock({ id: 'last', text: 'third' }),
+];
+const nested = renderBlocksToMarkdown({ rootBlockIds: ['root'], blocksById: new Map(mixed.map(b => [b.id, b])) });
+assert.equal(nested.markdown, '> [!NOTE]\n> 1. first\n>\n> > [!NOTE]\n> > second\n> >\n> > third');
+assert.equal(nested.stats.blockCount, mixed.length);
 console.log('Markdown round-trip tests passed');

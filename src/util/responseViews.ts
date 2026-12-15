@@ -77,7 +77,7 @@ export function validateReadSelection(options: ReadOptions & { blockIds?: string
   }
 }
 
-export function selectReadBlocks<T extends ReadBlock>(blocks: T[], options: ReadOptions): T[] {
+export function selectReadBlocks<T extends Pick<ReadBlock, "id" | "parentId" | "flavour" | "type">>(blocks: T[], options: ReadOptions): T[] {
   const content = blocks.filter(block => !["affine:page", "affine:surface", "affine:note"].includes(block.flavour ?? ""));
   if (options.section !== undefined) {
     const start = content.findIndex(block => block.id === options.section);

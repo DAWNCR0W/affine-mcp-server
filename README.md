@@ -291,6 +291,7 @@ minimal write receipts to keep large documents and edits manageable.
 | --- | --- |
 | Find a heading's block ID | `find_blocks` with `{"docId":"project-notes","query":"Decisions","type":"heading","limit":10}` |
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
+| Continue a long page | Pass the last returned content block ID as `afterBlockId` with a `limit`. Compare revisions before combining pages. |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
 | Attach a file to a database row | `upload_blob`, then `append_block` with `type: "attachment"` in the database document. Pass the same `sourceId` and file name to the cell. [Attachment workflow](docs/tool-reference.md#database-blocks) |
 

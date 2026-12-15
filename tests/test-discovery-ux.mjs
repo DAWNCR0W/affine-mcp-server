@@ -602,12 +602,19 @@ async function testReadDocIterationAndParents() {
       ["page", { flavour: "affine:page", children: ["note"] }],
       ["note", { flavour: "affine:note", children: ["0"] }],
       ...Array.from({ length: chainLength }, (_, index) => [
-        String(index), { children: index + 1 < chainLength ? [String(index + 1)] : [] },
+        String(index), { children: index + 1 < chainLength ? [String(index + 1)] : [], text: "p" + index },
       ]),
     ]));
     const limited = parseResult(await read({ docId: "doc-1", limit: 1 }));
     assert.equal(limited.totalBlockCount, chainLength + 2);
     assert.deepEqual(limited.blocks.map(block => [block.id, block.parentId]), [["0", "note"]]);
+    const expected = Array.from({ length: chainLength }, (_, index) => "p" + index).join("\n");
+    const included = parseResult(await read({ docId: "doc-1", includeMarkdown: true, view: "outline" }));
+    assert.equal(included.markdown, expected);
+    for (const tool of ["export_doc_markdown", "export_with_fidelity_report"]) {
+      const result = parseResult(await fixture.registry.tools.get(tool).handler({ docId: "doc-1" }));
+      assert.equal(result.markdown, expected, tool);
+    }
   } finally { await fixture.close(); }
 }
 

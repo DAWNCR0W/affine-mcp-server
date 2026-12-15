@@ -1654,8 +1654,8 @@ export function registerDocTools(
         visited.add(blockId);
         const block = blocks.get(blockId);
         if (!(block instanceof Y.Map)) continue;
-        yield { id: blockId, block };
         const children = childIdsFrom(block.get("sys:children"));
+        yield { id: blockId, block, children };
         for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]!);
       }
     }
@@ -4357,6 +4357,10 @@ export function registerDocTools(
     doc: Y.Doc,
     tagOptionsById: Map<string, WorkspaceTagOption> = new Map(),
     workspaceTags?: readonly string[],
+    decoded?: ReadonlyMap<string, {
+      childIds: string[]; text: string | null; deltas: TextDelta[];
+      tableData?: string[][]; tableCellDeltas?: TextDelta[][][];
+    }>,
   ): {
     title: string;
     tags: string[];
@@ -4369,7 +4373,6 @@ export function registerDocTools(
     const pageId = findBlockIdByFlavour(blocks, "affine:page");
     const noteId = findBlockIdByFlavour(blocks, "affine:note");
     const blocksById = new Map<string, MarkdownRenderableBlock>();
-    const visited = new Set<string>();
 
     let title = "";
     const rootBlockIds: string[] = [];
@@ -4377,7 +4380,7 @@ export function registerDocTools(
       const pageBlock = findBlockById(blocks, pageId);
       if (pageBlock) {
         title = asText(pageBlock.get("prop:title"));
-        rootBlockIds.push(...childIdsFrom(pageBlock.get("sys:children")));
+        for (const child of childIdsFrom(pageBlock.get("sys:children"))) rootBlockIds.push(child);
       }
     } else if (noteId) {
       rootBlockIds.push(noteId);
@@ -4389,27 +4392,21 @@ export function registerDocTools(
       }
     }
 
-    const visit = (blockId: string) => {
-      if (visited.has(blockId)) {
-        return;
-      }
-      visited.add(blockId);
-
-      const block = findBlockById(blocks, blockId);
-      if (!block) {
-        return;
-      }
-
-      const childIds = childIdsFrom(block.get("sys:children"));
-      const textValue = block.get("prop:text");
-      const table = block.get("sys:flavour") === "affine:table" ? extractTableData(block) : null;
+    // The renderer follows child IDs in document order. Build its lookup
+    // without recursively visiting descendants or decoding their text twice.
+    for (const [blockId, block] of blocks) {
+      if (!(block instanceof Y.Map)) continue;
+      const row = decoded?.get(blockId);
+      const childIds = row?.childIds ?? childIdsFrom(block.get("sys:children"));
+      const textDeltas = row?.deltas ?? richTextValueToDeltas(block.get("prop:text"));
+      const table = row ?? (block.get("sys:flavour") === "affine:table" ? extractTableData(block) : null);
       const entry: MarkdownRenderableBlock = {
         id: blockId,
         parentId: asStringOrNull(block.get("sys:parent")),
         flavour: asStringOrNull(block.get("sys:flavour")),
         type: asStringOrNull(block.get("prop:type")),
-        text: richTextValueToString(textValue) || null,
-        textDeltas: richTextValueToDeltas(textValue),
+        text: row ? row.text : textDeltas?.map(delta => delta.insert).join("") || null,
+        textDeltas,
         checked: typeof block.get("prop:checked") === "boolean" ? Boolean(block.get("prop:checked")) : null,
         language: asStringOrNull(block.get("prop:language")),
         childIds,
@@ -4422,18 +4419,6 @@ export function registerDocTools(
         latex: asStringOrNull(block.get("prop:latex")),
       };
       blocksById.set(blockId, entry);
-
-      for (const childId of childIds) {
-        visit(childId);
-      }
-    };
-
-    for (const rootId of rootBlockIds) {
-      visit(rootId);
-    }
-
-    for (const [id] of blocks) {
-      visit(String(id));
     }
 
     return {
@@ -4835,7 +4820,7 @@ export function registerDocTools(
     if (pageId) {
       const pageBlock = findBlockById(blocks, pageId);
       if (pageBlock) {
-        rootBlockIds.push(...childIdsFrom(pageBlock.get("sys:children")));
+        for (const child of childIdsFrom(pageBlock.get("sys:children"))) rootBlockIds.push(child);
       }
     } else if (noteId) {
       rootBlockIds.push(noteId);
@@ -6893,6 +6878,60 @@ export function registerDocTools(
   const withWriteResponse = (name: string, handler: (args: any) => Promise<any>) => async (args: any) =>
     writeResponse(name, args.return, await handler(args));
 
+  // The UI often stores the hierarchy only on parents. Build the index
+  // lazily and share it across all returned blocks in the same snapshot.
+  function blockParentLookup(blocks: Y.Map<any>) {
+    let parentByChild: Map<string, string> | undefined;
+    return (blockId: string, raw: Y.Map<any>): string | null => {
+      const explicit = raw.get("sys:parent");
+      if (typeof explicit === "string" && explicit.trim()) return explicit;
+      if (!parentByChild) {
+        parentByChild = new Map();
+        for (const [parentId, block] of blocks) {
+          if (!(block instanceof Y.Map)) continue;
+          for (const childId of childIdsFrom(block.get("sys:children"))) {
+            if (!parentByChild.has(childId)) parentByChild.set(childId, parentId);
+          }
+        }
+      }
+      return parentByChild.get(blockId) ?? null;
+    };
+  }
+
+  async function withDocumentRead<T>(
+    workspaceId: string,
+    docId: string,
+    read: (source: {
+      doc: Y.Doc | null;
+      registered: boolean;
+      tagOptionsById: Map<string, WorkspaceTagOption>;
+      workspaceTags?: string[];
+    }) => T,
+  ) {
+    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
+    const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
+    const doc = new Y.Doc();
+    const workspaceDoc = new Y.Doc();
+    try {
+      await joinWorkspace(socket, workspaceId);
+      const workspace = await loadDoc(socket, workspaceId, workspaceId);
+      if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing);
+      const page = workspacePageById(workspaceDoc, docId);
+      const snapshot = await loadDoc(socket, workspaceId, docId);
+      if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing);
+      return await read({
+        doc: snapshot.missing ? doc : null,
+        registered: page !== null,
+        tagOptionsById: getWorkspaceTagOptionMaps(workspaceDoc.getMap("meta")).byId,
+        workspaceTags: page ? getStringArray(getTagArray(page)) : undefined,
+      });
+    } finally {
+      workspaceDoc.destroy();
+      doc.destroy();
+      socket.disconnect();
+    }
+  }
+
   /** Read document blocks, plain text and optional markdown. */
   const readDocHandler = async (parsed: { workspaceId?: string; docId: string; includeMarkdown?: boolean; blockIds?: string[] } & ReadOptions) => {
     validateReadSelection(parsed);
@@ -6903,31 +6942,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    const doc = new Y.Doc();
-    const workspaceDoc = new Y.Doc();
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      let registered = false;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
-        const workspaceMeta = workspaceDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-        registered = isDocumentRegistered(workspaceDoc, parsed.docId);
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, registered, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           title: null,
@@ -6942,145 +6958,79 @@ export function registerDocTools(
         });
       }
 
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const revision = documentRevision(doc, registered);
 
       const tags = resolveTagLabels(getDocumentTagValues(doc, workspaceTags), tagOptionsById);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
-      const pageId = findBlockIdByFlavour(blocks, "affine:page");
-      const noteId = findBlockIdByFlavour(blocks, "affine:note");
-      const visited = new Set<string>();
-      let parentByChild: Map<string, string> | undefined;
-      const parentFromChildren = (blockId: string): string | null => {
-        if (!parentByChild) {
-          parentByChild = new Map();
-          for (const [parentId, block] of blocks) {
-            if (!(block instanceof Y.Map)) continue;
-            for (const childId of childIdsFrom(block.get("sys:children"))) {
-              if (!parentByChild.has(childId)) parentByChild.set(childId, parentId);
-            }
-          }
-        }
-        return parentByChild.get(blockId) ?? null;
-      };
-      const blockRows: Array<{
-        id: string;
-        parentId: string | null;
-        flavour: string | null;
-        type: string | null;
-        text: string | null;
-        deltas: TextDelta[];
-        tableData?: string[][];
-        tableCellDeltas?: TextDelta[][][];
-        tableColumnWidths?: Array<number | null>;
-        linkedDocIds: string[];
-        checked: boolean | null;
-        language: string | null;
-        preview: boolean | null;
-        calloutIcon?: string | null;
-        calloutColor?: string | null;
-        childIds: string[];
-        sourceId?: string | null;
-        blobUri?: string | null;
-        caption?: string | null;
-        bounds?: ReturnType<typeof parseXywhString>;
-        name?: string | null;
-        size?: number | null;
-        mimeType?: string | null;
-        embed?: boolean | null;
-      }> = [];
+      const parentFor = blockParentLookup(blocks);
+      const structure = [];
       let title = "";
       let totalBlockCount = 0;
-
-      const visit = (blockId: string): string[] => {
-        if (visited.has(blockId)) return [];
-        visited.add(blockId);
-
-        const raw = blocks.get(blockId);
-        if (!(raw instanceof Y.Map)) return [];
-
+      for (const { id, block, children } of orderedBlocks(blocks)) {
         totalBlockCount++;
-        const childIds = childIdsFrom(raw.get("sys:children"));
-        if (requestedBlockIds === undefined || requestedBlockIds.delete(blockId)) {
-          const flavour = raw.get("sys:flavour");
-          const explicitParent = raw.get("sys:parent");
-          const parentId = typeof explicitParent === "string" && explicitParent.trim()
-            ? explicitParent
-            : parentFromChildren(blockId);
-          const type = raw.get("prop:type");
-          const { text: textValue, deltas, linkedDocIds } = readReferencedText(raw.get("prop:text"));
-          const table = flavour === "affine:table" ? extractTableData(raw) : null;
-          const language = raw.get("prop:language");
-          const preview = raw.get("prop:preview");
-          const checked = raw.get("prop:checked");
-
-          if (flavour === "affine:page") {
-            title = asText(raw.get("prop:title")) || title;
-          }
-
-          blockRows.push({
-            id: blockId,
-            parentId,
-            flavour: typeof flavour === "string" ? flavour : null,
-            type: typeof type === "string" ? type : null,
-            text: textValue.length > 0 ? textValue : null,
-            deltas,
-            ...(table ? {
-              tableData: table.tableData,
-              tableCellDeltas: table.tableCellDeltas,
-              tableColumnWidths: table.columnWidths,
-            } : {}),
-            linkedDocIds,
-            checked: typeof checked === "boolean" ? checked : null,
-            language: typeof language === "string" ? language : null,
-            preview: typeof preview === "boolean" ? preview : null,
-            ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
-            childIds,
-            ...(flavour === "affine:image"
-              ? (() => {
-                  const sourceId = asStringOrNull(raw.get("prop:sourceId"));
-                  return {
-                    sourceId,
-                    blobUri: blobUriOrNull(sourceId),
-                    caption: asStringOrNull(raw.get("prop:caption")),
-                    bounds: parseXywhString(raw.get("prop:xywh")),
-                  };
-                })()
-              : flavour === "affine:attachment"
-                ? readAttachmentFields(raw)
-                : {}),
-          });
-        }
-
-        return childIds;
-      };
-
-      const visitFrom = (rootId: string) => {
-        const pending = [rootId];
-        while (pending.length > 0) {
-          const childIds = visit(pending.pop()!);
-          for (let index = childIds.length - 1; index >= 0; index--) {
-            pending.push(childIds[index]);
-          }
-        }
-      };
-
-      if (pageId) {
-        visitFrom(pageId);
-      } else if (noteId) {
-        visitFrom(noteId);
+        if (requestedBlockIds && !requestedBlockIds.delete(id)) continue;
+        const flavour = block.get("sys:flavour");
+        const type = block.get("prop:type");
+        if (flavour === "affine:page") title = asText(block.get("prop:title")) || title;
+        structure.push({
+          id, raw: block, childIds: children, parentId: parentFor(id, block),
+          flavour: typeof flavour === "string" ? flavour : null,
+          type: typeof type === "string" ? type : null,
+        });
       }
-      for (const [id] of blocks) {
-        const blockId = String(id);
-        if (!visited.has(blockId)) {
-          visitFrom(blockId);
-        }
-      }
+
+      // Section and pagination decisions require topology, not formatted
+      // text or table cells. Only materialize content in the selected window.
+      const full = parsed.view === undefined || parsed.view === "full";
+      const selectedBlocks = selectReadBlocks(structure, parsed).map(({ id, raw, childIds, parentId, flavour, type }) => {
+        const value = raw.get("prop:text");
+        const { text: textValue, deltas, linkedDocIds } = parsed.view === "outline" && !parsed.includeMarkdown
+          ? { text: asBlockText(value), deltas: [], linkedDocIds: [] }
+          : readReferencedText(value);
+        const table = (full || parsed.includeMarkdown) && flavour === "affine:table" ? extractTableData(raw) : null;
+        const language = raw.get("prop:language");
+        const preview = raw.get("prop:preview");
+        const checked = raw.get("prop:checked");
+
+        return {
+          id,
+          parentId,
+          flavour,
+          type,
+          text: textValue.length > 0 ? textValue : null,
+          deltas,
+          ...(table ? {
+            tableData: table.tableData,
+            tableCellDeltas: table.tableCellDeltas,
+            tableColumnWidths: table.columnWidths,
+          } : {}),
+          linkedDocIds,
+          checked: typeof checked === "boolean" ? checked : null,
+          language: typeof language === "string" ? language : null,
+          preview: typeof preview === "boolean" ? preview : null,
+          ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
+          childIds,
+          ...(flavour === "affine:image"
+            ? (() => {
+                const sourceId = asStringOrNull(raw.get("prop:sourceId"));
+                return {
+                  sourceId,
+                  blobUri: blobUriOrNull(sourceId),
+                  caption: asStringOrNull(raw.get("prop:caption")),
+                  bounds: parseXywhString(raw.get("prop:xywh")),
+                };
+              })()
+            : flavour === "affine:attachment"
+              ? readAttachmentFields(raw)
+              : {}),
+        };
+      });
 
       // If includeMarkdown is requested, reuse the same render path as export_doc_markdown
       let markdown: string | undefined;
       if (parsed.includeMarkdown) {
-        const collected = collectDocForMarkdown(doc, new Map(), workspaceTags);
+        const decoded = new Map(selectedBlocks.map(block => [block.id, block]));
+        const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags, decoded);
         const rendered = renderBlocksToMarkdown({
           rootBlockIds: collected.rootBlockIds,
           blocksById: collected.blocksById,
@@ -7088,7 +7038,6 @@ export function registerDocTools(
         markdown = rendered.markdown;
       }
 
-      const selectedBlocks = selectReadBlocks(blockRows, parsed);
       return text({
         docId: parsed.docId,
         title: title || null,
@@ -7102,11 +7051,7 @@ export function registerDocTools(
         ...(requestedBlockIds !== undefined ? { missingBlockIds: [...requestedBlockIds] } : {}),
         ...(markdown !== undefined ? { markdown } : {}),
       });
-    } finally {
-      workspaceDoc.destroy();
-      doc.destroy();
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "read_doc",
@@ -7162,6 +7107,7 @@ export function registerDocTools(
       const heading = parsed.headingText === undefined ? undefined : unicodeLiteralPattern(parsed.headingText.normalize("NFKC"));
       let sectionLevel: number | undefined;
       const matches = [];
+      const parentFor = blockParentLookup(blocks);
       for (const { id, block } of orderedBlocks(blocks)) {
         const flavour = asStringOrNull(block.get("sys:flavour"));
         const type = asStringOrNull(block.get("prop:type"));
@@ -7192,7 +7138,7 @@ export function registerDocTools(
         const match = query && findOriginalMatch(blockText, query);
         if (query && !match) continue;
         matches.push({
-          id, flavour, type, parentId: resolveBlockParentId(blocks, id),
+          id, flavour, type, parentId: parentFor(id, block),
           snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.length ?? 0),
         });
         if (matches.length >= (parsed.limit ?? 20)) break;
@@ -7364,27 +7310,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const workspaceDoc = new Y.Doc();
-        applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing);
-        const workspaceMeta = workspaceDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           exists: false,
@@ -7393,8 +7320,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const summary = summarizeDocFidelity(doc, tagOptionsById, workspaceTags);
 
       return text({
@@ -7402,9 +7327,7 @@ export function registerDocTools(
         exists: true,
         ...summary,
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "analyze_doc_fidelity",
@@ -7976,28 +7899,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const wsDoc = new Y.Doc();
-        applyReadableDocumentUpdate(wsDoc, workspaceSnapshot.missing);
-        const workspaceMeta = wsDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           title: null,
@@ -8014,8 +7917,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const collected = collectDocForMarkdown(doc, tagOptionsById, workspaceTags);
       const rendered = renderBlocksToMarkdown({
         rootBlockIds: collected.rootBlockIds,
@@ -8043,9 +7944,7 @@ export function registerDocTools(
         lossy: rendered.lossy,
         stats: rendered.stats,
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "export_doc_markdown",
@@ -8074,28 +7973,8 @@ export function registerDocTools(
       throw new Error("workspaceId is required. Provide it as a parameter or set AFFINE_WORKSPACE_ID in environment.");
     }
 
-    const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
-    const wsUrl = wsUrlFromGraphQLEndpoint(endpoint);
-    const socket = await connectWorkspaceSocket(wsUrl, cookie, bearer);
-
-    try {
-      await joinWorkspace(socket, workspaceId);
-      let tagOptionsById = new Map<string, WorkspaceTagOption>();
-      let workspaceTags: string[] | undefined;
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        const wsDoc = new Y.Doc();
-        applyReadableDocumentUpdate(wsDoc, workspaceSnapshot.missing);
-        const workspaceMeta = wsDoc.getMap("meta");
-        tagOptionsById = getWorkspaceTagOptionMaps(workspaceMeta).byId;
-        const workspacePage = getWorkspacePageEntries(workspaceMeta).find(page => page.id === parsed.docId);
-        if (workspacePage) {
-          workspaceTags = getStringArray(workspacePage.tagsArray);
-        }
-      }
-
-      const snapshot = await loadDoc(socket, workspaceId, parsed.docId);
-      if (!snapshot.missing) {
+    return withDocumentRead(workspaceId, parsed.docId, ({ doc, tagOptionsById, workspaceTags }) => {
+      if (!doc) {
         return text({
           docId: parsed.docId,
           exists: false,
@@ -8109,8 +7988,6 @@ export function registerDocTools(
         });
       }
 
-      const doc = new Y.Doc();
-      applyReadableDocumentUpdate(doc, snapshot.missing);
       const summary = summarizeDocFidelity(doc, tagOptionsById, workspaceTags);
       let markdown = summary.markdown;
 
@@ -8140,9 +8017,7 @@ export function registerDocTools(
           stats: summary.stats,
         },
       });
-    } finally {
-      socket.disconnect();
-    }
+    });
   };
   server.registerTool(
     "export_with_fidelity_report",
