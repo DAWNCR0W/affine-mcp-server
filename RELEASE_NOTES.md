@@ -1,5 +1,32 @@
 # Release Notes
 
+## Version 3.20.0 (2026-12-15)
+
+### Export a database in pages
+
+- Start `read_database_cells` or `export_database_csv` with `offset: 0`. Both default to 200 rows per page. Reads apply filters and sorting first. CSV exports follow database order and can now cover more than 200 rows across multiple calls.
+- Keep the same selection, pass `nextOffset` as the next `offset` and include the first page's `pageRevision`. Stop when `nextOffset` is null. If the document changes, `database_page_changed` tells you to discard the earlier pages and restart without a revision.
+- Each CSV page includes a column ID header. Keep one header when joining files. Reduce the page size if a page exceeds 2 MiB. See the [database guide](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.20.0/docs/database-sync.md#read-or-export-in-pages).
+
+### Read and back up large documents
+
+- Scoped reads decode only the requested blocks. Database reads skip unrequested output cells. Editing one native table cell or resizing a column no longer decodes the text of the entire table.
+- Markdown exports can traverse deeply nested and very wide documents without exhausting the call stack.
+- Backup Markdown now includes visible table cells in display order with supported formatting. Bookmark captions appear as link labels. Tables still carry `markdownLossy: true`. Large tables can use placeholders to fit the Markdown limit. Restore from the native checkpoint to keep the full table.
+- Workspace audits count local bookmarks and active database links. A partial scan reports pending link targets in `unscannedTargets` separately from failed reads.
+
+### Search, imports and connections
+
+- Local and hybrid searches handle spacing differences in Han, Japanese kana, Thai, Lao, Khmer and Myanmar text as well as Hangul. Search excerpts and previews keep character clusters intact.
+- Incomplete GitHub label lists and Notion relations produce warnings and leave the stored field unchanged during sync. A complete empty list still clears it. GitHub imports accept GraphQL edges, and Notion text keeps spaces between runs.
+- The stdio bridge forwards progress and server requests immediately and returns the matching reply even if the event stream stays open. A new workspace connection can retry an inconclusive compatibility check after five seconds.
+- Local CLI commands load fewer modules. Large JSON results finish writing before the command exits.
+
+### Upgrade from 3.19.0
+
+- Run `npm install -g affine-mcp-server@3.20.0` or pull `ghcr.io/dawncr0w/affine-mcp-server:3.20.0`. Restart the MCP server and run `affine-mcp doctor`. Node.js 20.18.1 remains the minimum.
+- The 146 tool names and default protocol are unchanged. Unpaged reads keep their existing response format. An unpaged CSV export still rejects more than 200 rows to prevent silent truncation.
+
 ## Version 3.19.0 (2026-12-14)
 
 ### Search with or without an AFFiNE index
