@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extend local and hybrid spacing matches to Han and Japanese kana, Thai, Lao, Khmer and Myanmar text alongside Hangul. Index Unicode text with SQLite when available and improve offline ranking for unspaced words and combining marks.
 
 ### Fixed
+- Stream progress and server requests through the stdio HTTP bridge. Return a completed result or error without waiting for the event stream to close.
 - Export deep and wide documents without exhausting the JavaScript call stack. Keep nested callouts, list order and existing Markdown warnings.
 - Preserve linked page IDs in database titles stored as legacy rich-text deltas.
 - Finish writing CLI output before exiting so large JSON snapshots reach pipes intact. Include `all` in the list of snippet targets when the target is missing.

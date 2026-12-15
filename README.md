@@ -245,6 +245,8 @@ headers when finished to release their session. [Docker and health checks](docs/
 
 If an HTTP server already runs on the same host as a stdio client, connect through
 the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-bridge-for-a-local-http-listener) to reuse it.
+The bridge forwards progress as it arrives and returns the matching result even
+if the HTTP listener keeps the event stream open.
 
 ## Compatibility Matrix
 
