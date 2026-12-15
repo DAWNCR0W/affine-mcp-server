@@ -24,13 +24,21 @@ export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEnt
     let passages = byDocument.get(entry.docId);
     if (!passages) byDocument.set(entry.docId, passages = []);
     const step = PASSAGE_SIZE - PASSAGE_OVERLAP;
-    for (let offset = 0, start = 0; start < value.length; offset += step) {
+    const segments = value.length > PASSAGE_SIZE ? graphemes.segment(value) : undefined;
+    for (let offset = 0, start = 0; start < value.length;) {
       const rest = value.slice(start);
       const end = start + codePointPrefixEnd(rest, PASSAGE_SIZE);
-      const text = wholeGraphemeSlice(value, start, end);
+      const text = value.slice(start, segments?.containing(end)?.index ?? end);
       if (text) passages.push({ ...entry, text, offset });
       if (end === value.length) break;
-      start += codePointPrefixEnd(rest, step);
+      // Overlap from a complete character. If a single cluster fills the
+      // entire step, advance past it instead of revisiting the same start.
+      const target = start + codePointPrefixEnd(rest, step);
+      const cluster = segments?.containing(target);
+      let next = cluster?.index ?? target;
+      if (cluster && next === start) next += cluster.segment.length;
+      offset += next === target ? step : Array.from(value.slice(start, next)).length;
+      start = next;
     }
   }
   // Bound large scopes fairly so the first document cannot consume every slot.

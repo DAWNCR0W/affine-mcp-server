@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Match normalized text in `find_blocks` while returning the original spelling. Avoid marking a complete index response as partial just because it fills the requested limit.
-- Keep character clusters intact in search excerpts, document previews and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.
+- Keep character clusters intact in search excerpts, document and patch previews, and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.
 
 ## [3.19.0] - 2026-12-14
 

@@ -7,6 +7,8 @@ Use the Markdown patch tools to update selected text in an existing AFFiNE docum
 3. Send the same edit or section to `patch_doc_markdown` or `replace_section` with the preview's `revision` as `expectedRevision`.
 4. Confirm the receipt's `verified` field. Use `verify_doc_changes` to check those text blocks again later.
 
+The `before` and `after` fields show up to 800 UTF-16 code units each. Long previews end with an ellipsis at a complete character boundary. The edit and its verification hash still cover the full block.
+
 ## Edit selected blocks
 
 The preview input looks like this.

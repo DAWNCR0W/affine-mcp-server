@@ -78,6 +78,16 @@ const body = "x".repeat(799) + emoji + " end";
 const { passages } = buildSemanticPassages([entry(body, 0)], 12);
 assert.equal(passages[0].text, "x".repeat(799));
 assert.ok(passages[1].text.endsWith(emoji + " end"));
+for (const cluster of [emoji, "क" + "\u093c".repeat(170)]) {
+  const value = ("x".repeat(649) + cluster + "z".repeat(180)).normalize("NFKC");
+  const { passages: parts } = buildSemanticPassages([entry(value, 0)], 12);
+  assert.ok(parts.some(part => part.text.includes(cluster.normalize("NFKC"))));
+  for (const part of parts) assert.ok(Array.from(value).slice(part.offset).join("").startsWith(part.text));
+}
+const longCluster = "क" + "\u093c".repeat(680);
+const longParts = buildSemanticPassages([entry(longCluster + "x".repeat(200), 0)], 12);
+assert.equal(longParts.total, 2);
+assert.equal(longParts.passages[1].text, "x".repeat(200));
 assert.equal(passagePreview({ text: "x".repeat(259) + emoji, offset: 0 }), "x".repeat(259) + "…");
 const clipped = createSearchMatcher("needle")(emoji + "x".repeat(79) + "needle" + "y".repeat(134) + emoji);
 assert.equal(clipped.snippet, "…" + "x".repeat(79) + "needle" + "y".repeat(134) + "…");
