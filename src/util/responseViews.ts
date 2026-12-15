@@ -1,6 +1,7 @@
 import MarkdownIt from "markdown-it";
 import type { TextDelta } from "../markdown/types.js";
 import { text } from "./mcp.js";
+import { codePointPrefixEnd, wholeGraphemeSlice } from "./unicode.js";
 
 export const WRITE_RESPONSE_TOOLS = [
   "update_block", "update_blocks", "delete_block", "append_block", "append_markdown",
@@ -119,7 +120,7 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
   return {
     id: block.id, flavour: block.flavour, type: block.type, parentId: block.parentId,
     text: view === "outline" && headingLevel(block) === null && block.text !== null
-      ? block.text.slice(0, codePointPrefixEnd(block.text, 80)) : block.text,
+      ? wholeGraphemeSlice(block.text, 0, codePointPrefixEnd(block.text, 80)) : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
     ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
     // Keep the get_blob handle in every view so a cheap read can still fetch files.
@@ -134,15 +135,6 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
 export type MarkdownReadOptions = { tailSections?: number; fromHeading?: string; maxChars?: number };
 const markdownParser = new MarkdownIt();
 export const TRUNCATION_MARKER = "\n\n[... truncated ...]";
-
-function codePointPrefixEnd(value: string, limit: number): number {
-  let end = 0;
-  for (const character of value) {
-    if (limit-- === 0) break;
-    end += character.length;
-  }
-  return end;
-}
 
 /** Parse Markdown headings so fenced code and Setext headings are handled correctly. */
 export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
@@ -173,7 +165,7 @@ export function selectMarkdown(markdown: string, options: MarkdownReadOptions) {
   }
   const marker = maxChars >= TRUNCATION_MARKER.length ? TRUNCATION_MARKER : "…";
   return {
-    markdown: selected.slice(0, codePointPrefixEnd(selected, maxChars - marker.length)) + marker,
+    markdown: wholeGraphemeSlice(selected, 0, codePointPrefixEnd(selected, maxChars - marker.length)) + marker,
     truncated: true,
   };
 }

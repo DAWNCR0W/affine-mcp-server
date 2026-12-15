@@ -574,6 +574,20 @@ async function testReadDocIterationAndParents() {
       ["legacy-text", "Linked content "], ["native-text", "Linked content "],
     ]);
 
+    const original = "Ｃａｆｅ\u0301 [office] 한";
+    const longText = "ﬃ".repeat(140) + original + " tail".repeat(80);
+    fixture.setDocumentSnapshot("doc-1", encodeDocBlocks([
+      ["normalized", { text: new Y.Text(longText) }],
+      ["different", { text: new Y.Text("Cafe [office] 한") }],
+    ]));
+    const found = parseResult(await find({ docId: "doc-1", query: "café [office] 한" }));
+    assert.equal(found.blocks.length, 1);
+    const [hit] = found.blocks;
+    assert.equal(hit.id, "normalized");
+    assert.ok(hit.snippet.length <= 160);
+    assert.ok(hit.snippet.includes(original), "normalized offsets must map back to the original block");
+    assert.ok(longText.includes(hit.snippet));
+
     const partial = new Y.Doc();
     partial.getText("content").insert(0, "base");
     const initialState = Y.encodeStateVector(partial);

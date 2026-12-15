@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v3";
 import type { GraphQLClient } from "../graphqlClient.js";
+import { createSearchMatcher, normalizeWorkspaceSearchText } from "../searchText.js";
 import { embedWithOllama, getOllamaConfig } from "../semanticOllama.js";
 import {
   buildSemanticPassages,
@@ -9,14 +10,13 @@ import {
   LOCAL_SEMANTIC_MODEL,
   MAX_LOCAL_PASSAGES,
   MAX_OLLAMA_PASSAGES,
+  passagePreview,
   rankEmbeddings,
 } from "../semanticSearch.js";
 import { text, ToolFailure } from "../util/mcp.js";
 import {
   collectWorkspaceSearchCorpus,
-  findWorkspaceSearchSnippet,
   MAX_SCAN_DOCUMENTS,
-  normalizeWorkspaceSearchText,
   SEARCH_KINDS,
   validSearchId,
   workspaceSearchDeepLink,
@@ -55,10 +55,11 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
     }
 
     const seen = new Set<string>();
+    const matchText = createSearchMatcher(query, true);
     const results = [];
     let resultLimitReached = false;
     for (const hit of ranking.ranked) {
-      const { offset, text: passage, ...source } = passages[hit.index];
+      const { offset: _offset, text: passage, ...source } = passages[hit.index];
       const location = JSON.stringify([source.docId, source.kind, source.locator]);
       if (seen.has(location)) continue;
       if (results.length >= limit) {
@@ -66,11 +67,7 @@ export function registerSemanticTools(server: McpServer, gql: GraphQLClient, def
         break;
       }
       seen.add(location);
-      const exact = findWorkspaceSearchSnippet(passage, query);
-      const excerpt = Array.from(passage);
-      const snippet = exact ?? (
-        (offset > 0 ? "…" : "") + excerpt.slice(0, 260).join("") + (excerpt.length > 260 ? "…" : "")
-      );
+      const snippet = matchText(passage)?.snippet ?? passagePreview(passages[hit.index]);
       results.push({
         ...source,
         snippet,

@@ -6,6 +6,7 @@ import {
 import { encloseBounds, parseXywhString, formatXywhString } from "./edgeless/layout.js";
 import type { MermaidDiagram, MermaidNode } from "./mermaid.js";
 import type { BatchItem } from "./tools/surfaceBatch.js";
+import { graphemes } from "./util/unicode.js";
 import { ToolFailure } from "./util/mcp.js";
 
 type Values = Y.Map<unknown>;
@@ -32,14 +33,14 @@ type ExistingConnector = {
 };
 
 const wide = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}]/u;
-const combining = /\p{Mark}/u;
+const invisible = /^[\p{Mark}\p{Cf}]+$/u;
 
 function textWidths(label: string, fontSize: number): number[] {
   return label.split("\n").map(line => {
     let width = 0;
-    for (const char of line) {
-      if (combining.test(char)) continue;
-      width += wide.test(char) ? fontSize * 1.1 : fontSize * 0.75;
+    for (const { segment } of graphemes.segment(line)) {
+      if (invisible.test(segment)) continue;
+      width += wide.test(segment) ? fontSize * 1.1 : fontSize * 0.75;
     }
     return width;
   });

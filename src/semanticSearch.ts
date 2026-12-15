@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  normalizeWorkspaceSearchText,
-  type WorkspaceSearchCorpusEntry,
-} from "./workspaceSearch.js";
+import { hasSpacingScript, normalizeWorkspaceSearchText, spacingGroup } from "./searchText.js";
+import { codePointPrefixEnd, graphemes, wholeGraphemeSlice } from "./util/unicode.js";
+import type { WorkspaceSearchCorpusEntry } from "./workspaceSearch.js";
 
 export const LOCAL_SEMANTIC_MODEL = "corpus-lsa-v1";
 export const MAX_LOCAL_PASSAGES = 512;
@@ -24,11 +23,14 @@ export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEnt
     if (!value) continue;
     let passages = byDocument.get(entry.docId);
     if (!passages) byDocument.set(entry.docId, passages = []);
-    const characters = Array.from(value);
-    for (let offset = 0; offset < characters.length; offset += PASSAGE_SIZE - PASSAGE_OVERLAP) {
-      const text = characters.slice(offset, offset + PASSAGE_SIZE).join("");
-      passages.push({ ...entry, text, offset });
-      if (offset + PASSAGE_SIZE >= characters.length) break;
+    const step = PASSAGE_SIZE - PASSAGE_OVERLAP;
+    for (let offset = 0, start = 0; start < value.length; offset += step) {
+      const rest = value.slice(start);
+      const end = start + codePointPrefixEnd(rest, PASSAGE_SIZE);
+      const text = wholeGraphemeSlice(value, start, end);
+      if (text) passages.push({ ...entry, text, offset });
+      if (end === value.length) break;
+      start += codePointPrefixEnd(rest, step);
     }
   }
   // Bound large scopes fairly so the first document cannot consume every slot.
@@ -43,6 +45,14 @@ export function buildSemanticPassages(entries: readonly WorkspaceSearchCorpusEnt
   return { passages, total };
 }
 
+export function passagePreview(passage: SemanticPassage): string {
+  const { text, offset } = passage;
+  const prefix = wholeGraphemeSlice(text, 0, codePointPrefixEnd(text, 260));
+  return (offset > 0 ? "…" : "") + prefix + (prefix.length < text.length ? "…" : "");
+}
+
+const words = new Intl.Segmenter("en", { granularity: "word" });
+
 function weightedTerms(text: string): Map<string, number> {
   const terms = new Map<string, number>();
   const add = (term: string, weight: number) => {
@@ -50,13 +60,28 @@ function weightedTerms(text: string): Map<string, number> {
     if (previous === undefined && terms.size >= MAX_TERMS_PER_PASSAGE) return;
     terms.set(term, Math.min(4, (previous ?? 0) + weight));
   };
-  for (const match of normalizeWorkspaceSearchText(text).toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)) {
-    const word = match[0];
+  const addWord = (word: string) => {
     if (word.length <= 64 && !STOP_WORDS.has(word)) add(word, 1);
-    // Hangul forms often differ by particles and inflections. These features
-    // preserve a shared root even when the complete words differ.
-    for (const { 0: run } of word.matchAll(/[가-힣]+/gu)) {
-      for (let index = 0; index + 1 < run.length; index++) add("#" + run.slice(index, index + 2), 0.42);
+  };
+  // Retain vowel signs, combining marks and joiners with their base letters.
+  const folded = normalizeWorkspaceSearchText(text).toLowerCase().replaceAll("\u03c2", "\u03c3");
+  for (const [run] of folded.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}\u200c\u200d]*/gu)) {
+    if (!hasSpacingScript(run)) {
+      addWord(run);
+      continue;
+    }
+    for (const { segment, isWordLike } of words.segment(run)) {
+      if (isWordLike) addWord(segment);
+    }
+    // Overlapping pairs still match partial compounds when the dictionary
+    // splits a query differently from its surrounding text.
+    let previous = "";
+    let previousGroup = -1;
+    for (const { segment } of graphemes.segment(run)) {
+      const group = spacingGroup(segment);
+      if (group >= 0 && group === previousGroup) add("#" + previous + segment, 0.42);
+      previous = segment;
+      previousGroup = group;
     }
   }
   return terms;
@@ -144,7 +169,15 @@ function sparse(terms: Map<string, number>, indexes: Map<string, number>, idf: r
 }
 
 function fitLocalIndex(passages: readonly SemanticPassage[], signal?: AbortSignal): LocalIndex {
-  const termsByPassage = passages.map(passage => weightedTerms(passage.text));
+  // Repeated boilerplate or copied blocks need only one segmentation per
+  // fit. Keep all rows for document frequency and individual source links.
+  const byText = new Map<string, Map<string, number>>();
+  const termsByPassage = passages.map(({ text }) => {
+    signal?.throwIfAborted();
+    let terms = byText.get(text);
+    if (!terms) byText.set(text, terms = weightedTerms(text));
+    return terms;
+  });
   const frequencies = new Map<string, number>();
   for (const terms of termsByPassage) {
     for (const term of terms.keys()) frequencies.set(term, 1 + (frequencies.get(term) ?? 0));

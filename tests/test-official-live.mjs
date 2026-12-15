@@ -117,7 +117,7 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
   const { docId: decoyId } = await call(client, 'create_doc', {
     workspaceId,
     title: 'Unrelated search fixture',
-    content: '배포 도구는 야간에 준비됩니다.',
+    content: '배포 도구는 야간에 준비됩니다. 发布 计划 · 開発 スケジュール · แผน การทำงาน · Протокол · ملاحظات · Café',
   });
   assert.ok(decoyId && decoyId !== docId, 'The workspace must contain multiple distinct pages');
 
@@ -150,10 +150,16 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
     }
   }
 
-  const korean = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: '포도구' });
-  assert.deepEqual(korean.results.map(hit => hit.docId), [decoyId], JSON.stringify(korean.coverage));
-  assert.equal(korean.results[0].match, 'spacing');
-  assert.match(korean.results[0].snippet, /배포 도구/);
+  for (const [query, match, excerpt] of [
+    ['포도구', 'spacing', '배포 도구'], ['发布计划', 'spacing', '发布 计划'],
+    ['開発スケジュール', 'spacing', '開発 スケジュール'], ['แผนการทำงาน', 'spacing', 'แผน การทำงาน'],
+    ['ПРОТОКОЛ', 'literal', 'Протокол'], ['ملاحظات', 'literal', 'ملاحظات'], ['cafe\u0301', 'literal', 'Café'],
+  ]) {
+    const result = await call(client, 'search_workspace', { workspaceId, mode: 'local', query });
+    assert.deepEqual(result.results.map(hit => hit.docId), [decoyId], JSON.stringify(result.coverage));
+    assert.equal(result.results[0].match, match);
+    assert.ok(result.results[0].snippet.includes(excerpt.normalize('NFKC')), query);
+  }
 
   for (const mode of providerless ? [undefined, 'local', 'hybrid'] : ['local', 'hybrid']) {
     const absent = await call(client, 'search_workspace', {
@@ -189,7 +195,7 @@ async function verifyWorkspaceSearch(client, workspaceId, docId, { providerless 
   const updated = await call(client, 'search_workspace', { workspaceId, mode: 'local', query: 'obsidianquest' });
   assert.deepEqual(updated.results.map(hit => hit.docId), [decoyId]);
   assert.equal(updated.results[0].locator.blockId, blockId);
-  console.log('Workspace search without document IDs, Korean partial matching, trash, restore, and edit verified.');
+  console.log('Workspace search without document IDs, multilingual matching, trash, restore, and edit verified.');
 }
 
 async function activateIsolatedLifecycle() {

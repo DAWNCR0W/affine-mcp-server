@@ -3,6 +3,7 @@ import * as Y from "yjs";
 import { decodeDocumentSnapshotBase64 } from "./documentSnapshot.js";
 import type { GraphQLClient } from "./graphqlClient.js";
 import { ToolFailure } from "./util/mcp.js";
+import { wholeGraphemeSlice } from "./util/unicode.js";
 import { hasDocumentAccess, validSearchId, waitForSearch } from "./workspaceSearch.js";
 import {
   connectWorkspaceSocket, joinWorkspace, listWorkspaceLifecycleDocs, loadDoc,
@@ -62,7 +63,7 @@ function titleValue(value: unknown): string | null {
 
 function displayTitle(value: string | null): string | null {
   if (!value || value.length <= 512) return value;
-  return value.slice(0, 511).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  return wholeGraphemeSlice(value, 0, 511) + "…";
 }
 
 function readNativeUpdate(update: Uint8Array): Y.Doc {

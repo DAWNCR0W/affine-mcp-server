@@ -187,6 +187,11 @@ try {
   assert.deepEqual(inventory.referenceIssues.find(row => row.sourceDocId === nativePageId)?.trashedTargetDocIds, [archivedId]);
   assert.equal(inventory.coverage.nextOffset, null);
 
+  const prefix = "x".repeat(509);
+  snapshots.set("long-title", makePage("long-title", prefix + "👩🏽‍💻 notes", []));
+  const longTitle = await auditWorkspace(gql, { workspaceId, docIds: ["long-title"] });
+  assert.equal(longTitle.documents[0].title, prefix + "…");
+
   const budgetIds = Array.from({ length: 8 }, (_, index) => `budget-${index}`);
   snapshots.set(workspaceId, makeInventory(budgetIds));
   const padding = "a".repeat(3_500_000);

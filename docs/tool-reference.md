@@ -113,7 +113,9 @@ Both targeted reads and revision lookup reduce the MCP response size and
 still load the document snapshot from AFFiNE.
 
 `find_blocks` combines filters and returns matches in document order. Its
-`query` is a case-insensitive literal substring. `type` accepts a stored value
+`query` matches a case-insensitive substring after Unicode NFKC normalization.
+Snippets retain the source spelling, including full-width characters and
+decomposed accents. Read the original block before editing it. `type` accepts a stored value
 such as `h2` or `bulleted`, or an editable kind such as `heading` or `list`.
 `headingText` matches the full heading text ignoring case and scopes the results
 to the heading and subsequent blocks up to the next heading of equal or higher
@@ -137,7 +139,7 @@ renamed, and `server.capabilityVersion` remains 1.
 | --- | --- |
 | `view: "full"` | Existing block shape, including deltas and native fields (default). |
 | `view: "compact"` | Each block is `{id, flavour, type, parentId, text, checked?}`; image and attachment blocks add `sourceId` and `blobUri`, attachments also `name`. Only blocks with delta attributes also include `deltas`; these are the **complete** runs, preserving positions and references. |
-| `view: "outline"` | Same basic fields (including the image and attachment blob fields), full heading text, and the first 80 Unicode characters of other block text. No deltas. |
+| `view: "outline"` | Same basic fields (including the image and attachment blob fields), full heading text, and up to 80 Unicode code points of other block text. No deltas. |
 | `includePlainText` | Include aggregated text for selected blocks. Defaults to true for full and false for compact/outline. |
 | `blockIds` | Existing selection of up to 200 distinct block IDs; missing IDs remain explicit. Works with all views. |
 | `section` | Heading block ID; includes that heading and subsequent content until the next heading of the same or higher level. Unknown/non-heading IDs are errors. |
@@ -178,7 +180,8 @@ sections; ATX and Setext headings both work. Frontmatter is added after section
 selection if requested. Optional `maxChars` caps the final Markdown in Unicode
 characters, including frontmatter and a `\n\n[... truncated ...]` marker (or `…`
 for a tiny budget). Supplying `maxChars` adds `truncated: true | false`; omitting
-it preserves the legacy shape. Truncated Markdown is a preview and may cut a
+it preserves the legacy shape. Outline and Markdown previews stop before an
+incomplete character cluster, such as an emoji sequence. Truncated Markdown may cut a
 formatting construct or frontmatter in the middle.
 
 `read_database_cells` accepts `compact: true` to return rows as
@@ -707,7 +710,7 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `native_capabilities` | Discover official MCP tools | Uses the configured workspace key |
 | `native_read_document` | Read Markdown through official MCP | Restricted to the configured workspace |
 | `native_search` | Search through official MCP | Reports retrieval mode and any degraded results |
-| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. Use `indexed` to require the index or `local` or `hybrid` for provider-independent searches. Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
+| `search_workspace` | Search indexed content, local text or related passages | Default `auto` uses the AFFiNE index when available and falls back to readable documents. With `docIds`, the default is a literal scan. Choose `local` or `hybrid` for [spacing variants](workspace-search.md#text-and-locations). Inspect `status` and follow `coverage.nextCursor` if present. See [workspace search](workspace-search.md). |
 | `preview_doc_changes` | Compare proposed Markdown edits | Returns block IDs, hashes and a revision |
 | `patch_doc_markdown` | Update individual native text blocks | Requires the current `expectedRevision` from a preview or read. |
 | `replace_section` | Update text under a heading | Requires the current `expectedRevision` and one matching Markdown block per editable block. Retains native structure, media, and tables. |

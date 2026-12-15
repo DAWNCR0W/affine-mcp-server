@@ -223,7 +223,10 @@ try {
   blocks.get("paragraph").set("prop:text", new Y.Text("intro ".repeat(60) + "İstanbul deployment"));
   const dotted = await semantic({ ...args, query: "İstanbul" });
   assert.ok(dotted.results[0]?.snippet.includes("İstanbul deployment"));
-  console.log("PASS semantic search, corpus relationships, Hangul, permission-scoped sources, direct local Ollama, redirect rejection and response validation");
+  blocks.get("paragraph").set("prop:text", new Y.Text("intro ".repeat(60) + "发布 计划"));
+  const spaced = await semantic({ ...args, query: "发布计划" });
+  assert.ok(spaced.results[0]?.snippet.includes("发布 计划"), "a late spacing variant belongs in the returned excerpt");
+  console.log("PASS semantic search, corpus relationships, multilingual excerpts, permission-scoped sources, direct local Ollama, redirect rejection and response validation");
 } finally {
   envKeys.forEach((key, index) => {
     if (previousEnv[index] === undefined) delete process.env[key];
