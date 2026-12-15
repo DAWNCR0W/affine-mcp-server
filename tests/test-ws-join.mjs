@@ -307,6 +307,24 @@ test('a synchronous send failure releases its pending disconnect listener', () =
   await joinWorkspace(socket, 'workspace');
 }));
 
+test('a synchronous delete send failure releases its listener without starting verification', () =>
+  fixture('0.27.4', async ({ connect, events }) => {
+    const socket = await connect();
+    await joinWorkspace(socket, 'workspace');
+    const before = socket.listeners('disconnect').length;
+    const failure = new Error('delete send failed immediately');
+    const send = testContext.mock.method(socket, 'emit', () => { throw failure; });
+    try {
+      await assert.rejects(deleteDoc(socket, 'workspace', 'fixture-delete'), error => error === failure);
+      assert.equal(socket.listeners('disconnect').length, before);
+      assert.equal(send.mock.callCount(), 1);
+    } finally {
+      send.mock.restore();
+    }
+    await joinWorkspace(socket, 'workspace');
+    assert.equal(events.filter(({ event }) => event === 'space:load-doc').length, 0);
+  }));
+
 test('mode, protocol and client version overrides are explicit', async () => {
   process.env.AFFINE_WS_JOIN_MODE = 'batch';
   process.env.AFFINE_WS_PROTOCOL_VERSION = '2';

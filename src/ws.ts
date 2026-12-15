@@ -961,7 +961,7 @@ export function deleteDoc(
       cleanup();
       resolve(result);
     };
-    const rejectOnce = (error: Error) => {
+    const rejectOnce = (error: unknown) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -1033,8 +1033,7 @@ export function deleteDoc(
       }
     };
 
-    socket.once('disconnect', onDisconnect);
-    emitExpiringAcknowledgement(socket, 'space:delete-doc', payload, timeoutMs, ack => {
+    const handleDeleteAck = (ack: unknown) => {
       if (settled) return;
       const message = ackErrorMessage(ack, 'delete-doc failed');
       if (message) {
@@ -1046,7 +1045,14 @@ export function deleteDoc(
         return;
       }
       if (deleteAcknowledged(ack)) acknowledged = true;
-    });
-    verificationTimer = setTimeout(verifyDeletion, 0);
+    };
+    socket.once('disconnect', onDisconnect);
+    try {
+      emitExpiringAcknowledgement(socket, 'space:delete-doc', payload, timeoutMs, handleDeleteAck);
+    } catch (error) {
+      rejectOnce(error);
+      return;
+    }
+    if (!settled) verificationTimer = setTimeout(verifyDeletion, 0);
   });
 }
