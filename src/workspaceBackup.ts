@@ -5,6 +5,7 @@ import { assertNativeSnapshotContent, decodeDocumentSnapshotBase64, loadSnapshot
 import { renderBlocksToMarkdown } from "./markdown/render.js";
 import { richTextValueToDeltas, richTextValueToString } from "./markdown/richText.js";
 import type { MarkdownRenderableBlock } from "./markdown/types.js";
+import { extractTableData } from "./nativeTable.js";
 import { documentRevision } from "./util/documentRevision.js";
 import { ToolFailure } from "./util/mcp.js";
 
@@ -107,36 +108,48 @@ function nativePageTitle(doc: Y.Doc) {
   throw backupFailure("workspace_backup_unsupported", "The backup needs a native page with a title of up to 512 characters.");
 }
 
-function exportPortableMarkdown(doc: Y.Doc) {
+function exportPortableMarkdown(doc: Y.Doc, includeTables = true) {
   const blocksById = new Map<string, MarkdownRenderableBlock>();
   let pageId = "";
-  let omittedCodeCaption = false;
+  let omittedFormatting = false;
+  // Even an empty Markdown cell needs a separator and padding. Check the
+  // combined dimensions before expanding sparse tables into rectangular data.
+  let remainingCells = Math.floor(MAX_MARKDOWN_BYTES / 3);
   const title = nativePageTitle(doc);
   for (const [id, block] of doc.getMap("blocks")) {
     if (!(block instanceof Y.Map)) continue;
     const flavour = stringOrNull(block.get("sys:flavour"));
     if (flavour === "affine:page") pageId = id;
-    // Fenced Markdown exports the program, but has no field for a native caption.
-    if (flavour === "affine:code" && richTextValueToString(block.get("prop:caption"))) omittedCodeCaption = true;
-    const rawText = block.get("prop:text");
+    const caption = block.get("prop:caption");
+    const captionText = richTextValueToString(caption) || null;
+    if (captionText && (flavour === "affine:code" || typeof caption !== "string")) omittedFormatting = true;
+    const textDeltas = richTextValueToDeltas(block.get("prop:text"));
+    const table = includeTables && flavour === "affine:table" ? extractTableData(block, remainingCells) : null;
     const checked = block.get("prop:checked");
-    blocksById.set(id, {
+    const entry: MarkdownRenderableBlock = {
       id,
       parentId: stringOrNull(block.get("sys:parent")),
       flavour,
       type: stringOrNull(block.get("prop:type")),
-      text: richTextValueToString(rawText) || null,
-      textDeltas: richTextValueToDeltas(rawText),
+      text: textDeltas?.map(delta => delta.insert).join("") || null,
+      textDeltas,
       checked: typeof checked === "boolean" ? checked : null,
       language: stringOrNull(block.get("prop:language")),
       childIds: blockChildren(block.get("sys:children")),
       url: stringOrNull(block.get("prop:url")),
       sourceId: stringOrNull(block.get("prop:sourceId")),
-      caption: stringOrNull(block.get("prop:caption")),
+      caption: captionText,
       name: stringOrNull(block.get("prop:name")),
       latex: stringOrNull(block.get("prop:latex")),
-      tableData: null,
-    });
+      tableData: table?.tableData ?? null,
+      tableCellDeltas: table?.tableCellDeltas ?? null,
+    };
+    if (table) {
+      remainingCells -= table.tableData.length * table.columnWidths.length;
+      // The native checkpoint also carries column widths and per-cell metadata.
+      omittedFormatting = true;
+    }
+    blocksById.set(id, entry);
   }
   if (!pageId) throw integrityFailure();
   const visited = new Set<string>();
@@ -155,7 +168,7 @@ function exportPortableMarkdown(doc: Y.Doc) {
   return {
     title,
     markdown: result.markdown,
-    markdownLossy: omittedCodeCaption || result.lossy || result.stats.unsupportedInlineAttributeCount > 0
+    markdownLossy: omittedFormatting || result.lossy || result.stats.unsupportedInlineAttributeCount > 0
       || result.stats.blockCount !== blocksById.size,
   };
 }
@@ -246,9 +259,26 @@ export function validateWorkspaceBackupBundle(bundle: WorkspaceBackupBundle): Pa
   return { bundle, nativeDocuments, nativeBytes, sizeBytes: declaredBlobBytes + nativeBytes, markdownBytes };
 }
 
-export function checkWorkspaceBackupCaptureBudget(documents: WorkspaceBackupDocument[], nativeBytes: number) {
-  if (nativeBytes > BACKUP_MAX_BYTES ||
-      documents.reduce((total, doc) => total + Buffer.byteLength(doc.markdown), 0) > MAX_MARKDOWN_BYTES) {
-    throw sizeFailure();
+/** Before signing a new bundle, fall back to the original table placeholders
+ * if expanded Markdown would prevent an otherwise valid native backup. */
+export function fitWorkspaceBackupCaptureBudget(documents: WorkspaceBackupDocument[], nativeBytes: number) {
+  if (nativeBytes > BACKUP_MAX_BYTES) throw sizeFailure();
+  let bytes = documents.reduce((total, doc) => total + Buffer.byteLength(doc.markdown), 0);
+  if (bytes <= MAX_MARKDOWN_BYTES) return;
+  for (let i = documents.length - 1; i >= 0; i--) {
+    const page = documents[i];
+    if (!page.markdownLossy || !page.markdown.includes("|")) continue;
+    const doc = loadSnapshotDocument(Buffer.from(page.nativeBase64, "base64"));
+    try {
+      const { markdown } = exportPortableMarkdown(doc, false);
+      const saved = Buffer.byteLength(page.markdown) - Buffer.byteLength(markdown);
+      if (saved <= 0) continue;
+      documents[i] = { ...page, markdown, markdownSha256: digest(markdown), markdownLossy: true };
+      bytes -= saved;
+      if (bytes <= MAX_MARKDOWN_BYTES) return;
+    } finally {
+      doc.destroy();
+    }
   }
+  throw sizeFailure();
 }

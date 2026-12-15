@@ -169,7 +169,7 @@ If your server restricts access to specific documents, supply permitted
 | Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
 | Organize a workspace | [Audit duplicates and backlinks](docs/workspace-audit.md), including bookmarks and database link cells. Review the candidates before changing tags, collections or page placement. |
 | Migrate data | Use `prepare_external_import` on caller-supplied [documents](docs/integration-documents.md) or [rows](docs/integration-rows.md). Review warnings before writing. |
-| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. |
+| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md) with a readable Markdown copy of table cells. Restore creates new pages and remaps links within the selection. |
 | Collaborate | [Read comments, check notifications and handle attachments](docs/tool-reference.md). |
 
 A single server process [coordinates writes per workspace](docs/configuration-and-deployment.md#concurrent-writes).
