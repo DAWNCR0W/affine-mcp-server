@@ -317,8 +317,11 @@ minimal write receipts to keep large documents and edits manageable.
 | `affine-mcp config-path` | Locate the saved config |
 | `affine-mcp snippet codex` | Print a registration command that uses the saved login |
 
-Use `affine-mcp help <command>` for subcommand options. Snippets for
-`claude`, `cursor`, or `all` are also available. Add `--env` only when you want
+You can use `--version`, `--help`, `config-path` and `show-config` offline.
+Run `affine-mcp help <command>` to see its options. For example,
+`affine-mcp --help doctor` and `affine-mcp doctor --help` both show the diagnostic options.
+
+Snippets for `claude`, `cursor`, or `all` are also available. Add `--env` only when you want
 an explicit environment snapshot that can include credentials.
 Settings that support saved config resolve in the order environment, saved
 config, then defaults. Saved credentials, headers and the GraphQL path apply

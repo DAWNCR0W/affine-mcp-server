@@ -1,4 +1,3 @@
-import { fetch } from "undici";
 import * as fs from "fs";
 import * as readline from "readline";
 
@@ -9,6 +8,7 @@ import {
   DEFAULT_AFFINE_BASE_URL,
   loadConfig,
   loadConfigFile,
+  nativeMode,
   sameAffineBaseUrl,
   type BaseUrlValidationOptions,
   type ServerConfig,
@@ -17,12 +17,8 @@ import {
   VERSION,
   writeConfigFile,
 } from "./config.js";
-import { loginWithPassword } from "./auth.js";
-import { probeOAuthReadiness, validateOAuthConfig } from "./oauth.js";
 import { isAffineCloudUrl, isLoopbackHostname, parseBooleanFlag } from "./networkSecurity.js";
-import { connectWorkspaceSocket, getWorkspaceSyncStatus, wsUrlFromGraphQLEndpoint, type WorkspaceSocket } from "./ws.js";
-import { readWorkspaceProfile } from "./workspaceProfile.js";
-import { createEffectiveToolFilter, knownToolSurfaceProfiles } from "./toolSurface.js";
+import type { getWorkspaceSyncStatus, WorkspaceSocket } from "./ws.js";
 import { assertOAuthServiceWritePolicy } from "./oauthServicePolicy.js";
 import {
   hasAuthenticationHeader,
@@ -33,7 +29,6 @@ import {
 } from "./util/configuredAuth.js";
 import { fetchResponseBody } from "./util/httpResponse.js";
 import { ToolFailure } from "./util/mcp.js";
-import { createNativeMcpClient, nativeMode } from "./nativeMcp.js";
 
 const CLI_FETCH_TIMEOUT_MS = 30_000;
 
@@ -275,6 +270,7 @@ async function gql(
   const body: any = { query };
   if (variables) body.variables = variables;
 
+  const { fetch } = await import("undici");
   const { response: res, body: responseBody } = await fetchResponseBody(
     signal => fetch(graphqlEndpoint, {
       method: "POST",
@@ -567,6 +563,8 @@ async function discoverWorkspaces(
     : [];
   if (workspaces.length === 0) return { workspaces };
 
+  const { connectWorkspaceSocket, getWorkspaceSyncStatus, wsUrlFromGraphQLEndpoint } = await import("./ws.js");
+  const { readWorkspaceProfile } = await import("./workspaceProfile.js");
   let socket: WorkspaceSocket;
   try {
     socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(graphqlEndpoint), auth.cookie, auth.token);
@@ -623,6 +621,7 @@ async function resolveCliAuth(effective: ServerConfig): Promise<{ auth: CliAuth;
     };
   }
   if (configured.email && configured.password) {
+    const { loginWithPassword } = await import("./auth.js");
     const { cookieHeader } = await loginWithPassword(
       effective.baseUrl,
       configured.email,
@@ -823,6 +822,7 @@ async function loginWithEmail(
   console.error("Signing in...");
   let cookieHeader: string;
   try {
+    const { loginWithPassword } = await import("./auth.js");
     ({ cookieHeader } = await loginWithPassword(baseUrl, email, password, headers));
   } catch (err: any) {
     throw actionableCliError(err, "Sign-in failed");
@@ -1146,6 +1146,7 @@ async function verifyNativeSetup(baseUrl: string, workspaceId: string | undefine
   try {
     const allowInsecureHttp = parseBooleanFlag("AFFINE_ALLOW_INSECURE_HTTP",
       process.env.AFFINE_ALLOW_INSECURE_HTTP || loadConfigFile().AFFINE_ALLOW_INSECURE_HTTP);
+    const { createNativeMcpClient } = await import("./nativeMcp.js");
     const { tools } = await createNativeMcpClient({ baseUrl, workspaceId, token, allowInsecureHttp }).discover();
     if (!tools.length) {
       throw new CliError("The endpoint returned no supported native read or search tools. Check the AFFiNE version and workspace MCP settings.");
@@ -1177,6 +1178,7 @@ async function setup(args: string[]) {
   if (parsed.length) throw new CliError("Unrecognized setup option. See 'affine-mcp setup --help'.");
 
   const stored = loadConfigFile();
+  const { createEffectiveToolFilter, knownToolSurfaceProfiles } = await import("./toolSurface.js");
   const envMode = process.env.AFFINE_MCP_MODE ? nativeMode() : undefined;
   const savedMode = stored.AFFINE_MCP_MODE?.trim() || "extended";
   const mode = await setupChoice("Connection mode", ["extended", "native", "hybrid"],
@@ -1262,7 +1264,7 @@ async function setup(args: string[]) {
   }
 
   console.error(`Mode: ${mode}, tool profile: ${profile}. Run 'affine-mcp doctor' to verify setup.`);
-  snippet([client]);
+  await snippet([client]);
 }
 
 async function listWorkspaces(args: string[]) {
@@ -1716,6 +1718,7 @@ async function doctor(args: string[]) {
       : "Environment variables and built-in defaults (saved config is optional)",
   });
 
+  const { fetch } = await import("undici");
   const healthController = new AbortController();
   const healthTimer = setTimeout(() => healthController.abort(), CLI_FETCH_TIMEOUT_MS);
   try {
@@ -1772,6 +1775,7 @@ async function doctor(args: string[]) {
     totalToolCount: null,
   };
   try {
+    const { createEffectiveToolFilter } = await import("./toolSurface.js");
     const filter = createEffectiveToolFilter(effective);
     assertOAuthServiceWritePolicy({
       authMode: effective.authMode,
@@ -1850,6 +1854,7 @@ async function doctor(args: string[]) {
         clockSkewSeconds: effective.oauthClockSkewSeconds,
       };
       try {
+        const { probeOAuthReadiness, validateOAuthConfig } = await import("./oauth.js");
         validateOAuthConfig(oauthConfig, {
           allowAnyOrigin: effective.http.allowAllOrigins,
           httpAuthToken: effective.http.authToken,
@@ -1894,7 +1899,7 @@ async function doctor(args: string[]) {
       authKind,
       filter: filterSummary,
     }, null, 2));
-    if (!ok) process.exit(1);
+    if (!ok) process.exitCode = 1;
     return;
   }
 
@@ -1915,7 +1920,8 @@ async function doctor(args: string[]) {
   }
 }
 
-function getSnippetEnv(): Record<string, string> {
+async function getSnippetEnv(): Promise<Record<string, string>> {
+  const { createEffectiveToolFilter } = await import("./toolSurface.js");
   const effective = loadConfig();
   const env: Record<string, string> = {};
   if (effective.baseUrl) env.AFFINE_BASE_URL = effective.baseUrl;
@@ -1959,15 +1965,16 @@ function getSnippetEnv(): Record<string, string> {
   return env;
 }
 
-function snippet(args: string[]) {
+async function snippet(args: string[]) {
   const parsedArgs = [...args];
   const includeEnv = consumeFlags(parsedArgs, "--env");
   const target = parsedArgs[0];
-  if (!target) {
-    throw new CliError("Usage: affine-mcp snippet <claude|cursor|codex> [--env]");
+  if (!target) throw new CliError(`Usage: ${COMMANDS.snippet.usage}`);
+  if (!["claude", "cursor", "codex", "all"].includes(target)) {
+    throw new CliError(`Unknown snippet target '${target}'. Expected claude, cursor, codex, or all.`);
   }
   ensureNoUnexpectedArgs(parsedArgs.slice(1), "snippet");
-  const env = includeEnv ? getSnippetEnv() : undefined;
+  const env = includeEnv ? await getSnippetEnv() : undefined;
   if (includeEnv) {
     console.error(
       "Warning: --env copies credentials, custom headers, and the current default workspace into the snippet. " +
@@ -1977,56 +1984,15 @@ function snippet(args: string[]) {
     console.error("Recommended: omit --env so the MCP client reads the current saved login settings.");
   }
 
-  if (target === "all") {
-    const payload = {
-      claude: {
-        mcpServers: {
-          affine: {
-            command: "affine-mcp",
-            ...(env && Object.keys(env).length > 0 ? { env } : {}),
-          },
-        },
-      },
-      cursor: {
-        mcpServers: {
-          affine: {
-            command: "affine-mcp",
-            ...(env && Object.keys(env).length > 0 ? { env } : {}),
-          },
-        },
-      },
-      codex: env && Object.keys(env).length > 0
-        ? `codex mcp add affine ${buildCodexEnvironmentArguments(env)} -- affine-mcp`
-        : "codex mcp add affine -- affine-mcp",
-    };
-    console.log(JSON.stringify(payload, null, 2));
-    return;
-  }
-
+  const client = { mcpServers: { affine: { command: "affine-mcp", env } } };
   if (target === "claude" || target === "cursor") {
-    const payload = {
-      mcpServers: {
-        affine: {
-          command: "affine-mcp",
-          ...(env && Object.keys(env).length > 0 ? { env } : {}),
-        },
-      },
-    };
-    console.log(JSON.stringify(payload, null, 2));
+    console.log(JSON.stringify(client, null, 2));
     return;
   }
-
-  if (target === "codex") {
-    if (!env || Object.keys(env).length === 0) {
-      console.log("codex mcp add affine -- affine-mcp");
-      return;
-    }
-    const envArgs = buildCodexEnvironmentArguments(env);
-    console.log(`codex mcp add affine ${envArgs} -- affine-mcp`);
-    return;
-  }
-
-  throw new CliError(`Unknown snippet target '${target}'. Expected claude, cursor, codex, or all.`);
+  const codex = env
+    ? `codex mcp add affine ${buildCodexEnvironmentArguments(env)} -- affine-mcp`
+    : "codex mcp add affine -- affine-mcp";
+  console.log(target === "codex" ? codex : JSON.stringify({ claude: client, cursor: client, codex }, null, 2));
 }
 
 function help(args: string[]) {
@@ -2108,14 +2074,12 @@ export async function runCli(command: string, args: string[] = []): Promise<bool
     } else {
       await definition.handler(args);
     }
-  } catch (err: any) {
-    if (err instanceof Error) {
-      console.error(`✗ ${err.message}`);
-      closeNonInteractiveReader();
-      process.exit(1);
-    }
-    throw err;
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+    console.error(`✗ ${err.message}`);
+    process.exitCode = 1;
+  } finally {
+    closeNonInteractiveReader();
   }
-  closeNonInteractiveReader();
   return true;
 }
