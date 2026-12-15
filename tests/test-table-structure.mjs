@@ -165,10 +165,29 @@ try {
   }
   assert.equal((await read()).blocks[0].tableData.length, 21);
 
-  const large = await call("append_block", { type: "table", rows: 21, columns: 21 });
-  const largeBlock = (await call("read_doc", { blockIds: [large.blockId] })).blocks[0];
-  assert.equal(largeBlock.tableData.length, 21);
-  assert.equal(largeBlock.tableData[0].length, 21);
+  const tableData = Array.from({ length: 21 }, (_, row) =>
+    Array.from({ length: 21 }, (_, column) => "Tracked cell " + row + "/" + column));
+  const large = await call("append_block", { type: "table", rows: 21, columns: 21, tableData });
+  const toDelta = Y.Text.prototype.toDelta;
+  let decoded = 0;
+  Y.Text.prototype.toDelta = function (...args) {
+    if (this.toString().startsWith("Tracked cell ")) decoded++;
+    return toDelta.apply(this, args);
+  };
+  try {
+    const largeBlock = (await call("read_doc", { blockIds: [large.blockId] })).blocks[0];
+    assert.deepEqual(largeBlock.tableData, tableData);
+    assert.equal(decoded, 441, "read each visible cell once for text and formatting");
+    decoded = 0;
+    await call("update_table_column_widths", { blockId: large.blockId, widths: Array(21).fill(180) });
+    assert.equal(decoded, 0, "column sizing needs only table metadata");
+    const edit = await call("update_table_cell", { blockId: large.blockId, row: 17, column: 4, text: "Edited" });
+    assert.equal(edit.previous.text, tableData[17][4]);
+    assert.equal(edit.cell.text, "Edited");
+    assert.equal(decoded, 1, "editing a cell must not decode its neighbors");
+  } finally {
+    Y.Text.prototype.toDelta = toDelta;
+  }
   await rejects("append_block", { type: "table", rows: 101, columns: 50 }, /at most 5000 cells/);
 
   // Exercise the older nested layout, including pre-fractional order keys.

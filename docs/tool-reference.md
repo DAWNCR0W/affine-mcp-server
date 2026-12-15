@@ -380,6 +380,11 @@ affected row or column ID. `add_table_rows` returns the inserted `rowIds`
 and the resulting dimensions. All four accept `expectedRevision` and
 preserve other cell deltas and widths. The final remaining row and column
 are protected.
+
+`update_table_cell` reads the previous value of the selected cell only.
+`update_table_column_widths` reads layout metadata without decoding cell text.
+Document reads and [backup Markdown](workspace-backup.md) use the same row and
+column order for flat and nested native tables.
 Feature and creation limit discovery is available through `docs.tableMutation`.
 
 Document creation initializes the page's workspace `updatedDate`, and successful content edits advance it after the document write is acknowledged. This keeps AFFiNE's Updated lists and sorting in sync with MCP writes. Transient metadata failures, including `Too many concurrent writings` and transport timeouts, receive up to three retries after 500, 1000, and 2000 ms. Each retry reloads the workspace root and skips the write if its timestamp is already current; saved page content is never replayed. If the timestamp still cannot be confirmed, the tool returns `workspace_page_updated_date_failed` with `retryable: false`; inspect the saved document and repair its metadata rather than repeating the content edit.
