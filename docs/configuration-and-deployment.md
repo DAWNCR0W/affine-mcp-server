@@ -441,6 +441,13 @@ When a managed host already runs the HTTP transport, use
 full MCP server process. The bridge forwards one stdio session to the existing
 loopback `/mcp` listener and sends `DELETE /mcp` when stdin closes.
 
+For an event stream, the bridge forwards progress notifications immediately.
+The client can also answer a server request such as `ping` while a tool runs.
+Once the matching result or error arrives, the bridge closes that response
+stream and starts the next queued request. The same 16 MiB response limit and
+`AFFINE_MCP_HTTP_PROXY_TIMEOUT_MS` deadline cover the entire exchange, including
+progress events. A heartbeat does not reset the deadline.
+
 It requires `AFFINE_MCP_HTTP_TOKEN` in its inherited environment. Keep that
 token in the host/container environment: do not put it in a command line or
 copy it to the client. `AFFINE_MCP_HTTP_PROXY_URL` defaults to

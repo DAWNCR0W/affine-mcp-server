@@ -52,6 +52,7 @@ export async function consumeLimitedResponseBody(
   maxResponseBytes: number,
   label: string,
   onChunk: (chunk: Buffer) => void,
+  isComplete?: () => boolean,
 ): Promise<number> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null) {
@@ -79,23 +80,34 @@ export async function consumeLimitedResponseBody(
       );
     }
     onChunk(buffer);
+    // Returning from for-await also cancels the unread part of a fetch stream.
+    if (isComplete?.()) break;
   }
   return receivedBytes;
 }
 
 export async function fetchResponseBody<T extends ResponseLike>(
   request: (signal: AbortSignal) => Promise<T>,
+  options: FetchResponseBodyOptions,
+): Promise<{ response: T; body: string }> {
+  return fetchAndReadResponse(request, options, readLimitedResponseBody);
+}
+
+/** Keep a single deadline across request headers and the entire body reader. */
+export async function fetchAndReadResponse<T extends ResponseLike, V>(
+  request: (signal: AbortSignal) => Promise<T>,
   {
     label,
     maxResponseBytes = MAX_HTTP_RESPONSE_BYTES,
     timeoutMs,
   }: FetchResponseBodyOptions,
-): Promise<{ response: T; body: string }> {
+  read: (response: T, maxResponseBytes: number, label: string) => Promise<V>,
+): Promise<{ response: T; body: V }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await request(controller.signal);
-    const body = await readLimitedResponseBody(response, maxResponseBytes, `${label} response`);
+    const body = await read(response, maxResponseBytes, `${label} response`);
     return { response, body };
   } catch (error) {
     if (controller.signal.aborted) {

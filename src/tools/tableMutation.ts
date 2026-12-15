@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import * as Y from "yjs";
 import { z } from "zod/v3";
+import { tableAxisEntries, type TableStorage } from "../nativeTable.js";
 import type { TextDelta } from "../markdown/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -32,20 +33,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function field(value: unknown, key: string): unknown {
-  return value instanceof Y.Map ? value.get(key) : record(value)?.[key];
-}
-
-function orderedEntries(entries: Array<[string, unknown]>): Entry[] {
-  return entries.map(([id, rawOrder]) => ({ id, order: typeof rawOrder === "string" ? rawOrder : id }))
-    .sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
-}
-
 function nestedAxis(block: Block, axis: Axis) {
   const prop = `prop:${axis}s`;
   const container = block.get(prop);
-  const values = container instanceof Y.Map ? [...container.entries()] : Object.entries(record(container) ?? {});
-  const entries = orderedEntries(values.map(([id, entry]) => [id, field(entry, "order")]));
+  const entries = tableAxisEntries(block, axis, "nested");
   return {
     entries,
     writeAll(writes: AxisWrites) {
@@ -82,11 +73,7 @@ function nestedAxis(block: Block, axis: Axis) {
 
 function flatAxis(block: Block, axis: Axis) {
   const prefix = `prop:${axis}s.`;
-  const entries = orderedEntries([...block.entries()].flatMap(([key, value]) => {
-    if (!key.startsWith(prefix) || !key.endsWith(".order")) return [];
-    const id = key.slice(prefix.length, -".order".length);
-    return id && !id.includes(".") ? [[id, value]] : [];
-  }));
+  const entries = tableAxisEntries(block, axis, "flat");
   return {
     entries,
     writeAll(writes: AxisWrites) {
@@ -132,9 +119,11 @@ export function writableTableLayout(block: Block) {
   if (!row.entries.length || !column.entries.length) {
     throw new Error("Table has no readable row/column layout.");
   }
+  const storage: TableStorage = nested ? "nested" : "flat";
   return {
     row,
     column,
+    storage,
     insertCell(key: string, text: Y.Text) {
       if (!nested) {
         block.set(`prop:cells.${key}.text`, text);

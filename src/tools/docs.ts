@@ -84,6 +84,7 @@ import {
   richTextValueToString,
 } from "../markdown/richText.js";
 import { buildMarkdownFrontmatter } from "../markdown/safety.js";
+import { extractTableData, readTableCell, readTableColumnWidth, type TableStorage } from "../nativeTable.js";
 import { registerTableMutationTools, writableTableLayout, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, MAX_TABLE_CELLS } from "./tableMutation.js";
 import type { MarkdownOperation, MarkdownRenderableBlock, TextDelta } from "../markdown/types.js";
 import { addOrganizeLinkToFolder, generateFractionalIndexingKeyBetween } from "./organize.js";
@@ -790,7 +791,7 @@ type UpdateTableColumnWidthsInput = {
 
 export const TABLE_COLUMN_MIN_WIDTH = 60;
 export const TABLE_COLUMN_MAX_WIDTH = 4096;
-type TableStorage = "nested" | "flat";
+export { readTableColumnWidth };
 
 /** Narrow unknown JSON values to plain records without matching Yjs shared types. */
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -806,35 +807,6 @@ export function totalTableColumnWidth(
   return widths.every(width => width !== null)
     ? widths.reduce((sum, width) => sum + (width ?? 0), 0)
     : null;
-}
-
-/** Read a native table width without changing its nested, object, or flat storage shape. */
-export function readTableColumnWidth(
-  block: Y.Map<any>,
-  columnId: string,
-  storage?: TableStorage,
-): number | null {
-  const columns = block.get("prop:columns");
-  if (storage !== "flat" && columns instanceof Y.Map) {
-    const column = columns.get(columnId);
-    const width = column instanceof Y.Map
-      ? column.get("width")
-      : column && typeof column === "object"
-        ? (column as Record<string, unknown>).width
-        : undefined;
-    return typeof width === "number" && Number.isFinite(width) ? width : null;
-  }
-
-  if (storage !== "flat" && isPlainObjectRecord(columns)) {
-    const column = columns[columnId];
-    const width = isPlainObjectRecord(column)
-      ? column.width
-      : undefined;
-    return typeof width === "number" && Number.isFinite(width) ? width : null;
-  }
-
-  const width = block.get(`prop:columns.${columnId}.width`);
-  return typeof width === "number" && Number.isFinite(width) ? width : null;
 }
 
 /** Write a native table width while preserving the column container's storage shape. */
@@ -1576,9 +1548,13 @@ export function registerDocTools(
 
   function canonicalDeltas(content: string | TextDelta[], isHeader = false): TextDelta[] {
     const doc = new Y.Doc();
-    const value = isHeader ? makeTableCellText(content, true) : makeText(content);
-    doc.getMap("root").set("text", value);
-    return richTextValueToDeltas(value) ?? [];
+    try {
+      const value = isHeader ? makeTableCellText(content, true) : makeText(content);
+      doc.getMap("root").set("text", value);
+      return richTextValueToDeltas(value) ?? [];
+    } finally {
+      doc.destroy();
+    }
   }
 
   function canonicalTextDeltas(content: TextDelta[]): TextDelta[] {
@@ -1622,6 +1598,11 @@ export function registerDocTools(
     return value instanceof Y.Text || typeof value === "string"
       ? asText(value)
       : richTextValueToString(value);
+  }
+
+  function blockCaption(block: Y.Map<unknown>): string | null {
+    const caption = block.get("prop:caption");
+    return typeof caption === "string" ? caption : asBlockText(caption) || null;
   }
 
   function childIdsFrom(value: unknown): string[] {
@@ -4162,7 +4143,7 @@ export function registerDocTools(
       name: asStringOrNull(raw.get("prop:name")),
       size: asNumberOrNull(raw.get("prop:size")),
       mimeType: asStringOrNull(raw.get("prop:type")),
-      caption: asStringOrNull(raw.get("prop:caption")),
+      caption: blockCaption(raw),
       embed: typeof embed === "boolean" ? embed : null,
     };
   }
@@ -4179,151 +4160,6 @@ export function registerDocTools(
       return Object.entries(value as Record<string, any>);
     }
     return [];
-  }
-
-  function extractTableData(block: Y.Map<any>): {
-    tableData: string[][];
-    tableCellDeltas: TextDelta[][][];
-    rowIds: string[];
-    columnIds: string[];
-    columnWidths: Array<number | null>;
-    storage: TableStorage;
-  } | null {
-    const compareOrder = (left: string, right: string) => {
-      if (left < right) return -1;
-      if (left > right) return 1;
-      return 0;
-    };
-    const rowsValue = block.get("prop:rows");
-    const columnsValue = block.get("prop:columns");
-    const cellsValue = block.get("prop:cells");
-    const mapField = (payload: unknown, field: string): unknown => {
-      if (payload instanceof Y.Map) return payload.get(field);
-      if (payload && typeof payload === "object") return (payload as any)[field];
-      return undefined;
-    };
-
-    let rowEntries = mapEntries(rowsValue)
-      .map(([rowId, payload]) => ({
-        rowId,
-        order:
-          typeof mapField(payload, "order") === "string"
-            ? mapField(payload, "order") as string
-            : rowId,
-      }))
-      .sort((a, b) => compareOrder(a.order, b.order));
-
-    let columnEntries = mapEntries(columnsValue)
-      .map(([columnId, payload]) => ({
-        columnId,
-        order:
-          typeof mapField(payload, "order") === "string"
-            ? mapField(payload, "order") as string
-            : columnId,
-        width: readTableColumnWidth(block, columnId),
-      }))
-      .sort((a, b) => compareOrder(a.order, b.order));
-
-    let cells = new Map<string, { text: string; deltas: TextDelta[] }>();
-    let storage: TableStorage = "nested";
-
-    if (rowEntries.length === 0 || columnEntries.length === 0) {
-      // Fallback: AFFiNE self-hosted stores table props as flat dot-notation keys
-      // directly on the block Y.Map instead of nested Y.Maps:
-      //   prop:rows.{rowId}.order
-      //   prop:columns.{colId}.order
-      //   prop:cells.{rowId}:{colId}.text  (Y.Text)
-      const flatRows = new Map<string, string>(); // rowId -> order
-      const flatColumns = new Map<string, string>(); // colId -> order
-      const flatCells = new Map<string, { text: string; deltas: TextDelta[] }>(); // rowId:colId -> content
-
-      block.forEach((value: unknown, key: string) => {
-        const rowMatch = key.match(/^prop:rows\.([^.]+)\.order$/);
-        if (rowMatch) {
-          flatRows.set(rowMatch[1], typeof value === "string" ? value : rowMatch[1]);
-          return;
-        }
-        const colMatch = key.match(/^prop:columns\.([^.]+)\.order$/);
-        if (colMatch) {
-          flatColumns.set(colMatch[1], typeof value === "string" ? value : colMatch[1]);
-          return;
-        }
-        const cellMatch = key.match(/^prop:cells\.([^.]+:[^.]+)\.text$/);
-        if (cellMatch) {
-          flatCells.set(cellMatch[1], {
-            text: richTextValueToString(value),
-            deltas: richTextValueToDeltas(value) ?? [],
-          });
-        }
-      });
-
-      if (flatRows.size > 0 && flatColumns.size > 0) {
-        storage = "flat";
-        rowEntries = Array.from(flatRows.entries())
-          .map(([rowId, order]) => ({ rowId, order }))
-          .sort((a, b) => compareOrder(a.order, b.order));
-        columnEntries = Array.from(flatColumns.entries())
-          .map(([columnId, order]) => ({
-            columnId,
-            order,
-            width: readTableColumnWidth(block, columnId, storage),
-          }))
-          .sort((a, b) => compareOrder(a.order, b.order));
-        cells = flatCells;
-      }
-    } else {
-      for (const [cellKey, payload] of mapEntries(cellsValue)) {
-        if (payload instanceof Y.Map) {
-          const textValue = payload.get("text");
-          cells.set(cellKey, {
-            text: richTextValueToString(textValue),
-            deltas: richTextValueToDeltas(textValue) ?? [],
-          });
-          continue;
-        }
-        if (payload instanceof Y.Text || typeof payload === "string") {
-          cells.set(cellKey, {
-            text: richTextValueToString(payload),
-            deltas: richTextValueToDeltas(payload) ?? [],
-          });
-          continue;
-        }
-        if (payload && typeof payload === "object" && "text" in payload) {
-          const textValue = (payload as any).text;
-          cells.set(cellKey, {
-            text: richTextValueToString(textValue),
-            deltas: richTextValueToDeltas(textValue) ?? [],
-          });
-        }
-      }
-    }
-
-    if (rowEntries.length === 0 || columnEntries.length === 0) {
-      return null;
-    }
-
-    const tableData: string[][] = [];
-    const tableCellDeltas: TextDelta[][][] = [];
-    for (const { rowId } of rowEntries) {
-      const row: string[] = [];
-      const rowDeltas: TextDelta[][] = [];
-      for (const { columnId } of columnEntries) {
-        const cell = cells.get(`${rowId}:${columnId}`);
-        row.push(cell?.text ?? "");
-        rowDeltas.push(cell?.deltas ?? []);
-      }
-      tableData.push(row);
-      tableCellDeltas.push(rowDeltas);
-    }
-
-    return {
-      tableData,
-      tableCellDeltas,
-      rowIds: rowEntries.map(({ rowId }) => rowId),
-      columnIds: columnEntries.map(({ columnId }) => columnId),
-      columnWidths: columnEntries.map(({ width }) => width),
-      storage,
-    };
   }
 
   function writeTableCellText(
@@ -4413,7 +4249,7 @@ export function registerDocTools(
         childIds,
         url: asStringOrNull(block.get("prop:url")),
         sourceId: asStringOrNull(block.get("prop:sourceId")),
-        caption: asStringOrNull(block.get("prop:caption")),
+        caption: blockCaption(block),
         name: asStringOrNull(block.get("prop:name")),
         tableData: table?.tableData ?? null,
         tableCellDeltas: table?.tableCellDeltas ?? null,
@@ -7016,7 +6852,7 @@ export function registerDocTools(
                 return {
                   sourceId,
                   blobUri: blobUriOrNull(sourceId),
-                  caption: asStringOrNull(raw.get("prop:caption")),
+                  caption: blockCaption(raw),
                   bounds: parseXywhString(raw.get("prop:xywh")),
                 };
               })()
@@ -12996,35 +12832,29 @@ export function registerDocTools(
         );
       }
 
-      writableTableLayout(block);
-      const table = extractTableData(block);
-      if (!table) {
-        throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
-      }
-      if (params.row >= table.rowIds.length) {
+      const { row, column, storage } = writableTableLayout(block);
+      if (params.row >= row.entries.length) {
         throw new Error(
-          `Table row ${params.row} is out of range (row count: ${table.rowIds.length}).`
+          `Table row ${params.row} is out of range (row count: ${row.entries.length}).`
         );
       }
-      if (params.column >= table.columnIds.length) {
+      if (params.column >= column.entries.length) {
         throw new Error(
-          `Table column ${params.column} is out of range (column count: ${table.columnIds.length}).`
+          `Table column ${params.column} is out of range (column count: ${column.entries.length}).`
         );
       }
 
-      const rowId = table.rowIds[params.row];
-      const columnId = table.columnIds[params.column];
-      const previousText = table.tableData[params.row][params.column];
-      const previousDeltas = table.tableCellDeltas[params.row][params.column];
+      const rowId = row.entries[params.row].id;
+      const columnId = column.entries[params.column].id;
+      const { text: previousText, deltas: previousDeltas } = readTableCell(block, rowId, columnId, storage);
       const isHeader = params.row === 0;
-      const nextText = makeTableCellText(params.text, isHeader);
       const nextDeltas = canonicalDeltas(params.text, isHeader);
       const changed = typeof params.text === "string"
         ? previousText !== params.text
         : !isDeepStrictEqual(previousDeltas, nextDeltas);
 
       if (changed) {
-        writeTableCellText(block, rowId, columnId, nextText, table.storage);
+        writeTableCellText(block, rowId, columnId, makeTableCellText(params.text, isHeader), storage);
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(
           socket,
@@ -13046,7 +12876,7 @@ export function registerDocTools(
           deltas: previousDeltas,
         },
         cell: {
-          text: changed ? richTextValueToString(nextText) : previousText,
+          text: changed ? nextDeltas.map(delta => delta.insert).join("") : previousText,
           deltas: changed ? nextDeltas : previousDeltas,
         },
       });
@@ -13091,17 +12921,15 @@ export function registerDocTools(
         );
       }
 
-      writableTableLayout(block);
-      const table = extractTableData(block);
-      if (!table) {
-        throw new Error(`Table block '${params.blockId}' has no readable row/column layout.`);
-      }
-      if (params.widths.length !== table.columnIds.length) {
+      const { row, column, storage } = writableTableLayout(block);
+      const columnIds = column.entries.map(entry => entry.id);
+      if (params.widths.length !== columnIds.length) {
         throw new Error(
-          `widths length must match table column count (${table.columnIds.length}).`
+          `widths length must match table column count (${columnIds.length}).`
         );
       }
 
+      const previousWidths = columnIds.map(id => readTableColumnWidth(block, id, storage));
       const changedColumns: Array<{
         column: number;
         columnId: string;
@@ -13109,10 +12937,10 @@ export function registerDocTools(
         width: number | null;
       }> = [];
       params.widths.forEach((width, column) => {
-        const previousWidth = table.columnWidths[column];
+        const previousWidth = previousWidths[column];
         if (previousWidth === width) return;
-        const columnId = table.columnIds[column];
-        writeTableColumnWidth(block, columnId, width, table.storage);
+        const columnId = columnIds[column];
+        writeTableColumnWidth(block, columnId, width, storage);
         changedColumns.push({ column, columnId, previousWidth, width });
       });
 
@@ -13129,13 +12957,13 @@ export function registerDocTools(
       return text({
         updated: changedColumns.length > 0,
         blockId: params.blockId,
-        rowCount: table.rowIds.length,
-        columnCount: table.columnIds.length,
-        columnIds: table.columnIds,
+        rowCount: row.entries.length,
+        columnCount: columnIds.length,
+        columnIds,
         changedColumns,
         previous: {
-          widths: table.columnWidths,
-          totalWidth: totalTableColumnWidth(table.columnWidths),
+          widths: previousWidths,
+          totalWidth: totalTableColumnWidth(previousWidths),
         },
         table: {
           widths: params.widths,

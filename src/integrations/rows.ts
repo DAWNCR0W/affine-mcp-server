@@ -99,6 +99,8 @@ function unwrapExport(payload: unknown): unknown {
   }
   return payload;
 }
+const MORE_PAGES = "The source indicates more pages. Only the supplied records were converted.";
+
 function entries(payload: unknown, keys: string[], warnings: Set<string>): unknown[] {
   if (Array.isArray(payload)) return payload;
   const container = record(payload, "an API export or record array");
@@ -108,7 +110,7 @@ function entries(payload: unknown, keys: string[], warnings: Set<string>): unkno
     const expected = numeric(container.total_count ?? container.total);
     if (container.has_more === true || container.isLast === false || container.incomplete_results === true ||
         Boolean(container.next_cursor || container.nextPageToken) || (expected !== undefined && values.length < expected)) {
-      warnings.add("The source indicates more pages. Only the supplied records were converted.");
+      warnings.add(MORE_PAGES);
     }
     return values;
   }
@@ -132,18 +134,47 @@ const githubReleaseFields = {
   draft: "Draft", prerelease: "Prerelease", created_at: "Created", published_at: "Published",
 };
 
+function connectionNodes(connection: RecordValue): unknown[] | undefined {
+  if (Array.isArray(connection.nodes)) return connection.nodes;
+  if (Array.isArray(connection.edges)) return connection.edges.map(edge => asRecord(edge)?.node);
+}
+
+function incompleteConnection(connection: RecordValue, length: number): boolean {
+  const info = asRecord(connection.pageInfo);
+  const total = numeric(connection.totalCount);
+  return info?.hasNextPage === true || info?.hasPreviousPage === true ||
+    (total !== undefined && length < total);
+}
+
+function githubLabels(value: unknown, index: number, warnings: Set<string>): string[] | undefined {
+  if (value == null) return undefined;
+  const connection = asRecord(value);
+  const values = connection ? connectionNodes(connection) : Array.isArray(value) ? value : undefined;
+  // An upsert replaces the whole multi-select. A partial connection is
+  // different from an explicitly empty, complete list.
+  if (!values || (connection && incompleteConnection(connection, values.length)) ||
+      values.some(item => label(item) === undefined)) {
+    warnings.add(`Omitted incomplete labels for GitHub record ${index + 1}. Supply all label pages and names to sync this field.`);
+    return undefined;
+  }
+  return labels(values);
+}
+
 function githubSource(provider: ExternalRowProvider, input: unknown, opts: ExternalRowOptions, warnings: Set<string>): Source {
   const release = provider === "github_releases";
   const pull = provider === "github_pull_requests";
   const list = release ? "releases" : pull ? "pullRequests" : "issues";
   const envelope = asRecord(input);
-  const repo = asRecord(asRecord(envelope?.data)?.repository);
-  const graphConnection = asRecord(repo?.[list]);
+  if (Array.isArray(envelope?.errors) && envelope.errors.length) {
+    throw new Error("GitHub returned errors. Retry the export before syncing partial data.");
+  }
+  const repo = asRecord(asRecord(envelope?.data)?.repository ?? envelope?.repository);
+  const graphConnection = asRecord(repo?.[list] ?? envelope?.[list]);
   if (graphConnection) {
-    if (asRecord(graphConnection.pageInfo)?.hasNextPage === true) {
-      warnings.add("The source indicates more pages. Only the supplied records were converted.");
-    }
-    input = entries(graphConnection, ["nodes"], warnings);
+    const nodes = connectionNodes(graphConnection);
+    if (!nodes) throw new Error("Expected GitHub connection nodes or edges containing records.");
+    if (incompleteConnection(graphConnection, nodes.length)) warnings.add(MORE_PAGES);
+    input = nodes;
   }
   const records = entries(input, [list, ...(pull ? ["pull_requests"] : []), "items"], warnings);
   const fields = release ? githubReleaseFields : pull ? githubPullFields : githubIssueFields;
@@ -151,7 +182,7 @@ function githubSource(provider: ExternalRowProvider, input: unknown, opts: Exter
     records, fields,
     convert(value, index) {
       const item = record(value, `GitHub record ${index + 1}`);
-      if (provider === "github_issues" && Object.hasOwn(item, "pull_request")) {
+      if (provider === "github_issues" && (Object.hasOwn(item, "pull_request") || item.__typename === "PullRequest")) {
         warnings.add("Skipped pull request records embedded in a GitHub issues export.");
         return null;
       }
@@ -182,7 +213,9 @@ function githubSource(provider: ExternalRowProvider, input: unknown, opts: Exter
       }
       const issue = {
         ...common, number: numeric(item.number) ?? Number(uniqueId(item.number)), state: string(item.state)?.toLowerCase(),
-        labels: labels(asRecord(item.labels)?.nodes ?? item.labels), updated_at: string(item.updated_at ?? item.updatedAt),
+        labels: !opts.mapping || Object.hasOwn(opts.mapping, "labels")
+          ? githubLabels(item.labels, index, warnings) : undefined,
+        updated_at: string(item.updated_at ?? item.updatedAt),
       };
       return { key, fields: pull ? {
         ...issue,
@@ -306,7 +339,8 @@ function notionRichText(value: unknown): string | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.map(item => {
     const run = asRecord(item);
-    return typeof run?.plain_text === "string" ? run.plain_text : string(asRecord(run?.text)?.content) ?? "";
+    const content = run?.plain_text ?? asRecord(run?.text)?.content;
+    return typeof content === "string" ? content : "";
   }).join("");
 }
 function notionProperty(value: unknown, property: string, warnings: Set<string>, depth = 0): CellValue | undefined {
@@ -342,8 +376,14 @@ function notionProperty(value: unknown, property: string, warnings: Set<string>,
     case "formula":
     case "rollup":
       return raw == null ? undefined : notionProperty(raw, property, warnings, depth + 1);
-    case "relation":
-      return Array.isArray(raw) ? raw.flatMap(item => string(asRecord(item)?.id) ?? []) : undefined;
+    case "relation": {
+      const ids = Array.isArray(raw) ? raw.flatMap(item => string(asRecord(item)?.id) ?? []) : [];
+      if (!Array.isArray(raw) || prop.has_more === true || prop.next_cursor || ids.length !== raw.length) {
+        warnings.add(`Omitted incomplete Notion relation '${property}'. Supply all related page IDs to sync this field.`);
+        return undefined;
+      }
+      return ids;
+    }
     case "people":
       return Array.isArray(raw) ? raw.flatMap(item => string(asRecord(item)?.name) ?? []) : undefined;
     case "unique_id": {
@@ -367,12 +407,14 @@ function notionProperty(value: unknown, property: string, warnings: Set<string>,
 function notionSource(input: unknown, opts: ExternalRowOptions, warnings: Set<string>): Source {
   const records = entries(input, ["results", "pages"], warnings);
   const fields: Record<string, string> = Object.create(null);
+  let fieldCount = 0;
   for (const value of records) {
     const page = record(value, "a Notion database page");
     if (page.object !== undefined && page.object !== "page") throw new Error("Expected Notion database page objects.");
     for (const key of Object.keys(record(page.properties, "Notion database page properties"))) {
+      if (Object.hasOwn(fields, key)) continue;
+      if (++fieldCount > MAX_DATABASE_SYNC_COLUMNS) throw new Error("Notion export exceeds 200 properties.");
       fields[name(key, "Notion property name")] = key;
-      if (Object.keys(fields).length > MAX_DATABASE_SYNC_COLUMNS) throw new Error("Notion export exceeds 200 properties.");
     }
   }
   return {
@@ -386,9 +428,9 @@ function notionSource(input: unknown, opts: ExternalRowOptions, warnings: Set<st
       const properties = record(page.properties, "Notion database page properties");
       return {
         key: stableKey("notion_database", ...(opts.sourceId ? [opts.sourceId] : []), id.replace(/-/g, "").toLowerCase()),
-        fields: Object.fromEntries(Object.entries(properties).map(([property, value]) => [
-          property, notionProperty(value, property, warnings),
-        ])),
+        fields: Object.fromEntries(Object.entries(properties)
+          .filter(([property]) => !opts.mapping || Object.hasOwn(opts.mapping, property))
+          .map(([property, value]) => [property, notionProperty(value, property, warnings)])),
       };
     },
   };

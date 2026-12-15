@@ -169,7 +169,7 @@ If your server restricts access to specific documents, supply permitted
 | Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
 | Organize a workspace | [Audit duplicates and backlinks](docs/workspace-audit.md), including bookmarks and database link cells. Review the candidates before changing tags, collections or page placement. |
 | Migrate data | Use `prepare_external_import` on caller-supplied [documents](docs/integration-documents.md) or [rows](docs/integration-rows.md). Review warnings before writing. |
-| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. |
+| Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md) with a readable Markdown copy of table cells. Restore creates new pages and remaps links within the selection. |
 | Collaborate | [Read comments, check notifications and handle attachments](docs/tool-reference.md). |
 
 A single server process [coordinates writes per workspace](docs/configuration-and-deployment.md#concurrent-writes).
@@ -177,6 +177,10 @@ On `STALE_DOCUMENT_REVISION`, read and preview again. Other processes and
 AFFiNE editors can still write concurrently. For repeated jobs, enable
 [operation receipts](docs/operations.md) and use one ID per intended write.
 Check an interrupted write before retrying.
+
+When migrating records, review the warnings from `prepare_external_import`.
+Incomplete GitHub labels and Notion relations are omitted so a partial list
+cannot replace the complete set stored in an existing row.
 
 Before a Markdown migration, run `export_with_fidelity_report`. Markdown
 stores image and attachment links without the files. Reimporting those links
@@ -245,6 +249,8 @@ headers when finished to release their session. [Docker and health checks](docs/
 
 If an HTTP server already runs on the same host as a stdio client, connect through
 the [private stdio bridge](docs/configuration-and-deployment.md#private-stdio-bridge-for-a-local-http-listener) to reuse it.
+The bridge forwards progress as it arrives and returns the matching result even
+if the HTTP listener keeps the event stream open.
 
 ## Compatibility Matrix
 

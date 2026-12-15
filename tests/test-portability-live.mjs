@@ -86,6 +86,7 @@ async function listDocIds(workspaceId) {
 const fixtureBytes = Buffer.from('Portable AFFiNE attachment.\r\n네이티브 첨부 파일 검증\n');
 const fixtureFilename = 'portable-attachment.txt';
 const fixtureMime = 'text/plain';
+const fixtureTable = [['Item', 'State'], ['Checklist', 'Reviewed']];
 
 async function verifyBackup(sourceWorkspaceId, targetWorkspaceId, sourceDocId, linkedDocId, sourceKey) {
   const { manifestSha256, documentCount, blobCount, bundle } = await read('backup_workspace', {
@@ -103,6 +104,7 @@ async function verifyBackup(sourceWorkspaceId, targetWorkspaceId, sourceDocId, l
   assert.ok(bundle.documents.some(doc => doc.sourceDocId === linkedDocId));
   assert.equal(sha256(Buffer.from(bundledDoc.nativeBase64, 'base64')), bundledDoc.nativeSha256);
   assert.equal(sha256(bundledDoc.markdown), bundledDoc.markdownSha256);
+  assert.ok(bundledDoc.markdown.includes('| Checklist | Reviewed |'));
   assert.match(bundledDoc.markdown, /네이티브 배포를/);
   assert.equal(bundledBlob.key, sourceKey);
   assert.equal(bundledBlob.mimeType, fixtureMime);
@@ -152,6 +154,7 @@ async function verifyBackup(sourceWorkspaceId, targetWorkspaceId, sourceDocId, l
     && restoredLinkedId !== restoredDocId && !before.includes(restoredLinkedId));
   const ids = { workspaceId: targetWorkspaceId, docId: restoredDocId };
   const document = await read('read_doc', { ...ids, includeMarkdown: true });
+  assert.deepEqual(document.blocks.find(block => block.flavour === 'affine:table')?.tableData, fixtureTable);
   assert.match(document.markdown, /\*\*네이티브 배포를\*\*/);
   assert.match(document.markdown, /- \[x\] 검토 완료/);
   const links = document.blocks.flatMap(block =>
@@ -286,6 +289,9 @@ try {
     workspaceId: source.id, title: 'Linked release checklist', content: 'Review the portable release.',
   });
   assert.ok(linked.docId);
+  await read('append_block', {
+    workspaceId: source.id, docId, type: 'table', rows: 2, columns: 2, tableData: fixtureTable,
+  });
   await read('append_block', {
     workspaceId: source.id, docId, type: 'paragraph',
     text: [{ insert: ' ', attributes: { reference: { type: 'LinkedPage', pageId: linked.docId } } }],

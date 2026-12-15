@@ -1,7 +1,8 @@
 import { createInterface } from "node:readline";
 import process from "node:process";
-import { isJSONRPCErrorResponse, isJSONRPCResultResponse, JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
-import { fetchResponseBody } from "./util/httpResponse.js";
+import { isJSONRPCRequest, isJSONRPCResultResponse, JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
+import { fetchAndReadResponse, fetchResponseBody } from "./util/httpResponse.js";
+import { readMcpHttpResponse } from "./util/mcpHttpResponse.js";
 import { isLoopbackHostname } from "./networkSecurity.js";
 
 const DEFAULT_ENDPOINT = `http://127.0.0.1:${process.env.PORT || "3000"}/mcp`;
@@ -64,48 +65,16 @@ function protocolError(id: JsonRpcId | undefined, message: string, code = -32603
   });
 }
 
-function parseJsonRpcMessages(body: string, contentType: string): unknown[] {
-  if (!body.trim()) return [];
-  if (!contentType.toLowerCase().includes("text/event-stream")) {
-    const parsed = JSON.parse(body);
-    return Array.isArray(parsed) ? parsed : [parsed];
-  }
-
-  const messages: unknown[] = [];
-  for (const event of body.split(/\r?\n\r?\n/)) {
-    const data = event
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice("data:".length).trimStart())
-      .join("\n");
-    if (!data || data === "[DONE]") continue;
-    const parsed = JSON.parse(data);
-    if (Array.isArray(parsed)) messages.push(...parsed);
-    else messages.push(parsed);
-  }
-  return messages;
-}
-
-async function fetchWithTimeout(
-  input: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<{ response: Response; body: string }> {
-  return fetchResponseBody(
-    signal => fetch(input, {
-      ...init, redirect: "manual",
-      signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
-    }),
-    { label: "MCP HTTP request", timeoutMs },
-  );
-}
-
 class StdioHttpProxy {
   private session: HttpSession | undefined;
   private initializeMessage: JsonRpcMessage | undefined;
   private closing = false;
   private queue = Promise.resolve();
   private readonly pending = new Map<string | number, PendingRequest>();
+
+  // Client replies must bypass the serial queue when the active POST is
+  // waiting for a server-initiated request (for example, ping).
+  private readonly serverRequests = new Map<string | number, { session: HttpSession; signal: AbortSignal }>();
 
   constructor(
     private readonly endpoint: string,
@@ -122,6 +91,15 @@ class StdioHttpProxy {
       return;
     }
     const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined;
+    if (message.method === undefined) {
+      if (id === undefined) return;
+      const owner = this.serverRequests.get(id);
+      if (!owner) return;
+      this.serverRequests.delete(id);
+      // A response only belongs to the original session. Never replay it.
+      void this.exchange(message, owner.session, owner.signal).catch(() => {});
+      return;
+    }
     let request: PendingRequest | undefined;
     if (id !== undefined && message.method && message.method !== "initialize") {
       if (this.pending.has(id)) {
@@ -174,13 +152,11 @@ class StdioHttpProxy {
 
   private async deleteSession(session: HttpSession): Promise<void> {
     try {
-      await fetchWithTimeout(
-        this.endpoint,
-        {
-          method: "DELETE",
-          headers: this.sessionHeaders(session),
-        },
-        CLOSE_TIMEOUT_MS,
+      await fetchResponseBody(
+        signal => fetch(this.endpoint, {
+          method: "DELETE", headers: this.sessionHeaders(session), redirect: "manual", signal,
+        }),
+        { label: "MCP HTTP request", timeoutMs: CLOSE_TIMEOUT_MS },
       );
     } catch {
       // The server idle timeout is the fallback if cleanup cannot be delivered.
@@ -196,15 +172,44 @@ class StdioHttpProxy {
     return headers;
   }
 
-  private async exchange(message: JsonRpcMessage, session = this.session, signal?: AbortSignal) {
+  private async exchange(
+    message: JsonRpcMessage,
+    session = this.session,
+    signal?: AbortSignal,
+    emit = false,
+  ) {
     const headers: Record<string, string> = {
       Accept: "application/json, text/event-stream",
       "Content-Type": "application/json",
       ...this.sessionHeaders(session),
     };
-    return fetchWithTimeout(this.endpoint, {
-      method: "POST", headers, body: JSON.stringify(message), signal,
-    }, REQUEST_TIMEOUT_MS);
+    const requestId = message.method === undefined ? undefined : message.id;
+    const callbacks = emit && requestId !== undefined ? new AbortController() : undefined;
+    try {
+      return await fetchAndReadResponse(
+        deadline => fetch(this.endpoint, {
+          method: "POST", headers, body: JSON.stringify(message), redirect: "manual",
+          signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
+        }),
+        { label: "MCP HTTP request", timeoutMs: REQUEST_TIMEOUT_MS },
+        (response, maxBytes, label) => readMcpHttpResponse(response, maxBytes, label, requestId, interim => {
+          if (!emit || signal?.aborted) return;
+          if (isJSONRPCRequest(interim)) {
+            const id = session?.id ?? response.headers.get("mcp-session-id");
+            if (!callbacks || !id || this.serverRequests.has(interim.id)) return;
+            this.serverRequests.set(interim.id, { session: session ?? { id }, signal: callbacks.signal });
+          }
+          writeMessage(interim);
+        }),
+      );
+    } finally {
+      // Only one client request is active. Discard unanswered callbacks and
+      // close any unfinished reply POSTs when that request settles.
+      if (callbacks) {
+        this.serverRequests.clear();
+        callbacks.abort();
+      }
+    }
   }
 
   private async restoreSession(): Promise<void> {
@@ -237,15 +242,11 @@ class StdioHttpProxy {
     }
     if (signal?.aborted) return;
     if (request) request.session = this.session;
-    const { response, body: responseBody } = await this.exchange(message, this.session, signal);
+    const { response, body: { sessionMissing, reply } } = await this.exchange(message, this.session, signal, emit);
     if (signal?.aborted) return;
     // This listener rejects unknown session IDs before dispatching the tool.
     // Only that explicit rejection is safe to replay, including for writes.
     // Network failures/timeouts are ambiguous and must never replay a write.
-    let sessionMissing = false;
-    if (response.status === 404) {
-      try { sessionMissing = JSON.parse(responseBody)?.error?.code === -32001; } catch { /* not an MCP session rejection */ }
-    }
     if (sessionMissing && !isInitialize) {
       this.session = undefined;
       if (recover) {
@@ -260,13 +261,6 @@ class StdioHttpProxy {
       throw new Error(`MCP HTTP request failed with status ${response.status}`);
     }
 
-    const messages = parseJsonRpcMessages(responseBody, response.headers.get("content-type") || "");
-    const reply = message.method !== undefined && message.id !== undefined
-      ? messages.find(value => (isJSONRPCResultResponse(value) || isJSONRPCErrorResponse(value)) && value.id === message.id)
-      : undefined;
-    if (message.method !== undefined && message.id !== undefined && reply === undefined) {
-      throw new Error("MCP HTTP response is missing the requested JSON-RPC result");
-    }
     if (isInitialize) {
       if (!isJSONRPCResultResponse(reply)) throw new Error("MCP initialization did not succeed");
       const sessionId = response.headers.get("mcp-session-id");
@@ -278,9 +272,7 @@ class StdioHttpProxy {
       };
       this.initializeMessage = message;
     }
-    if (emit) {
-      for (const responseMessage of messages) writeMessage(responseMessage);
-    }
+    if (emit && reply !== undefined) writeMessage(reply);
   }
 }
 
