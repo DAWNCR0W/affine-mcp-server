@@ -20,6 +20,18 @@ assert.deepEqual(validateReadme("English\n`예시`\n日本語\nمثال\nПри�
   .map(error => error.split(":")[1]), ["2", "3", "4", "5"]);
 assert.match(validateReadme("[Old](docs/guide.md#renamed)", guide)[0], /missing heading/);
 assert.match(validateReadme("[Old](#renamed)", guide)[0], /missing heading/);
+const references = [
+  "[Guide][config] ![Canvas][picture]", "",
+  "[config]: ./docs/guide.md#missing", "[picture]: docs/canvas.png", "",
+  "```md", "[Example](missing.md)", '<img src="missing.png">', "```",
+].join("\n");
+const targets = extractRelativeMarkdownTargets(references);
+assert.deepEqual(targets, ["docs/canvas.png", "docs/guide.md"]);
+const readLinked = file => targets.includes(file) ? guide() : undefined;
+assert.match(validateReadme(references, readLinked)[0], /missing heading/);
+assert.deepEqual(validateReadme(references.replace("#missing", "#http-mode-1"), readLinked), []);
+assert.deepEqual(extractRelativeMarkdownTargets("[Setup](docs/first%20steps.md)"), ["docs/first steps.md"]);
+assert.throws(() => extractRelativeMarkdownTargets("[Outside](../outside.md)"), /outside the package/);
 assert.match(validateReadme('```json\n{"query":}\n```', guide)[0], /Invalid JSON/);
 
 const toolReference = [
