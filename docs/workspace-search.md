@@ -13,7 +13,7 @@ Use `search_workspace` to find text in AFFiNE when you do not know which documen
 | `auto` (default) | Uses the AFFiNE index. If the search provider or index is unavailable, searches readable documents locally. Supplying `docIds` selects a bounded scan. Supplying only `kinds` selects local search. |
 | `indexed` | Requires the AFFiNE keyword index. Fails with `workspace_search_index_unavailable` if it cannot be used. Never downloads documents as a fallback. |
 | `local` | Discovers active documents and searches actual text. Use this for offline matching, exact source locations or an index that may be out of date. |
-| `hybrid` | Combines local text matching with offline topic ranking. Exact matches come first, then Hangul spacing matches, then related passages. |
+| `hybrid` | Combines local text matching with offline topic ranking. Exact matches come first, then spacing matches, then related passages. |
 | `scan` | Searches 1–20 explicit `docIds` for a literal substring without an index or workspace discovery. |
 
 Before querying the index, the server checks the workspace and the indexer feature in AFFiNE’s server configuration. Set `mode` to `indexed` to prevent local fallback when the index is unavailable. A successful empty index response stays empty. Authentication failures, permission errors, rate limiting, invalid responses and connection errors do not trigger automatic local search.
@@ -21,7 +21,7 @@ Before querying the index, the server checks the workspace and the indexer featu
 Both `local` and `hybrid` accept an optional explicit set of up to 20 document IDs. Supplying IDs never broadens the search. A [document allowlist](access-policy.md) requires explicit permitted IDs on every page. The hybrid **search** mode is independent of the server's [official MCP integration](native-mcp.md) and never uses an official MCP token or sends passages to an embedding service.
 
 ```json
-{"workspaceId":"WORKSPACE","mode":"local","query":"릴리스일정","kinds":["block","database_cell","canvas"]}
+{"workspaceId":"WORKSPACE","mode":"local","query":"release schedule","kinds":["block","database_cell","canvas"]}
 ```
 
 ## Interpret the answer
@@ -36,7 +36,11 @@ Local and hybrid results label the match as `literal`, `spacing` or `semantic`. 
 
 ## Text and locations
 
-Literal matching normalizes Unicode with NFKC, folds case and collapses whitespace. It treats punctuation literally. Local and hybrid search also match a query made entirely of Hangul syllables and spaces across spacing changes. For example, `릴리스일정` matches part of `릴리스 일정은 월요일`. Excerpts retain the displayed spacing after normalization.
+Local text matching uses Unicode NFKC normalization, case-insensitive comparison and collapsed whitespace. A full-width Latin letter matches its standard form. Accents remain significant, and punctuation is literal. For example, `re-sign` and `resign` are different queries.
+
+In `local` and `hybrid` modes, spacing may also vary within runs of Han and Japanese kana, Hangul, Thai, Lao, Khmer or Myanmar text. This works in mixed-language queries. Spaces between Latin words, around numbers or across script groups still matter. For example, `project plan` does not match `projectplan` as a spacing variant. Excerpts keep the normalized source spacing.
+
+With `docIds`, specify `mode: "local"` to keep spacing matches and paginate results. Omitting the mode selects a literal `scan`. If a scan reports `resultLimitReached`, increase `limit` up to 50 or narrow the scope. The upstream index uses its own matching rules.
 
 Local reads include titles, reachable blocks, native table and supported database display cells, Edgeless blocks and canvas text. They do not open files, follow links or search binary data. A filename or caption may match. Results include the document ID, excerpt, locator and AFFiNE link. Cell links open the containing block and include separate row and column IDs in the locator. Canvas results can include frame and element IDs. Use `read_doc` or `get_edgeless_canvas` for more detail.
 

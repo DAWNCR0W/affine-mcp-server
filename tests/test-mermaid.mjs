@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { MAX_MERMAID_SOURCE_LENGTH, MermaidParseError, parseMermaid } from '../dist/mermaid.js';
+
+test('the documented flowchart and mindmap import as connected diagrams', () => {
+  const guide = readFileSync(new URL('../docs/mermaid.md', import.meta.url), 'utf8');
+  const examples = Array.from(guide.matchAll(/```mermaid\s+([\s\S]*?)```/g), ([, source]) => parseMermaid(source));
+  assert.ok(examples.length >= 2);
+  for (const diagram of examples) {
+    assert.ok(diagram.nodes.length > 1);
+    assert.ok(diagram.edges.length >= diagram.nodes.length - 1);
+  }
+});
 
 function rejects(source, code, line) {
   assert.throws(() => parseMermaid(source), error => {

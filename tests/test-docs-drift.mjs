@@ -7,7 +7,20 @@ import {
   extractRelativeMarkdownTargets,
   extractRuntimeConfigVariables,
   validateDocumentation,
+  validateReadme,
 } from "../scripts/docs-drift-lib.mjs";
+
+const guide = () => "## HTTP mode\n\n## HTTP mode";
+assert.deepEqual(validateReadme([
+  "## First steps", "[Start](#first-steps) · [Guide](docs/guide.md#http-mode-1)",
+  "Use 1–20 documents. [Outside](https://example.test/guide.md#other)",
+  '```json', '{"query":"release plan"}', '```',
+].join("\n"), guide), []);
+assert.deepEqual(validateReadme("English\n`예시`\n日本語\nمثال\nПример", guide)
+  .map(error => error.split(":")[1]), ["2", "3", "4", "5"]);
+assert.match(validateReadme("[Old](docs/guide.md#renamed)", guide)[0], /missing heading/);
+assert.match(validateReadme("[Old](#renamed)", guide)[0], /missing heading/);
+assert.match(validateReadme('```json\n{"query":}\n```', guide)[0], /Invalid JSON/);
 
 const toolReference = [
   "| Tool | Purpose |",

@@ -141,9 +141,9 @@ trigger a broader search.
 
 | Need | What to use |
 | --- | --- |
-| Find a recent edit before reindexing | `search_workspace` with `mode: "local"`. It also matches Hangul across spacing differences such as `릴리스일정` and `릴리스 일정`. |
+| Find a recent edit before reindexing | Use `mode: "local"` to check current page text, including [multilingual text and spacing variations](docs/workspace-search.md#text-and-locations). |
 | Prefer exact matches, then related passages | `mode: "hybrid"` ranks locally. This search option works in an extended deployment without an official key. |
-| Limit the search to known pages | Supply 1–20 permitted `docIds`. They are required with a document allowlist. |
+| Limit the search to known pages | Supply 1–20 permitted `docIds`. This defaults to a literal scan. Set `mode: "local"` or `"hybrid"` explicitly for ranked matches. |
 | Require the server index | `mode: "indexed"` reports an unavailable index without falling back to document downloads. |
 | Use only the official MCP credential | `native_search` can check Markdown for supplied `docIds` when the provider is unavailable. Without IDs it cannot enumerate the workspace in this case. |
 
@@ -153,6 +153,9 @@ is present, repeat the same request in the same session with that value in
 `cursor`, even if there were no hits. Check `status`, `coverage` and `warnings`
 for skipped or truncated content. Local matching reads from AFFiNE and keeps
 its optional SQLite index in memory. It does not search file contents.
+
+If your server restricts access to specific documents, supply permitted
+`docIds` on every request, including continuations.
 
 [Search modes and limits](docs/workspace-search.md) · [Semantic search in selected pages](docs/semantic-search.md) · [Official search fallback](docs/native-mcp.md#search-without-a-provider)
 

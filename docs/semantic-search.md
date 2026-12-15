@@ -3,14 +3,16 @@
 Use `semantic_search` when you have a small set of AFFiNE documents and want relevant excerpts from their actual blocks, tables, database cells or canvas elements. Begin with `search_docs` or `search_workspace` to choose the documents.
 
 ```json
-{"workspaceId":"WORKSPACE","docIds":["PROJECT_PLAN","MEETING_NOTES"],"query":"배포 담당자와 자동화","limit":5}
+{"workspaceId":"WORKSPACE","docIds":["PROJECT_PLAN","MEETING_NOTES"],"query":"deployment owners and automation","limit":5}
 ```
 
 Pass 1–20 ordinary document IDs. You can filter the sources with `kinds` or omit it to search all supported types. Every call rereads the selected content and checks current AFFiNE document permissions. The response reports the model, excerpt scores, native source locators and AFFiNE links, together with coverage and truncation. Scores describe relative relevance within one call, so they are not probabilities or comparable across different scopes or models.
 
 ## Built-in local retrieval
 
-The default model is `corpus-lsa-v1`. It builds a temporary weighted term matrix from up to 512 passages, then uses latent semantic analysis to rank passages with related term usage. Hangul syllable bigrams help match inflected or suffixed forms such as `배포` and `배포를`. It works without a model download, external embedding service, or permanent index. The query and passages stay within the MCP process after the authorized AFFiNE reads. The process can reuse up to four fitted indexes for 60 seconds. It only reuses an index after retrieving and authorizing the same passages again. The response reports whether it reused an index.
+The default model is `corpus-lsa-v1`. It builds a temporary weighted term matrix from up to 512 passages, then uses latent semantic analysis to rank passages with related term usage. It keeps combining marks with their words, including vowel signs in Indic scripts. For text that often runs together, it also compares adjacent pairs of visible characters. This helps with Chinese and Japanese phrases, Korean particles and unspaced text in Thai, Lao, Khmer and Myanmar scripts.
+
+The local model works without a model download, external embedding service, or permanent index. The query and passages stay within the MCP process after the authorized AFFiNE reads. The process can reuse up to four fitted indexes for 60 seconds. It only reuses an index after retrieving and authorizing the same passages again. The response reports whether it reused an index.
 
 Use terms found in the documents. Corpus analysis can connect terms that occur together, but it has no pretrained language knowledge and cannot reliably match unfamiliar terminology or translations. A small, varied corpus can be difficult to rank. Try a more specific scope, literal `search_workspace`, or the optional local model below.
 

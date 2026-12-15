@@ -6,21 +6,21 @@
 {
   "provider": "google_sheets",
   "payload": {
-    "range": "업무!A1:C3",
+    "range": "Tasks!A1:C3",
     "majorDimension": "ROWS",
     "values": [
-      ["업무 ID", "업무명", "예상 시간"],
-      ["ticket-28", "검수 일정", 4],
-      ["ticket-29", "유지보수", 2]
+      ["Task ID", "Task name", "Estimated hours"],
+      ["ticket-28", "Schedule review", 4],
+      ["ticket-29", "Maintenance", 2]
     ]
   },
   "options": {
     "sourceId": "spreadsheet-id/sheet-id",
-    "keyField": "업무 ID",
+    "keyField": "Task ID",
     "keyColumn": "external-id",
     "mapping": {
-      "업무명": "title",
-      "예상 시간": "estimated-hours"
+      "Task name": "title",
+      "Estimated hours": "estimated-hours"
     }
   }
 }

@@ -1,4 +1,57 @@
 import path from "node:path";
+import MarkdownIt from "markdown-it";
+
+const markdown = new MarkdownIt({ html: true });
+
+// Only the English headings used by our guides are needed here. GitHub
+// suffixes repeated headings, e.g. the second "HTTP mode" is #http-mode-1.
+function headingIds(source) {
+  const ids = new Set();
+  const tokens = markdown.parse(source, {});
+  for (const [index, token] of tokens.entries()) {
+    if (token.type !== "heading_open") continue;
+    const heading = tokens[index + 1].children.map(child => child.content).join("");
+    const base = heading.toLowerCase().replace(/[^\p{L}\p{N}_ -]/gu, "").replaceAll(" ", "-");
+    let id = base;
+    for (let number = 1; ids.has(id); number++) id = base + "-" + number;
+    ids.add(id);
+  }
+  return ids;
+}
+
+export function validateReadme(source, readGuide) {
+  const errors = [];
+  for (const [index, line] of source.split(/\r?\n/).entries()) {
+    // Catch pasted examples as well as prose. Allow typographic punctuation.
+    if (/(?![A-Za-z])[\p{L}\p{M}]/u.test(line)) {
+      errors.push(`README.md:${index + 1}: Use English text and examples. Keep multilingual fixtures in tests.`);
+    }
+  }
+  const headings = new Map();
+  for (const token of markdown.parse(source, {})) {
+    if (token.type === "fence" && token.info.trim() === "json") {
+      try {
+        JSON.parse(token.content);
+      } catch {
+        errors.push(`README.md:${token.map[0] + 1}: Invalid JSON example.`);
+      }
+    }
+    for (const child of token.children ?? []) {
+      if (child.type !== "link_open") continue;
+      const href = child.attrGet("href");
+      const target = /^([^:#?]*\.md)?#(.+)$/i.exec(href);
+      if (!target) continue;
+      const [, file, fragment] = target;
+      if (!headings.has(file)) {
+        const content = file ? readGuide(file) : source;
+        if (content === undefined) continue; // The package path check reports missing files.
+        headings.set(file, headingIds(content));
+      }
+      if (!headings.get(file).has(fragment)) errors.push(`README.md links to a missing heading: ${href}.`);
+    }
+  }
+  return errors;
+}
 
 function sortedUnique(values) {
   return [...new Set(values)].sort((left, right) => left.localeCompare(right));
