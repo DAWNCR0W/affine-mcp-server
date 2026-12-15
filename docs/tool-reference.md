@@ -203,8 +203,13 @@ Reference-bearing cells use `{value, deltas}` with complete runs, and
 reference-bearing titles additionally retain `titleDeltas`. Other formatting
 does not add deltas to compact database output.
 
+Set `offset: 0` to [page through rows](database-sync.md#read-or-export-in-pages).
+Pages default to 200 rows and accept a `limit` from 1 to 10,000. Use `nextOffset`
+and `pageRevision` to continue. Without `offset` or `pageRevision`, reads
+return the original `rows` object with no extra metadata.
+
 Optional `where: [{column, op, value}]` filters are ANDed, then
-`sort: [{column, dir: "asc" | "desc"}]` is applied, then `limit`. Column lookup
+`sort: [{column, dir: "asc" | "desc"}]` is applied, then `offset` and `limit`. Column lookup
 uses the existing name/ID rules; filters and sorting can use columns omitted
 from `columns`. Unknown columns are errors. Filtering works with either full
 or compact output. Text comparisons are case-sensitive. `eq`/`ne` compare
@@ -717,7 +722,7 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `verify_doc_changes` | Compare current block hashes | Can also verify a whole-document revision |
 | `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
 | `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
-| `export_database_csv` | Export selected database columns | Returns CSV and row count |
+| `export_database_csv` | Export selected database columns | Use `offset: 0` and an optional `limit` for [pages of up to 200 rows](database-sync.md#read-or-export-in-pages). Each page includes the column ID header. |
 | `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
 | `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |

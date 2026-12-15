@@ -235,6 +235,22 @@ async function verifyDatabaseAutomation(workspaceId) {
   assert.equal(exported.rowCount, 3);
   assert.match(exported.csv, /"Follow-up, details"/);
   assert.match(exported.csv, /TASK-3/);
+  const first = await call('read_database_cells', { ...database, offset: 0, limit: 2 });
+  assert.equal(first.totalCount, 3);
+  assert.equal(first.nextOffset, 2);
+  const last = await call('read_database_cells', {
+    ...database, offset: first.nextOffset, limit: 2, pageRevision: first.pageRevision,
+  });
+  assert.equal(last.nextOffset, null);
+  assert.deepEqual([...first.rows, ...last.rows], afterImport);
+  const firstCsv = await call('export_database_csv', { ...database, offset: 0, limit: 2 });
+  const lastCsv = await call('export_database_csv', {
+    ...database, offset: firstCsv.nextOffset, limit: 2, pageRevision: firstCsv.pageRevision,
+  });
+  const header = firstCsv.csv.slice(0, firstCsv.csv.indexOf('\r\n') + 2);
+  assert.ok(lastCsv.csv.startsWith(header));
+  assert.equal(firstCsv.csv + lastCsv.csv.slice(header.length), exported.csv);
+  assert.equal(lastCsv.nextOffset, null);
   const exportPlan = await call('import_database_csv', { ...database, keyColumn, csv: exported.csv, spreadsheetEscaped: true });
   assert.deepEqual([exportPlan.created, exportPlan.updated, exportPlan.unchanged], [0, 0, 3]);
   const roundTrip = await call('import_database_csv', {

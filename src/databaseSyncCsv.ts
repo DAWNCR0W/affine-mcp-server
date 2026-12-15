@@ -53,7 +53,7 @@ export function unescapeDatabaseCsvText(value: string): string {
   return value;
 }
 
-export function formatDatabaseCsv(rows: unknown[][]): string {
+export function formatDatabaseCsv(rows: Iterable<unknown[]>): string {
   const records: string[] = [];
   let totalBytes = 0;
   for (const row of rows) {
