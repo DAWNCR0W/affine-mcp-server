@@ -210,6 +210,9 @@ async function verifyWorkspaceAudit(workspaceId) {
     type: 'paragraph',
     text: [{ insert: ' ', attributes: { reference: { type: 'LinkedPage', pageId: first.docId } } }],
   });
+  await read('append_block', {
+    workspaceId, docId: linking.docId, type: 'bookmark', url: 'affine://doc/' + second.docId,
+  });
   const docIds = [first.docId, second.docId, linking.docId];
   const before = await listDocIds(workspaceId);
   const result = await read('audit_workspace', { workspaceId, docIds });
@@ -222,6 +225,9 @@ async function verifyWorkspaceAudit(workspaceId) {
   assert.deepEqual(duplicate.docIds.slice().sort(), [first.docId, second.docId].sort());
   const incoming = result.incomingBacklinks.find(reference => reference.docId === first.docId);
   assert.ok(incoming?.sourceDocIds.includes(linking.docId), 'Audit must discover the native LinkedPage backlink');
+  const bookmarked = result.incomingBacklinks.find(reference => reference.docId === second.docId);
+  assert.deepEqual(bookmarked?.sourceDocIds, [linking.docId], 'A bookmark counts as an incoming link');
+  assert.ok(!result.orphanCandidates.some(candidate => candidate.docId === second.docId));
   assert.ok(Array.isArray(result.cleanupPlan));
   assert.deepEqual(await listDocIds(workspaceId), before, 'Audit must leave workspace documents intact');
   console.log('PASS scoped workspace audit detects duplicate native content and a LinkedPage backlink');

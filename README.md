@@ -167,7 +167,7 @@ If your server restricts access to specific documents, supply permitted
 | Read a large database | Start `read_database_cells` or `export_database_csv` with `offset: 0`. Follow [the next page](docs/database-sync.md#read-or-export-in-pages) with `nextOffset` and the original `pageRevision`. |
 | Maintain a database | [Preview upserts or CSV imports](docs/database-sync.md) by external key. Apply with `dryRun: false` and the preview revision. Use `spreadsheetEscaped: true` when reimporting this server's CSV exports. |
 | Plan on a canvas | [Convert Mermaid to native elements](docs/mermaid.md), [arrange existing elements](docs/diagrams.md) or build a mind map. |
-| Organize a workspace | [Audit duplicate pages and broken links](docs/workspace-audit.md), then review the candidates before changing tags, collections or page placement. |
+| Organize a workspace | [Audit duplicates and backlinks](docs/workspace-audit.md), including bookmarks and database link cells. Review the candidates before changing tags, collections or page placement. |
 | Migrate data | Use `prepare_external_import` on caller-supplied [documents](docs/integration-documents.md) or [rows](docs/integration-rows.md). Review warnings before writing. |
 | Recover content | [Snapshot a page](docs/snapshots.md) for a temporary revert, or [back up selected pages and blobs](docs/workspace-backup.md). Restore creates new pages and remaps links within the selection. |
 | Collaborate | [Read comments, check notifications and handle attachments](docs/tool-reference.md). |
