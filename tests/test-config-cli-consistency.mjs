@@ -35,22 +35,23 @@ function runNode(args, env, options = {}) {
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    child.stdin.end(input);
+    child.stdin.end(input || undefined);
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`Command timed out: node ${args.join(" ")}`));
+      reject(new Error(`CLI command '${args[1]}' timed out after ${timeoutMs} ms`));
     }, timeoutMs);
     child.once("error", (error) => {
       clearTimeout(timer);
       reject(error);
     });
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr });
+      if (signal) reject(new Error(`CLI command '${args[1]}' stopped by ${signal}`));
+      else resolve({ code, stdout, stderr });
     });
   });
 }
@@ -67,7 +68,7 @@ function parseCodexShellArguments(command) {
     child.stdout.on("data", (chunk) => stdout.push(Buffer.from(chunk)));
     child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
     child.once("error", reject);
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       if (code !== 0) {
         reject(new Error(`Generated Codex command failed POSIX shell parsing: ${stderr}`));
         return;
