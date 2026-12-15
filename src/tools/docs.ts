@@ -48,6 +48,7 @@ import { wholeGraphemeSlice } from "../util/unicode.js";
 import { ensureDocumentCreator, fetchCurrentUserId, readDocumentCreator } from "../util/docCreator.js";
 import {
   assertSyncWritable,
+  WS_ACK_TIMEOUT_MS,
   wsUrlFromGraphQLEndpoint,
   connectWorkspaceSocket,
   isTransientWorkspaceMetadataError,
@@ -5737,9 +5738,8 @@ export function registerDocTools(
     socket: WorkspaceSocket, workspaceId: string, ids: string[], allowUnavailable = false,
   ): Promise<Map<string, string | null>> {
     const titles = new Map<string, string | null>();
-    const ackTimeoutMs = Number(process.env.AFFINE_WS_ACK_TIMEOUT_MS);
     // A list page should keep its inventory even when upstream title reads stall.
-    const listBudget = ackTimeoutMs > 0 ? Math.min(ackTimeoutMs, 5_000) : 5_000;
+    const listBudget = Math.min(WS_ACK_TIMEOUT_MS, 5_000);
     const budgetMs = allowUnavailable ? listBudget : 15_000;
     const deadline = performance.now() + budgetMs;
     let timer: ReturnType<typeof setTimeout> | undefined;

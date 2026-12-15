@@ -262,11 +262,8 @@ async function testToolContract() {
         throw new Error("Unexpected GraphQL request in blob contract test.");
       },
     };
-    registerBlobTools(registry, gql, {
-      maxDecodedBytes: 16,
-      timeoutMs: 100,
-      maxResponseBytes: 128,
-    });
+    const uploadOptions = { maxDecodedBytes: 16, timeoutMs: 2_000, maxResponseBytes: 128 };
+    registerBlobTools(registry, gql, uploadOptions);
 
     const uploadBlob = registry.tools.get("upload_blob");
     const deleteBlob = registry.tools.get("delete_blob");
@@ -401,7 +398,9 @@ async function testToolContract() {
     }, "oversized response");
 
     gql.endpoint = `${uploadServer.baseUrl}/timeout`;
-    expectToolFailure(await uploadBlob({
+    const timeoutRegistry = new ToolRegistry();
+    registerBlobTools(timeoutRegistry, gql, { ...uploadOptions, timeoutMs: 100 });
+    expectToolFailure(await timeoutRegistry.tools.get("upload_blob")({
       workspaceId: "workspace-1",
       content: "ok",
     }), {
