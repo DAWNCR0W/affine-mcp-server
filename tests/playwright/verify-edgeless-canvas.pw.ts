@@ -44,9 +44,13 @@ const password = process.env.AFFINE_ADMIN_PASSWORD!;
 if (!password) throw new Error('AFFINE_ADMIN_PASSWORD env var required');
 
 async function openDocInEdgelessMode(page: Page) {
-  // The optional app banner can arrive after the editor shell.
-  const dismiss = page.getByRole('button', { name: 'Dismiss', exact: true }).first();
-  await page.addLocatorHandler(dismiss, button => button.click(), { times: 1 });
+  // AFFiNE slides the dismissed card offscreen and keeps its button mounted.
+  const appCard = page.locator('[data-testid="open-in-app-card"][data-hidden="false"]');
+  await page.addLocatorHandler(
+    appCard,
+    card => card.getByRole('button', { name: 'Dismiss', exact: true }).click(),
+    { times: 1 },
+  );
   await page.goto(state.docUrl, { waitUntil: 'domcontentloaded' });
 
   // The header can mount before the document. Wait for an editor before switching.
