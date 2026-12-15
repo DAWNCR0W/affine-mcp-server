@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve linked page IDs in database titles stored as legacy rich-text deltas.
 - Finish writing CLI output before exiting so large JSON snapshots reach pipes intact. Include `all` in the list of snippet targets when the target is missing.
 - Match normalized text in `find_blocks` while returning the original spelling. Avoid marking a complete index response as partial just because it fills the requested limit.
+- Keep incomplete GitHub labels and Notion relations out of sync inputs. Read GitHub GraphQL edges and preserve whitespace between Notion text runs.
 - Keep character clusters intact in search excerpts, document and patch previews, and imported titles. Estimate canvas label widths without counting joined emoji or decomposed letters multiple times.
 - Count bookmarks and live database links in workspace audits. Report targets beyond a partial scan separately from failed reads.
 

@@ -28,6 +28,24 @@
 
 Use destination column IDs for `mapping` when a display name is shared. A mapping entry names a supplied or supported source field and one destination column. Omitted mapping entries are omitted from the output. Without a mapping, the converter uses the provider’s standard display names or the source headers and property names. `keyColumn` defaults to `External ID`. It must be a text or other compatible key column as described in the sync guide.
 
+## Partial exports
+
+The converter can prepare one page of records at a time. A warning indicates
+when the source reports more records. A list inside a row needs different
+handling because an upsert replaces the stored list in that cell.
+
+- For GitHub GraphQL exports, include `nodes` or `edges { node }` for the records
+  and labels. Request `totalCount` and `pageInfo { hasNextPage hasPreviousPage }`
+  on both connections so the converter can detect missing pages. A response
+  with GraphQL errors stops conversion. See [GitHub pagination](https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api).
+- For Notion relations with `has_more: true`, collect all related page IDs
+  before syncing that property. See [Notion relation values](https://developers.notion.com/reference/page-property-values#relation).
+
+If a label name or related page ID is missing, or pagination indicates that
+the list is incomplete, the affected cell is omitted with a warning. Other
+mapped fields still update. A complete empty list clears the field. When no
+pagination metadata is present, the converter uses the supplied list as given.
+
 ## Provider exports
 
 | Provider | Input and stable key |

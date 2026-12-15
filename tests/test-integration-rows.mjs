@@ -22,6 +22,29 @@ const graphqlIssue = {
   data: { repository: { issues: { nodes: [{ ...issue, node_id: undefined, id: "I_example", labels: { nodes: issue.labels } }] } } },
 };
 assert.deepEqual(convertExternalRows("github_issues", graphqlIssue, issueOptions).rows, converted.rows);
+const edgeIssue = {
+  ...issue, labels: { edges: issue.labels.map(node => ({ node })), totalCount: issue.labels.length },
+};
+const edgeExport = { data: { repository: { issues: {
+  edges: [{ node: edgeIssue }], pageInfo: { hasNextPage: false, hasPreviousPage: true },
+} } } };
+assert.deepEqual(convertExternalRows("github_issues", edgeExport, issueOptions), converted);
+assert.throws(() => convertExternalRows("github_issues", { ...edgeExport, errors: [{ message: "partial" }] }),
+  /GitHub returned errors/);
+assert.throws(() => convertExternalRows("github_issues", { issues: { edges: [null] } }), /GitHub record 1/);
+for (const labels of [
+  { nodes: [{ name: "one" }], pageInfo: { hasPreviousPage: true } },
+  { edges: [{ node: { name: "one" } }], pageInfo: { hasNextPage: true } },
+  { nodes: [], totalCount: 5 }, { nodes: [null] }, { edges: [{ node: {} }] },
+]) {
+  const partial = convertExternalRows("github_issues", [{ ...issue, labels }], issueOptions);
+  assert.equal(Object.hasOwn(partial.rows[0], "tags"), false);
+  assert.equal(partial.rows[0].name, issue.title);
+  assert.match(partial.warnings[0], /incomplete labels.*record 1/);
+}
+assert.deepEqual(convertExternalRows("github_issues", [
+  { ...issue, labels: { nodes: [], totalCount: 0 } },
+], issueOptions).rows[0].tags, []);
 assert.deepEqual(convertExternalRows("github_issues", { structuredContent: [issue] }, issueOptions).rows, converted.rows);
 assert.deepEqual(convertExternalRows("github_issues", {
   content: [{ type: "text", text: JSON.stringify({ items: [issue] }) }],
@@ -122,6 +145,23 @@ assert.deepEqual(notionRows.rows[0], {
   Priority: "중요", 상태: "검토", Value: 0, Due: "2026-12-08", Complete: false, Tags: ["회의"], Formula: 5,
 });
 assert.equal(notionRows.warnings.length, 3);
+const relatedPage = (ids, hasMore = false) => ({
+  ...notion, properties: {
+    Name: { type: "title", title: ["Two", " ", "words"].map(content => ({ text: { content } })) },
+    Links: { type: "relation", relation: ids.map(id => ({ id })), has_more: hasMore },
+  },
+});
+const completeRelations = convertExternalRows("notion_database", [relatedPage(["one", "two"])]);
+assert.equal(completeRelations.rows[0].Name, "Two words");
+assert.deepEqual(completeRelations.rows[0].Links, ["one", "two"]);
+assert.deepEqual(convertExternalRows("notion_database", [relatedPage([])]).rows[0].Links, []);
+for (const page of [relatedPage(["one"], true), relatedPage(["one", null])]) {
+  const partial = convertExternalRows("notion_database", [page]);
+  assert.equal(Object.hasOwn(partial.rows[0], "Links"), false);
+  assert.match(partial.warnings[0], /incomplete Notion relation 'Links'/);
+  const titleOnly = convertExternalRows("notion_database", [page], { mapping: { Name: "title" } });
+  assert.deepEqual(titleOnly.warnings, []);
+}
 assert.throws(() => convertExternalRows("notion_database", [notion, { ...notion, id: notion.id.replace(/-/g, "") }]), /Duplicate external key/);
 assert.throws(() => convertExternalRows("notion_database", [{ ...notion, id: "No UUID" }]), /valid page UUID/);
 assert.throws(() => convertExternalRows("unsupported", []), /Unsupported external row provider/);
@@ -194,6 +234,27 @@ try {
     docId: databaseDocId, databaseBlockId, rowBlockIds: [save.rows[0].rowBlockId],
   });
   assert.equal(cleared.rows[0].cells.Notes.value, null);
+
+  // A partial selection must survive preparation, preview and the write
+  // without replacing existing multi-select labels with a subset.
+  async function syncLabels(title, labels, expectedChanges, expectedValues) {
+    const result = prepareExternalImport({
+      provider: "github_issues", payload: [{ ...issue, title, labels }],
+      options: { keyColumn: "external", mapping: { title: "title", labels: "tags" } },
+    });
+    const sync = { ...args, rows: result.rows };
+    const plan = await fixture.call(result.nextTool, sync);
+    assert.deepEqual(plan.rows[0].changedColumns, expectedChanges);
+    const saved = await fixture.call(result.nextTool, { ...sync, dryRun: false, expectedRevision: plan.revision });
+    const after = await fixture.call("read_database_cells", {
+      docId: databaseDocId, databaseBlockId, rowBlockIds: [saved.rows[0].rowBlockId],
+    });
+    assert.equal(after.rows[0].title, title);
+    assert.deepEqual(after.rows[0].cells.Tags.value, expectedValues);
+  }
+  await syncLabels("First", ["open", "closed"], ["external", "title", "tags"], ["open", "closed"]);
+  await syncLabels("Revised", { nodes: [{ name: "open" }], totalCount: 2 }, ["title"], ["open", "closed"]);
+  await syncLabels("Revised", { edges: [], totalCount: 0 }, ["tags"], []);
 } finally {
   await fixture.close();
 }
