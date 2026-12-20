@@ -3,7 +3,7 @@ import {
   selectMarkdown, displayCell, hasReferences, matchesDatabaseFilter, compareValue,
   type ReadOptions, type MarkdownReadOptions, type DatabaseWhere, type DatabaseSort,
 } from "../util/responseViews.js";
-import { applyReadableDocumentUpdate, captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
+import { applyReadableDocumentUpdate, DocumentSnapshotError, captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { isDeepStrictEqual } from "node:util";
 
 import { registerDiagramTools } from "./diagrams.js";
@@ -6739,10 +6739,11 @@ export function registerDocTools(
     docId: string,
     read: (source: {
       doc: Y.Doc | null;
-      registered: boolean;
+      registered: boolean | null;
       tagOptionsById: Map<string, WorkspaceTagOption>;
       workspaceTags?: string[];
     }) => T,
+    allowIncompleteRoot = false,
   ) {
     const { endpoint, cookie, bearer } = await getCookieAndEndpoint();
     const socket = await connectWorkspaceSocket(wsUrlFromGraphQLEndpoint(endpoint), cookie, bearer);
@@ -6751,10 +6752,24 @@ export function registerDocTools(
     try {
       await joinWorkspace(socket, workspaceId);
       const workspace = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing);
-      const page = workspacePageById(workspaceDoc, docId);
+      let rootError: DocumentSnapshotError | undefined;
+      try {
+        if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing);
+      } catch (error) {
+        if (!allowIncompleteRoot || docId === workspaceId ||
+            !(error instanceof DocumentSnapshotError) || error.reason !== "incomplete") {
+          throw error;
+        }
+        rootError = error;
+      }
       const snapshot = await loadDoc(socket, workspaceId, docId);
       if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing);
+      if (rootError) {
+        // Never consume partial metadata or infer a missing page from a failed root.
+        if (!snapshot.missing || !findBlockIdByFlavour(doc.getMap("blocks"), "affine:page")) throw rootError;
+        return await read({ doc, registered: null, tagOptionsById: new Map(), workspaceTags: [] });
+      }
+      const page = workspacePageById(workspaceDoc, docId);
       return await read({
         doc: snapshot.missing ? doc : null,
         registered: page !== null,
@@ -6794,7 +6809,7 @@ export function registerDocTools(
         });
       }
 
-      const revision = documentRevision(doc, registered);
+      const revision = registered === null ? null : documentRevision(doc, registered);
 
       const tags = resolveTagLabels(getDocumentTagValues(doc, workspaceTags), tagOptionsById);
       const blocks = doc.getMap("blocks") as Y.Map<any>;
@@ -6877,7 +6892,10 @@ export function registerDocTools(
       return text({
         docId: parsed.docId,
         title: title || null,
-        tags,
+        ...(registered === null ? {
+          workspaceMetadataAvailable: false,
+          warning: "Workspace metadata is incomplete. Tags and revision are unavailable. Do not use this response for edits.",
+        } : { tags }),
         exists: true,
         revision,
         blockCount: selectedBlocks.length,
@@ -6887,13 +6905,13 @@ export function registerDocTools(
         ...(requestedBlockIds !== undefined ? { missingBlockIds: [...requestedBlockIds] } : {}),
         ...(markdown !== undefined ? { markdown } : {}),
       });
-    });
+    }, process.env.AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT === "true");
   };
   server.registerTool(
     "read_doc",
     {
       title: "Read Document Content",
-      description: "Read document blocks and revision. Optional compact/outline views and block selection reduce response size; all reads include totalBlockCount. Other default fields are unchanged. Pass revision as expectedRevision on a document write to reject stale edits through a shared MCP server. Each block includes plain text and formatting-preserving deltas. Image and attachment blocks include sourceId and blobUri (affine://blob/<key>) to pass to get_blob with the same docId; attachments also include name, size and mimeType. Set includeMarkdown: true to also get rendered markdown, which can be lossy for unsupported inline attributes.",
+      description: "Read document blocks and revision. Optional compact/outline views and block selection reduce response size; all reads include totalBlockCount. When workspaceMetadataAvailable is false, tags are omitted and revision is null. Use that result for reading only. Pass a non-null revision as expectedRevision on a document write to reject stale edits through a shared MCP server. Each block includes plain text and formatting-preserving deltas. Image and attachment blocks include sourceId and blobUri (affine://blob/<key>) to pass to get_blob with the same docId; attachments also include name, size and mimeType. Set includeMarkdown: true to also get rendered markdown, which can be lossy for unsupported inline attributes.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,

@@ -303,6 +303,11 @@ minimal write receipts to keep large documents and edits manageable.
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
 
+If an incomplete workspace snapshot blocks `read_doc`, operators can enable
+[content-only reads](docs/tool-reference.md#incomplete-workspace-snapshots)
+with `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true`. These results omit tags and
+cannot supply a revision for editing.
+
 ## Documentation Map
 
 | Guide | Use it to |

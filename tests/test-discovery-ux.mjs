@@ -390,7 +390,7 @@ async function testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots() {
   }
 }
 
-async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
+async function testIncompleteSnapshotReadPolicy() {
   const docId = "source";
   const toParentDocId = "destination";
   const root = encodeWorkspaceRoot([{ id: docId, title: "Source" }, { id: toParentDocId, title: "Destination" }]);
@@ -409,7 +409,57 @@ async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
     Buffer.from(snapshot, "base64"), missingDependency,
   ])).toString("base64");
   const fixture = await createRealtimeFixture({ rootSnapshot: root });
+  const flag = "AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT";
+  const saved = process.env[flag];
   try {
+    const read = fixture.registry.tools.get("read_doc").handler;
+    fixture.setDocumentSnapshot(docId, fullPage);
+    const normal = parseResult(await read({ docId }));
+    assert.ok(normal.revision);
+    fixture.setRootSnapshot(incomplete(root));
+    delete process.env[flag];
+    await assert.rejects(read({ docId }), { code: "document_snapshot_unavailable" });
+
+    process.env[flag] = "true";
+    const partial = parseResult(await read({ docId, includeMarkdown: true }));
+    const { toolOutputSchemaFor } = await import("../dist/toolOutputSchemas.js");
+    toolOutputSchemaFor("read_doc").parse(partial);
+    assert.equal(partial.workspaceMetadataAvailable, false);
+    assert.equal(partial.revision, null);
+    assert.equal("tags" in partial, false);
+    assert.match(partial.warning, /metadata/);
+    assert.equal(partial.plainText, "Visible text");
+    assert.match(partial.markdown, /Visible text/);
+
+    const unavailable = { code: "document_snapshot_unavailable" };
+    await assert.rejects(read({ docId: "unknown" }), unavailable);
+    fixture.setDocumentSnapshot(docId, encodeDocBlocks([["note", { flavour: "affine:note" }]]));
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setDocumentSnapshot(docId, incomplete(fullPage));
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setDocumentSnapshot(docId, fullPage);
+    fixture.setDocumentLoadError(docId, { name: "FORBIDDEN", message: "Access denied" });
+    await assert.rejects(read({ docId }), /Access denied/);
+    fixture.setDocumentLoadError(docId, undefined);
+
+    // A delete set can depend on an unseen insertion even without pending structs.
+    const deleted = new Y.Doc();
+    deleted.getMap("fixture").set("key", true);
+    const beforeDelete = Y.encodeStateVector(deleted);
+    deleted.getMap("fixture").delete("key");
+    fixture.setRootSnapshot(Buffer.from(Y.encodeStateAsUpdate(deleted, beforeDelete)).toString("base64"));
+    deleted.destroy();
+    assert.equal(parseResult(await read({ docId })).workspaceMetadataAvailable, false);
+
+    fixture.setRootSnapshot("AQ==");
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setRootSnapshot(root);
+    fixture.setDocumentLoadError("workspace-ux", { name: "FORBIDDEN", message: "Access denied" });
+    await assert.rejects(read({ docId }), /Access denied/);
+    fixture.setDocumentLoadError("workspace-ux", undefined);
+    assert.deepEqual(parseResult(await read({ docId })), normal);
+
+    // All other tools must remain strict with the opt-in enabled.
     fixture.setDocumentSnapshot(toParentDocId, fullPage);
     for (const [rootSnapshot, pageSnapshot] of [[root, incomplete(fullPage)], [incomplete(root), fullPage]]) {
       fixture.setRootSnapshot(rootSnapshot);
@@ -430,6 +480,8 @@ async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
     }
     assert.equal(fixture.pushCount, 0);
   } finally {
+    if (saved === undefined) delete process.env[flag];
+    else process.env[flag] = saved;
     await fixture.close();
   }
 }
@@ -1989,7 +2041,7 @@ await testMarkdownReplacementRejectsRootReferences();
 await testAppendBlockOperationDispatchBoundary();
 await testUpdateDocTitleRejectsMissingDoc();
 await testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots();
-await testExportsTemplatesAndMovesRequireCompleteSnapshots();
+await testIncompleteSnapshotReadPolicy();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
 await testCustomPropertyRecordIdentity();
