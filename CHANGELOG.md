@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Allow operators to opt into `read_doc` content-only results when the workspace root has pending Yjs updates. Complete pages remain readable with a warning, no tags and a null revision.
 
+### Fixed
+- Identify the failed snapshot on document reads and block edits. Reject invalid snapshots before single and batch block edits can save content. Check legacy page registration before dispatch.
+
 ## [3.20.0] - 2026-12-15
 
 ### Added

@@ -306,7 +306,8 @@ minimal write receipts to keep large documents and edits manageable.
 If an incomplete workspace snapshot blocks `read_doc`, operators can enable
 [content-only reads](docs/tool-reference.md#incomplete-workspace-snapshots)
 with `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true`. These results omit tags and
-cannot supply a revision for editing.
+cannot supply a revision for editing. Block edits stop before saving if the
+workspace root or page snapshot fails validation.
 
 ## Documentation Map
 

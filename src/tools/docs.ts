@@ -6754,7 +6754,7 @@ export function registerDocTools(
       const workspace = await loadDoc(socket, workspaceId, workspaceId);
       let rootError: DocumentSnapshotError | undefined;
       try {
-        if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing);
+        if (workspace.missing) applyReadableDocumentUpdate(workspaceDoc, workspace.missing, "workspace root");
       } catch (error) {
         if (!allowIncompleteRoot || docId === workspaceId ||
             !(error instanceof DocumentSnapshotError) || error.reason !== "incomplete") {
@@ -6763,7 +6763,7 @@ export function registerDocTools(
         rootError = error;
       }
       const snapshot = await loadDoc(socket, workspaceId, docId);
-      if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing);
+      if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing, "page");
       if (rootError) {
         // Never consume partial metadata or infer a missing page from a failed root.
         if (!snapshot.missing || !findBlockIdByFlavour(doc.getMap("blocks"), "affine:page")) throw rootError;
@@ -12658,13 +12658,24 @@ export function registerDocTools(
     const workspaceDoc = new Y.Doc();
     try {
       await joinWorkspace(socket, workspaceId);
-      const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-      if (workspaceSnapshot.missing) {
-        Y.applyUpdate(workspaceDoc, Buffer.from(workspaceSnapshot.missing, "base64"));
+      // These edits calculate their own revision outside DocumentMutation.
+      // Validate both inputs before sending content that needs a root timestamp.
+      const needsRootTimestamp = !usesWorkspaceLifecycle(socket) && params.docId !== workspaceId;
+      let snapshot: Awaited<ReturnType<typeof loadDoc>>;
+      try {
+        const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
+        if (typeof workspaceSnapshot.missing === "string" && workspaceSnapshot.missing.length > 0) {
+          applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing, "workspace root");
+        } else if (needsRootTimestamp) {
+          throw new DocumentSnapshotError("missing", "workspace root");
+        }
+        snapshot = await loadDoc(socket, workspaceId, params.docId);
+        if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing, "page");
+      } catch (error) {
+        if (error instanceof DocumentSnapshotError) markWriteNotApplied(error);
+        throw error;
       }
       const registered = isDocumentRegistered(workspaceDoc, params.docId);
-      const snapshot = await loadDoc(socket, workspaceId, params.docId);
-      if (snapshot.missing) Y.applyUpdate(doc, Buffer.from(snapshot.missing, "base64"));
       if (params.expectedRevision !== undefined) {
         const currentRevision = snapshot.missing ? documentRevision(doc, registered) : null;
         if (currentRevision !== params.expectedRevision &&
@@ -12697,6 +12708,13 @@ export function registerDocTools(
         ? documentMutationRevision(doc, registered)
         : documentRevision(doc, registered);
       if (updated > 0) {
+        if (needsRootTimestamp && !registered) {
+          throw markWriteNotApplied(new ToolFailure(
+            "The page is missing from workspace metadata. No block changes were saved.",
+            "document_registration_unavailable",
+            "Check whether the page was deleted or is still syncing before editing it.",
+          ));
+        }
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(socket, workspaceId, params.docId, Buffer.from(delta).toString("base64"), {
           requireAcknowledgement: true,

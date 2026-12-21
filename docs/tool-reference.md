@@ -139,6 +139,14 @@ Standalone exports, `find_blocks`, revision lookups and writes retain their
 existing checks. Wait for synchronization to recover and read the page again
 before editing it or combining pages of results.
 
+If snapshot validation fails, `read_doc`, `update_block` and `update_blocks`
+identify the workspace root or page in the `document_snapshot_unavailable`
+error. Both edit tools reject malformed or incomplete snapshots before saving.
+On legacy connections they also reject an absent workspace root or missing
+page registration before sending an edit. Protocol 2 uses server-managed
+timestamps. A later `workspace_page_updated_date_failed` means the content was already
+saved. Read the page before taking further action and avoid repeating the edit.
+
 ### Response size controls
 
 These controls are optional. Omitted options preserve full responses, except

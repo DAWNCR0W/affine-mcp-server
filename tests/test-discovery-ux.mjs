@@ -418,7 +418,9 @@ async function testIncompleteSnapshotReadPolicy() {
     assert.ok(normal.revision);
     fixture.setRootSnapshot(incomplete(root));
     delete process.env[flag];
-    await assert.rejects(read({ docId }), { code: "document_snapshot_unavailable" });
+    await assert.rejects(read({ docId }), {
+      code: "document_snapshot_unavailable", message: /workspace root.*incomplete/, recoveryGuidance: /administrator/,
+    });
 
     process.env[flag] = "true";
     const partial = parseResult(await read({ docId, includeMarkdown: true }));
@@ -446,7 +448,7 @@ async function testIncompleteSnapshotReadPolicy() {
     assert.deepEqual(fixture.documentLoads.slice(beforeRootRead), ["workspace-ux"]);
     await assert.rejects(read({ docId: "unknown" }), unavailable);
     fixture.setDocumentSnapshot(docId, "AQ==");
-    await assert.rejects(read({ docId }), unavailable);
+    await assert.rejects(read({ docId }), { ...unavailable, message: /page.*malformed/ });
     fixture.setDocumentSnapshot(docId, encodeDocBlocks([["note", { flavour: "affine:note" }]]));
     await assert.rejects(read({ docId }), unavailable);
     fixture.setDocumentSnapshot(docId, incomplete(fullPage));
@@ -473,7 +475,45 @@ async function testIncompleteSnapshotReadPolicy() {
     fixture.setDocumentLoadError("workspace-ux", undefined);
     assert.deepEqual(parseResult(await read({ docId })), normal);
 
+    // A page used to be saved before updating the timestamp exposed a broken root.
+    const { isWriteNotApplied } = await import("../dist/util/writeOutcome.js");
+    const edit = { blockId: "body", text: "Do not save" };
+    for (const enabled of ["true", "false"]) {
+      process.env[flag] = enabled;
+      for (const [rootBytes, pageBytes, cause] of [
+        [undefined, fullPage, /workspace root.*missing/],
+        ["", fullPage, /workspace root.*missing/],
+        [incomplete(root), fullPage, /workspace root.*incomplete/],
+        ["AQ==", fullPage, /workspace root.*malformed/],
+        [root, incomplete(fullPage), /page.*incomplete/],
+        [root, "AQ==", /page.*malformed/],
+      ]) {
+        fixture.setRootSnapshot(rootBytes);
+        fixture.setDocumentSnapshot(docId, pageBytes);
+        for (const [tool, params] of [["update_block", edit], ["update_blocks", { updates: [edit] }]]) {
+          await assert.rejects(fixture.registry.tools.get(tool).handler({ docId, ...params }), error =>
+            error.code === unavailable.code && cause.test(error.message) && isWriteNotApplied(error), tool);
+        }
+        assert.equal(fixture.pushCount, 0);
+        assert.equal(fixture.rootSnapshot, rootBytes);
+        assert.equal(fixture.documentSnapshot(docId), pageBytes);
+      }
+    }
+
+    // A legacy page needs its registration for the timestamp update. Preserve
+    // stale-revision errors so a deleted page cannot be accidentally revived.
+    fixture.setRootSnapshot(emptyWorkspaceRoot());
+    fixture.setDocumentSnapshot(docId, fullPage);
+    const change = fixture.registry.tools.get("update_block").handler;
+    const stale = parseResult(await change({ docId, ...edit, expectedRevision: normal.revision }));
+    assert.equal(stale.code, "STALE_DOCUMENT_REVISION");
+    await assert.rejects(change({ docId, ...edit }), error =>
+      error.code === "document_registration_unavailable" && isWriteNotApplied(error));
+    assert.equal(fixture.pushCount, 0);
+    assert.equal(fixture.documentSnapshot(docId), fullPage);
+
     // All other tools must remain strict with the opt-in enabled.
+    process.env[flag] = "true";
     fixture.setDocumentSnapshot(toParentDocId, fullPage);
     for (const [rootSnapshot, pageSnapshot] of [[root, incomplete(fullPage)], [incomplete(root), fullPage]]) {
       fixture.setRootSnapshot(rootSnapshot);
