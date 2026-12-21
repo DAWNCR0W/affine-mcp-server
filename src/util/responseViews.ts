@@ -50,9 +50,12 @@ export type ReadOptions = {
   afterBlockId?: string;
   limit?: number;
 };
+export const TEXT_ALIGN_VALUES = ["left", "center", "right"] as const;
+export type TextAlign = typeof TEXT_ALIGN_VALUES[number];
 export type ReadBlock = {
   id: string; flavour: string | null; type: string | null; parentId: string | null;
   text: string | null; deltas: TextDelta[]; checked: boolean | null;
+  textAlign?: TextAlign;
   calloutIcon?: string | null; calloutColor?: string | null;
   sourceId?: string | null; blobUri?: string | null; name?: string | null;
 };
@@ -122,6 +125,7 @@ export function readBlockView(block: ReadBlock, view: ReadOptions["view"]) {
     text: view === "outline" && headingLevel(block) === null && block.text !== null
       ? wholeGraphemeSlice(block.text, 0, codePointPrefixEnd(block.text, 80)) : block.text,
     ...(typeof block.checked === "boolean" ? { checked: block.checked } : {}),
+    ...(block.textAlign !== undefined ? { textAlign: block.textAlign } : {}),
     ...(block.flavour === "affine:callout" ? { calloutIcon: block.calloutIcon, calloutColor: block.calloutColor } : {}),
     // Keep the get_blob handle in every view so a cheap read can still fetch files.
     ...(block.flavour === "affine:image" || block.flavour === "affine:attachment"

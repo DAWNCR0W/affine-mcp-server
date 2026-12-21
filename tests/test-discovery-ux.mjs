@@ -390,7 +390,7 @@ async function testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots() {
   }
 }
 
-async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
+async function testIncompleteSnapshotReadPolicy() {
   const docId = "source";
   const toParentDocId = "destination";
   const root = encodeWorkspaceRoot([{ id: docId, title: "Source" }, { id: toParentDocId, title: "Destination" }]);
@@ -409,13 +409,118 @@ async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
     Buffer.from(snapshot, "base64"), missingDependency,
   ])).toString("base64");
   const fixture = await createRealtimeFixture({ rootSnapshot: root });
+  const flag = "AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT";
+  const saved = process.env[flag];
   try {
+    const read = fixture.registry.tools.get("read_doc").handler;
+    fixture.setDocumentSnapshot(docId, fullPage);
+    const normal = parseResult(await read({ docId }));
+    assert.ok(normal.revision);
+    fixture.setRootSnapshot(incomplete(root));
+    delete process.env[flag];
+    await assert.rejects(read({ docId }), {
+      code: "document_snapshot_unavailable", message: /workspace root.*incomplete/, recoveryGuidance: /administrator/,
+    });
+
+    process.env[flag] = "true";
+    const partial = parseResult(await read({ docId, includeMarkdown: true }));
+    const { toolOutputSchemaFor } = await import("../dist/toolOutputSchemas.js");
+    toolOutputSchemaFor("read_doc").parse(partial);
+    assert.equal(partial.workspaceMetadataAvailable, false);
+    assert.equal(partial.revision, null);
+    assert.equal("tags" in partial, false);
+    assert.match(partial.warning, /metadata/);
+    assert.equal(partial.plainText, "Visible text");
+    assert.match(partial.markdown, /Visible text/);
+
+    const compact = parseResult(await read({ docId, view: "compact", blockIds: ["body", "missing"] }));
+    toolOutputSchemaFor("read_doc").parse(compact);
+    assert.deepEqual(compact.blocks.map(block => block.id), ["body"]);
+    assert.deepEqual(compact.missingBlockIds, ["missing"]);
+    assert.equal(compact.workspaceMetadataAvailable, false);
+    assert.equal(compact.revision, null);
+    assert.equal("tags" in compact, false);
+    assert.equal(compact.warning, partial.warning);
+
+    const unavailable = { code: "document_snapshot_unavailable" };
+    const beforeRootRead = fixture.documentLoads.length;
+    await assert.rejects(read({ docId: "workspace-ux" }), unavailable);
+    assert.deepEqual(fixture.documentLoads.slice(beforeRootRead), ["workspace-ux"]);
+    await assert.rejects(read({ docId: "unknown" }), unavailable);
+    fixture.setDocumentSnapshot(docId, "AQ==");
+    await assert.rejects(read({ docId }), { ...unavailable, message: /page.*malformed/ });
+    fixture.setDocumentSnapshot(docId, encodeDocBlocks([["note", { flavour: "affine:note" }]]));
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setDocumentSnapshot(docId, incomplete(fullPage));
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setDocumentSnapshot(docId, fullPage);
+    fixture.setDocumentLoadError(docId, { name: "FORBIDDEN", message: "Access denied" });
+    await assert.rejects(read({ docId }), /Access denied/);
+    fixture.setDocumentLoadError(docId, undefined);
+
+    // A delete set can depend on an unseen insertion even without pending structs.
+    const deleted = new Y.Doc();
+    deleted.getMap("fixture").set("key", true);
+    const beforeDelete = Y.encodeStateVector(deleted);
+    deleted.getMap("fixture").delete("key");
+    fixture.setRootSnapshot(Buffer.from(Y.encodeStateAsUpdate(deleted, beforeDelete)).toString("base64"));
+    deleted.destroy();
+    assert.equal(parseResult(await read({ docId })).workspaceMetadataAvailable, false);
+
+    fixture.setRootSnapshot("AQ==");
+    await assert.rejects(read({ docId }), unavailable);
+    fixture.setRootSnapshot(root);
+    fixture.setDocumentLoadError("workspace-ux", { name: "FORBIDDEN", message: "Access denied" });
+    await assert.rejects(read({ docId }), /Access denied/);
+    fixture.setDocumentLoadError("workspace-ux", undefined);
+    assert.deepEqual(parseResult(await read({ docId })), normal);
+
+    // A page used to be saved before updating the timestamp exposed a broken root.
+    const { isWriteNotApplied } = await import("../dist/util/writeOutcome.js");
+    const edit = { blockId: "body", text: "Do not save" };
+    for (const enabled of ["true", "false"]) {
+      process.env[flag] = enabled;
+      for (const [rootBytes, pageBytes, cause] of [
+        [undefined, fullPage, /workspace root.*missing/],
+        ["", fullPage, /workspace root.*missing/],
+        [incomplete(root), fullPage, /workspace root.*incomplete/],
+        ["AQ==", fullPage, /workspace root.*malformed/],
+        [root, incomplete(fullPage), /page.*incomplete/],
+        [root, "AQ==", /page.*malformed/],
+      ]) {
+        fixture.setRootSnapshot(rootBytes);
+        fixture.setDocumentSnapshot(docId, pageBytes);
+        for (const [tool, params] of [["update_block", edit], ["update_blocks", { updates: [edit] }]]) {
+          await assert.rejects(fixture.registry.tools.get(tool).handler({ docId, ...params }), error =>
+            error.code === unavailable.code && cause.test(error.message) && isWriteNotApplied(error), tool);
+        }
+        assert.equal(fixture.pushCount, 0);
+        assert.equal(fixture.rootSnapshot, rootBytes);
+        assert.equal(fixture.documentSnapshot(docId), pageBytes);
+      }
+    }
+
+    // A legacy page needs its registration for the timestamp update. Preserve
+    // stale-revision errors so a deleted page cannot be accidentally revived.
+    fixture.setRootSnapshot(emptyWorkspaceRoot());
+    fixture.setDocumentSnapshot(docId, fullPage);
+    const change = fixture.registry.tools.get("update_block").handler;
+    const stale = parseResult(await change({ docId, ...edit, expectedRevision: normal.revision }));
+    assert.equal(stale.code, "STALE_DOCUMENT_REVISION");
+    await assert.rejects(change({ docId, ...edit }), error =>
+      error.code === "document_registration_unavailable" && isWriteNotApplied(error));
+    assert.equal(fixture.pushCount, 0);
+    assert.equal(fixture.documentSnapshot(docId), fullPage);
+
+    // All other tools must remain strict with the opt-in enabled.
+    process.env[flag] = "true";
     fixture.setDocumentSnapshot(toParentDocId, fullPage);
     for (const [rootSnapshot, pageSnapshot] of [[root, incomplete(fullPage)], [incomplete(root), fullPage]]) {
       fixture.setRootSnapshot(rootSnapshot);
       fixture.setDocumentSnapshot(docId, pageSnapshot);
       for (const [tool, params] of [
         ["get_doc_revision", { docId }],
+        ["find_blocks", { docId, query: "Visible" }],
         ["export_doc_markdown", { docId }],
         ["export_with_fidelity_report", { docId }],
         ["analyze_doc_fidelity", { docId }],
@@ -430,6 +535,8 @@ async function testExportsTemplatesAndMovesRequireCompleteSnapshots() {
     }
     assert.equal(fixture.pushCount, 0);
   } finally {
+    if (saved === undefined) delete process.env[flag];
+    else process.env[flag] = saved;
     await fixture.close();
   }
 }
@@ -1989,7 +2096,7 @@ await testMarkdownReplacementRejectsRootReferences();
 await testAppendBlockOperationDispatchBoundary();
 await testUpdateDocTitleRejectsMissingDoc();
 await testUpdateDocTitleRejectsIncompleteOrAmbiguousSnapshots();
-await testExportsTemplatesAndMovesRequireCompleteSnapshots();
+await testIncompleteSnapshotReadPolicy();
 await testDocPropertyToolsRejectMissingDoc();
 await testCheckboxPropertyRejectsUnrecognizedValues();
 await testCustomPropertyRecordIdentity();

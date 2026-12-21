@@ -331,7 +331,7 @@ export async function openUploadFile(
   maxDecodedBytes: number = DEFAULT_MAX_DECODED_BYTES,
 ): Promise<{ handle: FileHandle; resolvedPath: string; size: number }> {
   if (fileRoots.length === 0) {
-    throw new Error("filePath uploads are disabled. Set AFFINE_BLOB_UPLOAD_FILE_ROOTS to the directories the server may read from.");
+    throw new Error("filePath uploads are disabled. Set AFFINE_BLOB_UPLOAD_FILE_ROOTS on the MCP server to the allowed directories, then restart it.");
   }
   if (!path.isAbsolute(filePath)) {
     throw new Error("filePath must be an absolute path.");

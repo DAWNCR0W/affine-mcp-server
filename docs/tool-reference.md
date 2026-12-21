@@ -105,8 +105,8 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `list_children` | List direct child docs linked from a document | |
 
 Pass `blockIds` to `read_doc` to return up to 200 distinct blocks in document
-order. It reports `missingBlockIds` in request order and still returns the
-document-wide revision. `blockCount` and `plainText` cover the returned blocks.
+order. It reports `missingBlockIds` in request order and returns the
+document-wide revision when available. `blockCount` and `plainText` cover the returned blocks.
 Parent and child IDs can refer to unselected blocks. The title is included
 when the page block is selected. Targeted reads cannot render Markdown.
 Both targeted reads and revision lookup reduce the MCP response size and
@@ -116,12 +116,36 @@ still load the document snapshot from AFFiNE.
 `query` matches a case-insensitive substring after Unicode NFKC normalization.
 Snippets retain the source spelling, including full-width characters and
 decomposed accents. Read the original block before editing it. `type` accepts a stored value
-such as `h2` or `bulleted`, or an editable kind such as `heading` or `list`.
+such as `h2` or `bulleted`, or a block kind such as `heading`, `list`, `image` or `table`.
 `headingText` matches the full heading text ignoring case and scopes the results
 to the heading and subsequent blocks up to the next heading of equal or higher
 rank. `linkedPageId` matches inline LinkedPage references and linked or synced
 document blocks. The default limit is 20 (range 1–200). A missing document
 returns an empty list and `revision: null`.
+
+### Incomplete workspace snapshots
+
+By default, `read_doc` rejects incomplete Yjs snapshots. Set the server environment
+variable `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true` to allow a content-only read
+when the workspace root decodes but has pending Yjs updates. The requested page
+must still load independently, pass snapshot validation and contain an
+`affine:page` block. Invalid bytes, permission errors and connection failures
+still fail the read.
+
+A content-only result includes `workspaceMetadataAvailable: false`, a `warning`
+and `revision: null`. It omits `tags`, including on targeted and compact reads.
+Use `includeMarkdown: true` on a full-page read if you need Markdown.
+Standalone exports, `find_blocks`, revision lookups and writes retain their
+existing checks. Wait for synchronization to recover and read the page again
+before editing it or combining pages of results.
+
+If snapshot validation fails, `read_doc`, `update_block` and `update_blocks`
+identify the workspace root or page in the `document_snapshot_unavailable`
+error. Both edit tools reject malformed or incomplete snapshots before saving.
+On legacy connections they also reject an absent workspace root or missing
+page registration before sending an edit. Protocol 2 uses server-managed
+timestamps. A later `workspace_page_updated_date_failed` means the content was already
+saved. Read the page before taking further action and avoid repeating the edit.
 
 ### Response size controls
 
@@ -129,7 +153,7 @@ These controls are optional. Omitted options preserve full responses, except
 that **every `read_doc` response now includes `totalBlockCount`**. This additive
 field counts all stored blocks, including page/note/surface wrappers and orphan
 blocks; a missing document returns zero and `revision: null`. `blockCount`
-counts returned blocks and `revision` always describes the whole document.
+counts returned blocks and a non-null `revision` describes the whole document.
 Capability discovery also advertises the added features. No tool is added or
 renamed, and `server.capabilityVersion` remains 1.
 
@@ -355,7 +379,7 @@ imported as an inline equation in that block.
 | `get_doc_icon` | Read a document's current sidebar icon | |
 | `append_block` | Append canonical block types with validation and placement control | Inline-rich-text block content accepts a plain string or formatting-preserving delta array. Also supports media, embeds, database, and edgeless blocks. `frame`/`edgeless_text`/`note`/`image` accept `x`/`y`/`width`/`height`; for `image` they set `prop:xywh` plus `prop:width`/`prop:height`, attach the block to the `affine:surface` block (edgeless, not inside a note), and make it a valid connector endpoint. When only a position is supplied, the omitted dimensions default to 100 so bounds and rendered size agree; surface-parented images that omit geometry reuse their stored `prop:width`/`prop:height` and default only a missing dimension to 100 (note images keep `[0,0,0,0]`). An explicit `placement` (a note `parentId` or a note sibling) overrides the automatic surface attachment: the image keeps its geometry but stays in the document flow and is not listed by `get_edgeless_canvas`. `note` with `text` auto-creates a child paragraph. `code` accepts `language`, `caption`, and an optional `preview` boolean, for example to open an `html` block in Preview. Bookmarks allow canonical web, mail, telephone, `affine://blob/<key>`, and `affine://doc/<id>` URLs; iframes require HTTP(S); provider embeds require HTTPS URLs on official hosts. URL validation does not make an outbound server fetch. Image and attachment `sourceId` values are exact opaque keys returned by `upload_blob`, including keys containing spaces or path separators. |
 | `edit_block_text` | Replace unique text spans in a paragraph, heading, quote, list, or code block | Applies 1–200 ordered edits and returns `{ updated, blockId, revision }`. Identical plain-text replacements return `updated: false` without a write. |
-| `update_block` | Partially update an existing text block without changing its id | `text` accepts a plain string or formatting-preserving delta array. Also supports todo checked state, list style, code block `language` and `preview` state, and same-flavour paragraph/heading/quote conversions. Cross-flavour conversions are rejected because AFFiNE replaces the block id. |
+| `update_block` | Edit a block in place, including [alignment](#block-alignment) | `text` accepts a plain string or formatting-preserving delta array. Also supports todo checked state, list style, code block `language` and `preview` state, and same-flavour paragraph/heading/quote conversions. Cross-flavour conversions are rejected because AFFiNE replaces the block id. |
 | `update_blocks` | Edit 1–200 existing blocks in one document | Pass `updates` with a distinct `blockId` in each edit. For a single edit, move the block ID and editable fields from `update_block` into `updates[0]`. Keep `expectedRevision` and `return` on the call. Full and after responses return the number of changed blocks, per-block receipts in `results`, and `revision`. Minimal responses return all requested `blockIds` in input order, including no-op edits. |
 | `add_table_rows` | Add rows to an existing native AFFiNE table | Supply a nonempty `rows` array of rich-text cells matching the column count, or omit `rows` to add one empty row. Omit `index` to append, or insert at a zero-based position from 1 through the current row count. Preserves the header, existing cells, and column widths. Returns the resulting document `revision`. |
 | `update_table_cell` | Replace one cell in an existing AFFiNE table | Uses zero-based row/column coordinates, preserves arbitrary inline attributes, and keeps the first row bold. Plain-text updates preserve existing cell formatting when the text is unchanged. Returns the resulting document `revision`. |
@@ -368,6 +392,38 @@ imported as an inline equation in that block.
 | `append_semantic_section` | Append a semantic section to an existing page by heading title | High-level authoring helper |
 | `append_markdown` | Append Markdown content to an existing document | |
 | `replace_doc_with_markdown` | Replace the main note content with Markdown | Destructive. Requires `full` or `compact` with the `destructive` group enabled. Applies the replacement as an all-or-nothing local batch. Empty output requires `allowEmpty: true`. |
+
+### Block alignment
+
+Pass `textAlign` as `left`, `center` or `right` to `append_block`, `update_block`
+or an entry in `update_blocks`. Images and native tables accept alignment
+alone in the update tools. Paragraphs, headings, quotes and list items can
+also change text or formatting in the same edit. Align the children of a note
+individually. A table's alignment positions the whole table.
+
+To insert a small image after a heading, pass the blob key from `upload_blob`
+and keep the image in page flow with explicit placement.
+
+```json
+{
+  "docId": "project-notes",
+  "type": "image",
+  "sourceId": "uploaded-image-key",
+  "width": 160,
+  "height": 160,
+  "placement": { "afterBlockId": "heading-id" },
+  "textAlign": "left"
+}
+```
+
+To change the alignment later, call `update_block` with
+`{"docId":"project-notes","blockId":"image-id","textAlign":"right"}`.
+Omitting the field preserves existing alignment or leaves the creation default
+to AFFiNE. All `read_doc` views, `find_blocks` and edit snapshots include
+`textAlign` when a supported value is stored. An unset image normally appears
+centered. Alignment does not change canvas coordinates, size or placement.
+
+### Native table editing
 
 For native tables, `append_block` accepts up to 1,000 rows, 100 columns,
 and 5,000 cells per creation request. The cell count bounds the generated

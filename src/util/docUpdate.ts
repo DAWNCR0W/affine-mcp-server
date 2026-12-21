@@ -8,22 +8,39 @@ export type DocUpdateCapture = {
   dispose(): void;
 };
 
+function hasPendingUpdates(doc: Y.Doc): boolean {
+  return !!(doc.store.pendingStructs || doc.store.pendingDs);
+}
+
 // A state-vector delta applied without its base may still expose part of the
 // document. Using that partial view for a write can overwrite unseen content.
 function requireCompleteSnapshot(doc: Y.Doc): void {
-  if (doc.store.pendingStructs || doc.store.pendingDs) {
+  if (hasPendingUpdates(doc)) {
     throw new Error("Cannot edit an incomplete Yjs snapshot. Reload the full document before editing.");
   }
 }
 
-export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string): void {
+type SnapshotSource = "workspace root" | "page";
+
+export class DocumentSnapshotError extends ToolFailure {
+  constructor(readonly reason: "malformed" | "incomplete" | "missing", source?: SnapshotSource) {
+    super(
+      source ? `The ${source} Yjs snapshot is ${reason}.` : "AFFiNE returned a malformed or incomplete Yjs snapshot.",
+      "document_snapshot_unavailable",
+      source
+        ? `Wait for synchronization and read the page again before editing. If this persists, ask the workspace administrator to check ${source} synchronization.`
+        : "Wait for synchronization, then read the document again before acting on its contents.",
+    );
+  }
+}
+
+export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string, source?: SnapshotSource): void {
   try {
     Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
-    requireCompleteSnapshot(doc);
   } catch {
-    throw new ToolFailure("AFFiNE returned a malformed or incomplete Yjs snapshot.", "document_snapshot_unavailable",
-      "Wait for synchronization, then read the document again before acting on its contents.");
+    throw new DocumentSnapshotError("malformed", source);
   }
+  if (hasPendingUpdates(doc)) throw new DocumentSnapshotError("incomplete", source);
 }
 
 /**

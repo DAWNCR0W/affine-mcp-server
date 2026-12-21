@@ -8,7 +8,7 @@ Find text in pages, database cells and Edgeless canvases. Preview a Markdown
 patch, sync rows by external key or turn a diagram into editable shapes.
 Connect to AFFiNE Cloud or a self-hosted instance.
 
-[![Release version](https://img.shields.io/badge/version-3.20.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.21.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -21,8 +21,8 @@ Connect to AFFiNE Cloud or a self-hosted instance.
 Use Node.js **24** for the local CLI (minimum **20.18.1**) and a server-backed
 AFFiNE workspace. Browser-local workspaces are inaccessible to this server.
 
-> **Upgrading from 3.19.0?** See the [3.20.0 release notes](RELEASE_NOTES.md#version-3200-2026-12-15)
-> for database pagination, table backups and import changes.
+> **Upgrading from 3.20.0?** See the [3.21.0 release notes](RELEASE_NOTES.md#version-3210-2026-12-21)
+> for image alignment, content-only reads and safer block edits.
 
 ### 1. Install and sign in
 
@@ -222,7 +222,7 @@ docker run -d \
   -e AFFINE_EMAIL -e AFFINE_PASSWORD \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN \
-  ghcr.io/dawncr0w/affine-mcp-server:3.20.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.21.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
@@ -299,9 +299,16 @@ minimal write receipts to keep large documents and edits manageable.
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
 | Continue a long page | Pass the last returned content block ID as `afterBlockId` with a `limit`. Compare revisions before combining pages. |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
+| Align an image on a page | `update_block` with `{"docId":"project-notes","blockId":"image-id","textAlign":"left"}`. [Block alignment](docs/tool-reference.md#block-alignment) |
 | Attach a file to a database row | `upload_blob`, then `append_block` with `type: "attachment"` in the database document. Pass the same `sourceId` and file name to the cell. [Attachment workflow](docs/tool-reference.md#database-blocks) |
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)
+
+If an incomplete workspace snapshot blocks `read_doc`, operators can enable
+[content-only reads](docs/tool-reference.md#incomplete-workspace-snapshots)
+with `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true`. These results omit tags and
+cannot supply a revision for editing. Block edits stop before saving if the
+workspace root or page snapshot fails validation.
 
 ## Documentation Map
 

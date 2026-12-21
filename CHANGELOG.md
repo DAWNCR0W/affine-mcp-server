@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0] - 2026-12-21
+
+### Added
+- Set and read native alignment on images, paragraphs, headings, quotes, lists and tables. Single and batch edits preserve the block ID and existing content.
+- Allow operators to opt into `read_doc` content-only results when the workspace root has pending Yjs updates. Complete pages remain readable with a warning, no tags and a null revision.
+
+### Changed
+- Name the server-side `AFFINE_BLOB_UPLOAD_FILE_ROOTS` setting when file uploads are disabled.
+- Update the lockfile to `markdown-it` 14.3.4 and `linkify-it` 5.0.4. Refresh Playwright, tsx and the Node.js types used during development.
+
+### Fixed
+- Identify the failed snapshot on document reads and block edits. Reject invalid snapshots before single and batch block edits can save content. Check legacy page registration before dispatch.
+
 ## [3.20.0] - 2026-12-15
 
 ### Added
@@ -1272,4 +1285,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.18.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.18.0
 [3.19.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.19.0
 [3.20.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.20.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.20.0...HEAD
+[3.21.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.21.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.21.0...HEAD

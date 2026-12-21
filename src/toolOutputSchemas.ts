@@ -2,7 +2,7 @@ import { z, type ZodType } from "zod/v4";
 
 import { OPERATION_STATES, OPERATION_TOOLS } from "./operations.js";
 import { type ToolName } from "./toolSurface.js";
-import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
+import { minimalWriteResponseIdField, TEXT_ALIGN_VALUES, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
 type FieldKind =
   | "string"
@@ -165,7 +165,7 @@ const OUTPUT_SPECS = {
   read_database_cells: spec({ rows: "unknownArray" }),
   read_database_columns: spec({ databaseBlockId: "string", title: "nullableString", rowCount: "number", columnCount: "number", titleColumnId: "nullableString", columns: "unknownArray", views: "unknownArray" }),
   get_doc_revision: spec({ docId: "string", revision: "nullableString" }, false, ["docId", "revision"]),
-  read_doc: { ...spec({ docId: "string", title: "nullableString", tags: "stringArray", exists: "boolean", revision: "nullableString", blockCount: "number", blocks: "unknownArray", plainText: "string", markdown: "string" }, true, ["docId", "exists", "revision"]), optionalFields: { missingBlockIds: "stringArray" } },
+  read_doc: { ...spec({ docId: "string", title: "nullableString", tags: "stringArray", exists: "boolean", revision: "nullableString", blockCount: "number", blocks: "unknownArray", plainText: "string", markdown: "string" }, true, ["docId", "exists", "revision"]), optionalFields: { missingBlockIds: "stringArray", workspaceMetadataAvailable: "boolean", warning: "string" } },
   remove_doc_from_collection: spec({ id: "string", name: "string", rules: "object", allowList: "stringArray" }),
   remove_tag_from_doc: spec({ workspaceId: "string", docId: "string", tag: "string", removed: "boolean", tags: "stringArray", docMetaSynced: "boolean", warning: "nullableString" }),
   rename_folder: spec({ id: "string", name: "string" }),
@@ -228,6 +228,7 @@ function fieldSchema(kind: FieldKind): ZodType {
       type: z.string().nullable(),
       parentId: z.string().nullable(),
       snippet: z.string().max(160),
+      textAlign: z.enum(TEXT_ALIGN_VALUES).optional(),
     }).strict());
     case "blockUpdateResultArray": return z.array(z.object({
       blockId: z.string(),

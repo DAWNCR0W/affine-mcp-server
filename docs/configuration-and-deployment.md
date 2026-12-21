@@ -225,6 +225,7 @@ These controls are environment-only and are not read from the saved config file.
 
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
+| `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT` | No | `false` | Set to `true` to allow [content-only reads](tool-reference.md#incomplete-workspace-snapshots) of complete pages when the workspace root has pending Yjs updates. |
 | `AFFINE_WS_JOIN_MODE` | No | `auto` | Environment-only `auto`, `legacy`, or `batch`. Auto uses batch for `0.27.5-beta.3` and later beta releases, stable `0.27.5+`, and date-form canaries from `2026.11.25` onward. Older `0.27.5` prereleases fail with `sync_version_unsupported`. Date-form canaries before `2026.9.8` use legacy; intermediate dates and missing, invalid, or unreachable metadata fall back to legacy with an override hint on timeout. Force batch only for a known beta.3-compatible server when a proxy hides `/info`. |
 | `AFFINE_WS_PROTOCOL_VERSION` | No | `1` | Environment-only batch sync protocol `1` or `2`. Protocol 1 matches the 0.27.5-beta.3 web client and requires an inactive workspace lifecycle. Protocol 2 requires lifecycle activation. It defaults to read-only. See [verified lifecycle writes](protocol2.md) for explicit opt-in and version requirements. No migration is activated automatically. |
 | `AFFINE_WS_CLIENT_VERSION` | No | `AFFINE_CLIENT_VERSION` (else batch `0.27.5`, legacy `0.26.0`) | Environment-only AFFiNE web-client version sent on join. This overrides `AFFINE_CLIENT_VERSION`; batch servers require `>=0.27.5-0`. Raising the version alone does not change the join mode. |
@@ -262,7 +263,7 @@ Important note for AFFiNE Cloud:
 Prebuilt images are published to GHCR:
 
 - `ghcr.io/dawncr0w/affine-mcp-server:latest`
-- `ghcr.io/dawncr0w/affine-mcp-server:3.20.0`
+- `ghcr.io/dawncr0w/affine-mcp-server:3.21.0`
 
 Example:
 
@@ -275,7 +276,7 @@ docker run -d \
   -e AFFINE_PASSWORD=your-password \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN=your-strong-secret \
-  ghcr.io/dawncr0w/affine-mcp-server:3.20.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.21.0
 ```
 
 Health endpoints:
