@@ -268,6 +268,13 @@ and
 
 ## Image blocks: page vs canvas
 
+BlockSuite's [image model](https://github.com/toeverything/AFFiNE/blob/v0.27.4/blocksuite/affine/model/src/blocks/image/image-model.ts)
+stores optional `prop:textAlign`. Its [page renderer](https://github.com/toeverything/AFFiNE/blob/v0.27.4/blocksuite/affine/blocks/image/src/image-block.ts)
+positions the image within the page. Changing alignment preserves `prop:xywh`,
+both dimensions, the blob key and the parent. When supplying dimensions, use
+[explicit page placement](tool-reference.md#block-alignment) to keep the image
+in the note. Use `update_edgeless_block` to position a canvas image.
+
 AFFiNE stores an image's rendered size in `prop:width`/`prop:height` and its
 canvas placement in `prop:xywh`. The two are not interchangeable:
 

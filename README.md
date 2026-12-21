@@ -299,6 +299,7 @@ minimal write receipts to keep large documents and edits manageable.
 | Read that section in outline form | `read_doc` with `{"docId":"project-notes","view":"outline","section":"heading-block-id"}` |
 | Continue a long page | Pass the last returned content block ID as `afterBlockId` with a `limit`. Compare revisions before combining pages. |
 | Write several rows together | `update_database_rows` with one `rows` array for all intended edits |
+| Align an image on a page | `update_block` with `{"docId":"project-notes","blockId":"image-id","textAlign":"left"}`. [Block alignment](docs/tool-reference.md#block-alignment) |
 | Attach a file to a database row | `upload_blob`, then `append_block` with `type: "attachment"` in the database document. Pass the same `sourceId` and file name to the cell. [Attachment workflow](docs/tool-reference.md#database-blocks) |
 
 [Response size controls and revision checks](docs/tool-reference.md#response-size-controls)

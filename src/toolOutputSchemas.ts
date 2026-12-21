@@ -2,7 +2,7 @@ import { z, type ZodType } from "zod/v4";
 
 import { OPERATION_STATES, OPERATION_TOOLS } from "./operations.js";
 import { type ToolName } from "./toolSurface.js";
-import { minimalWriteResponseIdField, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
+import { minimalWriteResponseIdField, TEXT_ALIGN_VALUES, WRITE_RESPONSE_TOOLS } from "./util/responseViews.js";
 
 type FieldKind =
   | "string"
@@ -228,6 +228,7 @@ function fieldSchema(kind: FieldKind): ZodType {
       type: z.string().nullable(),
       parentId: z.string().nullable(),
       snippet: z.string().max(160),
+      textAlign: z.enum(TEXT_ALIGN_VALUES).optional(),
     }).strict());
     case "blockUpdateResultArray": return z.array(z.object({
       blockId: z.string(),

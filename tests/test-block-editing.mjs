@@ -1064,28 +1064,49 @@ async function main() {
     expectEqual(markdown.markdown.includes('[GitLab](https://gitlab.com)'), true, 'export_doc_markdown link');
     expectEqual(markdown.markdown.includes('\\|'), true, 'export_doc_markdown escaped table pipe');
 
-    const calloutDocument = { workspaceId: state.workspaceId, docId: state.docId };
+    const page = { workspaceId: state.workspaceId, docId: state.docId };
     const callout = await call('append_block', {
-      ...calloutDocument, type: 'callout', text: 'Original callout body', calloutIcon: '🧪', calloutColor: 'blue',
+      ...page, type: 'callout', text: 'Original callout body', calloutIcon: '🧪', calloutColor: 'blue',
     });
-    const calloutBefore = await call('read_doc', { ...calloutDocument, blockIds: [callout.blockId] });
+    const calloutBefore = await call('read_doc', { ...page, blockIds: [callout.blockId] });
     expectEqual(calloutBefore.blocks[0]?.calloutIcon, '🧪', 'callout initial emoji');
     expectEqual(calloutBefore.blocks[0]?.calloutColor, 'blue', 'callout initial background');
     const calloutBodyId = calloutBefore.blocks[0]?.childIds[0];
     expectTruthy(calloutBodyId, 'callout child paragraph id');
     const updatedCallout = await call('update_block', {
-      ...calloutDocument, blockId: callout.blockId, expectedRevision: calloutBefore.revision,
+      ...page, blockId: callout.blockId, expectedRevision: calloutBefore.revision,
       text: 'Updated callout body', calloutColor: 'teal',
     });
     expectEqual(updatedCallout.previous?.text, 'Original callout body', 'callout previous body');
     expectEqual(updatedCallout.block?.text, 'Updated callout body', 'callout updated body');
     const calloutAfter = await call('read_doc', {
-      ...calloutDocument, blockIds: [callout.blockId, calloutBodyId], view: 'compact',
+      ...page, blockIds: [callout.blockId, calloutBodyId], view: 'compact',
     });
     expectEqual(calloutAfter.revision, updatedCallout.revision, 'callout persisted revision');
     expectEqual(calloutAfter.blocks[0]?.calloutIcon, '🧪', 'callout preserves omitted emoji');
     expectEqual(calloutAfter.blocks[0]?.calloutColor, 'teal', 'callout persisted background');
     expectEqual(calloutAfter.blocks[1]?.text, 'Updated callout body', 'callout persisted child text');
+
+    // Size and explicit page placement reproduce the image workflow in #590.
+    const uploaded = await call('upload_blob', {
+      workspaceId: state.workspaceId, filename: `alignment-${state.docId}.png`, contentType: 'image/png',
+      encoding: 'base64', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    });
+    const image = await call('append_block', {
+      ...page, type: 'image', sourceId: uploaded.key, width: 160, height: 160,
+      placement: { afterBlockId: callout.blockId }, textAlign: 'right',
+    });
+    state.alignedImageId = image.blockId;
+    const aligned = await call('update_block', {
+      ...page, blockId: image.blockId, expectedRevision: image.revision, textAlign: 'left',
+    });
+    expectEqual(aligned.previous?.textAlign, 'right', 'initial image alignment');
+    const foundImages = await call('find_blocks', { ...page, flavour: 'affine:image' });
+    expectEqual(foundImages.blocks.find(b => b.id === image.blockId)?.textAlign, 'left', 'found image alignment');
+    const imageAfter = await call('read_doc', { ...page, blockIds: [image.blockId], view: 'compact' });
+    expectEqual(imageAfter.blocks[0]?.textAlign, 'left', 'stored image alignment');
+    expectEqual(imageAfter.blocks[0]?.sourceId, uploaded.key, 'preserved image source');
+    expectEqual(imageAfter.revision, aligned.revision, 'persisted image revision');
 
     state.updatedDate = await readWorkspacePageUpdatedDate(state.workspaceId, state.docId, state.creatorId);
     fs.writeFileSync(STATE_OUTPUT_PATH, JSON.stringify(state, null, 2));
