@@ -8,7 +8,7 @@ Find text in pages, database cells and Edgeless canvases. Preview a Markdown
 patch, sync rows by external key or turn a diagram into editable shapes.
 Connect to AFFiNE Cloud or a self-hosted instance.
 
-[![Release version](https://img.shields.io/badge/version-3.20.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
+[![Release version](https://img.shields.io/badge/version-3.21.0-blue)](https://github.com/DAWNCR0W/affine-mcp-server/releases)
 [![CI](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/DAWNCR0W/affine-mcp-server/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
 
@@ -21,8 +21,8 @@ Connect to AFFiNE Cloud or a self-hosted instance.
 Use Node.js **24** for the local CLI (minimum **20.18.1**) and a server-backed
 AFFiNE workspace. Browser-local workspaces are inaccessible to this server.
 
-> **Upgrading from 3.19.0?** See the [3.20.0 release notes](RELEASE_NOTES.md#version-3200-2026-12-15)
-> for database pagination, table backups and import changes.
+> **Upgrading from 3.20.0?** See the [3.21.0 release notes](RELEASE_NOTES.md#version-3210-2026-12-21)
+> for image alignment, content-only reads and safer block edits.
 
 ### 1. Install and sign in
 
@@ -222,7 +222,7 @@ docker run -d \
   -e AFFINE_EMAIL -e AFFINE_PASSWORD \
   -e AFFINE_MCP_AUTH_MODE=bearer \
   -e AFFINE_MCP_HTTP_TOKEN \
-  ghcr.io/dawncr0w/affine-mcp-server:3.20.0
+  ghcr.io/dawncr0w/affine-mcp-server:3.21.0
 ```
 
 Register the HTTP endpoint in a client that accepts an MCP server JSON config.
