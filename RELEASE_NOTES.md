@@ -1,5 +1,33 @@
 # Release Notes
 
+## Version 3.21.0 (2026-12-21)
+
+### Align images and other blocks
+
+To move an existing page image to the left, call `update_block` with `{"docId":"project-notes","blockId":"image-id","textAlign":"left"}`. This keeps the image, size and block ID intact. To insert a sized image on a page, supply its placement as well as its alignment. See the [image example](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/docs/tool-reference.md#block-alignment).
+
+- `append_block`, `update_block` and `update_blocks` accept `left`, `center` and `right` for images, paragraphs, headings, quotes, list items and native tables. Align the children of a note individually. Alignment leaves Edgeless coordinates unchanged.
+- `read_doc` and `find_blocks` report the stored alignment when available. Omitting `textAlign` preserves an existing value and leaves the default for new blocks to AFFiNE.
+- For local file uploads, set `AFFINE_BLOB_UPLOAD_FILE_ROOTS` on the MCP server. The `upload_blob` error now names this setting.
+
+### Read a complete page while the workspace is syncing
+
+If the workspace root has pending Yjs updates, an operator can set `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true` on the MCP server and restart it. This option is off by default. The requested page must still load and pass validation independently.
+
+- A content-only `read_doc` result includes a warning, `workspaceMetadataAvailable: false` and `revision: null`. It omits tags. To get Markdown, use `includeMarkdown: true` on a full-page read.
+- The option leaves exports, revision checks and writes unchanged. Wait for synchronization to recover and read again before editing. See [incomplete workspace snapshots](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/docs/tool-reference.md#incomplete-workspace-snapshots). Thanks to [@ts2580](https://github.com/ts2580) for [#591](https://github.com/DAWNCR0W/affine-mcp-server/pull/591).
+
+### Avoid partial block edits
+
+`update_block` and `update_blocks` check the workspace and page snapshots before saving. On legacy connections they also check the root and page registration needed for the timestamp update. Snapshot errors identify the affected document. If a later timestamp update fails with `workspace_page_updated_date_failed`, the content was already saved. Read the page before deciding what to do next.
+
+### Upgrade from 3.20.0
+
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.21.0`, restart the MCP server and check `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.21.0`. Stop the old container and rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.21.0/README.md#docker-and-http) with the same environment, port mappings and mounted volumes.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.21.0`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
+- All 146 tool names and the default protocol remain unchanged. The project lockfile updates `markdown-it` to 14.3.4 and `linkify-it` to 5.0.4.
+
 ## Version 3.20.0 (2026-12-15)
 
 ### Export a database in pages
