@@ -431,8 +431,22 @@ async function testIncompleteSnapshotReadPolicy() {
     assert.equal(partial.plainText, "Visible text");
     assert.match(partial.markdown, /Visible text/);
 
+    const compact = parseResult(await read({ docId, view: "compact", blockIds: ["body", "missing"] }));
+    toolOutputSchemaFor("read_doc").parse(compact);
+    assert.deepEqual(compact.blocks.map(block => block.id), ["body"]);
+    assert.deepEqual(compact.missingBlockIds, ["missing"]);
+    assert.equal(compact.workspaceMetadataAvailable, false);
+    assert.equal(compact.revision, null);
+    assert.equal("tags" in compact, false);
+    assert.equal(compact.warning, partial.warning);
+
     const unavailable = { code: "document_snapshot_unavailable" };
+    const beforeRootRead = fixture.documentLoads.length;
+    await assert.rejects(read({ docId: "workspace-ux" }), unavailable);
+    assert.deepEqual(fixture.documentLoads.slice(beforeRootRead), ["workspace-ux"]);
     await assert.rejects(read({ docId: "unknown" }), unavailable);
+    fixture.setDocumentSnapshot(docId, "AQ==");
+    await assert.rejects(read({ docId }), unavailable);
     fixture.setDocumentSnapshot(docId, encodeDocBlocks([["note", { flavour: "affine:note" }]]));
     await assert.rejects(read({ docId }), unavailable);
     fixture.setDocumentSnapshot(docId, incomplete(fullPage));
@@ -466,6 +480,7 @@ async function testIncompleteSnapshotReadPolicy() {
       fixture.setDocumentSnapshot(docId, pageSnapshot);
       for (const [tool, params] of [
         ["get_doc_revision", { docId }],
+        ["find_blocks", { docId, query: "Visible" }],
         ["export_doc_markdown", { docId }],
         ["export_with_fidelity_report", { docId }],
         ["analyze_doc_fidelity", { docId }],

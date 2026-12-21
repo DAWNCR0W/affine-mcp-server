@@ -6925,7 +6925,7 @@ export function registerDocTools(
         tail: z.number().int().min(1).max(10000).optional().describe("Last N top-level content blocks (children of notes or orphan roots), including descendants. Excludes page/note/surface wrappers."),
         afterBlockId: z.string().min(1).optional().describe("Return content blocks after this ID in document traversal order. Unknown anchors are errors."),
         limit: z.number().int().min(1).max(10000).optional().describe("Maximum content blocks, alone or with afterBlockId. Cannot combine with blockIds, section or tail."),
-        includeMarkdown: z.boolean().optional().describe("If true, includes rendered markdown in the response. Equivalent to also calling export_doc_markdown."),
+        includeMarkdown: z.boolean().optional().describe("Render the full page as Markdown. Cannot be combined with block selection. Content-only reads can include Markdown even when export_doc_markdown requires a complete workspace snapshot."),
       },
     },
     readDocHandler as any

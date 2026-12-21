@@ -105,8 +105,8 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `list_children` | List direct child docs linked from a document | |
 
 Pass `blockIds` to `read_doc` to return up to 200 distinct blocks in document
-order. It reports `missingBlockIds` in request order and still returns the
-document-wide revision. `blockCount` and `plainText` cover the returned blocks.
+order. It reports `missingBlockIds` in request order and returns the
+document-wide revision when available. `blockCount` and `plainText` cover the returned blocks.
 Parent and child IDs can refer to unselected blocks. The title is included
 when the page block is selected. Targeted reads cannot render Markdown.
 Both targeted reads and revision lookup reduce the MCP response size and
@@ -133,9 +133,11 @@ must still load independently, pass snapshot validation and contain an
 still fail the read.
 
 A content-only result includes `workspaceMetadataAvailable: false`, a `warning`
-and `revision: null`. It omits `tags`. Read the page again after synchronization
-recovers before editing it or combining pages of results. This setting has no
-effect on exports, revision lookups or writes.
+and `revision: null`. It omits `tags`, including on targeted and compact reads.
+Use `includeMarkdown: true` on a full-page read if you need Markdown.
+Standalone exports, `find_blocks`, revision lookups and writes retain their
+existing checks. Wait for synchronization to recover and read the page again
+before editing it or combining pages of results.
 
 ### Response size controls
 
