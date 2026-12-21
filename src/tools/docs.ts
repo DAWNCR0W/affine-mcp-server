@@ -12660,10 +12660,15 @@ export function registerDocTools(
       await joinWorkspace(socket, workspaceId);
       // These edits calculate their own revision outside DocumentMutation.
       // Validate both inputs before sending content that needs a root timestamp.
+      const needsRootTimestamp = !usesWorkspaceLifecycle(socket) && params.docId !== workspaceId;
       let snapshot: Awaited<ReturnType<typeof loadDoc>>;
       try {
         const workspaceSnapshot = await loadDoc(socket, workspaceId, workspaceId);
-        if (workspaceSnapshot.missing) applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing, "workspace root");
+        if (typeof workspaceSnapshot.missing === "string" && workspaceSnapshot.missing.length > 0) {
+          applyReadableDocumentUpdate(workspaceDoc, workspaceSnapshot.missing, "workspace root");
+        } else if (needsRootTimestamp) {
+          throw new DocumentSnapshotError("missing", "workspace root");
+        }
         snapshot = await loadDoc(socket, workspaceId, params.docId);
         if (snapshot.missing) applyReadableDocumentUpdate(doc, snapshot.missing, "page");
       } catch (error) {
@@ -12703,6 +12708,13 @@ export function registerDocTools(
         ? documentMutationRevision(doc, registered)
         : documentRevision(doc, registered);
       if (updated > 0) {
+        if (needsRootTimestamp && !registered) {
+          throw markWriteNotApplied(new ToolFailure(
+            "The page is missing from workspace metadata. No block changes were saved.",
+            "document_registration_unavailable",
+            "Check whether the page was deleted or is still syncing before editing it.",
+          ));
+        }
         const delta = pendingUpdate.finish();
         await pushPageDocUpdate(socket, workspaceId, params.docId, Buffer.from(delta).toString("base64"), {
           requireAcknowledgement: true,

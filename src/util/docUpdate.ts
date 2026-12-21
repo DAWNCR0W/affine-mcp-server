@@ -23,7 +23,7 @@ function requireCompleteSnapshot(doc: Y.Doc): void {
 type SnapshotSource = "workspace root" | "page";
 
 export class DocumentSnapshotError extends ToolFailure {
-  constructor(readonly reason: "malformed" | "incomplete", source?: SnapshotSource) {
+  constructor(readonly reason: "malformed" | "incomplete" | "missing", source?: SnapshotSource) {
     super(
       source ? `The ${source} Yjs snapshot is ${reason}.` : "AFFiNE returned a malformed or incomplete Yjs snapshot.",
       "document_snapshot_unavailable",

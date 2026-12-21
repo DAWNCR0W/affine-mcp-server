@@ -481,6 +481,8 @@ async function testIncompleteSnapshotReadPolicy() {
     for (const enabled of ["true", "false"]) {
       process.env[flag] = enabled;
       for (const [rootBytes, pageBytes, cause] of [
+        [undefined, fullPage, /workspace root.*missing/],
+        ["", fullPage, /workspace root.*missing/],
         [incomplete(root), fullPage, /workspace root.*incomplete/],
         ["AQ==", fullPage, /workspace root.*malformed/],
         [root, incomplete(fullPage), /page.*incomplete/],
@@ -497,6 +499,18 @@ async function testIncompleteSnapshotReadPolicy() {
         assert.equal(fixture.documentSnapshot(docId), pageBytes);
       }
     }
+
+    // A legacy page needs its registration for the timestamp update. Preserve
+    // stale-revision errors so a deleted page cannot be accidentally revived.
+    fixture.setRootSnapshot(emptyWorkspaceRoot());
+    fixture.setDocumentSnapshot(docId, fullPage);
+    const change = fixture.registry.tools.get("update_block").handler;
+    const stale = parseResult(await change({ docId, ...edit, expectedRevision: normal.revision }));
+    assert.equal(stale.code, "STALE_DOCUMENT_REVISION");
+    await assert.rejects(change({ docId, ...edit }), error =>
+      error.code === "document_registration_unavailable" && isWriteNotApplied(error));
+    assert.equal(fixture.pushCount, 0);
+    assert.equal(fixture.documentSnapshot(docId), fullPage);
 
     // All other tools must remain strict with the opt-in enabled.
     process.env[flag] = "true";
