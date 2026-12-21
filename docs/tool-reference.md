@@ -105,8 +105,8 @@ Collection rules accept `title` with `contains`, `equals`, or `startsWith`; `tag
 | `list_children` | List direct child docs linked from a document | |
 
 Pass `blockIds` to `read_doc` to return up to 200 distinct blocks in document
-order. It reports `missingBlockIds` in request order and still returns the
-document-wide revision. `blockCount` and `plainText` cover the returned blocks.
+order. It reports `missingBlockIds` in request order and returns the
+document-wide revision when available. `blockCount` and `plainText` cover the returned blocks.
 Parent and child IDs can refer to unselected blocks. The title is included
 when the page block is selected. Targeted reads cannot render Markdown.
 Both targeted reads and revision lookup reduce the MCP response size and
@@ -123,13 +123,29 @@ rank. `linkedPageId` matches inline LinkedPage references and linked or synced
 document blocks. The default limit is 20 (range 1–200). A missing document
 returns an empty list and `revision: null`.
 
+### Incomplete workspace snapshots
+
+By default, `read_doc` rejects incomplete Yjs snapshots. Set the server environment
+variable `AFFINE_READ_DOC_ALLOW_INCOMPLETE_ROOT=true` to allow a content-only read
+when the workspace root decodes but has pending Yjs updates. The requested page
+must still load independently, pass snapshot validation and contain an
+`affine:page` block. Invalid bytes, permission errors and connection failures
+still fail the read.
+
+A content-only result includes `workspaceMetadataAvailable: false`, a `warning`
+and `revision: null`. It omits `tags`, including on targeted and compact reads.
+Use `includeMarkdown: true` on a full-page read if you need Markdown.
+Standalone exports, `find_blocks`, revision lookups and writes retain their
+existing checks. Wait for synchronization to recover and read the page again
+before editing it or combining pages of results.
+
 ### Response size controls
 
 These controls are optional. Omitted options preserve full responses, except
 that **every `read_doc` response now includes `totalBlockCount`**. This additive
 field counts all stored blocks, including page/note/surface wrappers and orphan
 blocks; a missing document returns zero and `revision: null`. `blockCount`
-counts returned blocks and `revision` always describes the whole document.
+counts returned blocks and a non-null `revision` describes the whole document.
 Capability discovery also advertises the added features. No tool is added or
 renamed, and `server.capabilityVersion` remains 1.
 
