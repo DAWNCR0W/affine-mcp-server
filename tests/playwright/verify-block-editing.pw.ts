@@ -200,7 +200,8 @@ test.describe.serial('AFFiNE block editing verification', () => {
       await imageBlock.scrollIntoViewIfNeeded();
       const pageImage = imageBlock.locator('affine-page-image');
       await expect(pageImage).toBeVisible();
-      await expect(pageImage).toHaveCSS('align-items', 'flex-start');
+      // Chromium may serialize flex-start as flow-start. Check the rendered left edge below too.
+      await expect(pageImage).toHaveCSS('align-items', /^(flex|flow)-start$/);
       const rendered = pageImage.locator('img.drag-target');
       await rendered.scrollIntoViewIfNeeded();
       await expect.poll(() => rendered.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
