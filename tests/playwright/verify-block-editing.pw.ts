@@ -32,6 +32,7 @@ interface TestState {
   tableLinkUrl: string;
   tableSiblingHeaderText: string;
   tableSiblingDataText: string;
+  alignedImageId: string;
   referenceBlockId: string;
   referenceTableBlockId: string;
   referenceTargetTitle: string;
@@ -135,7 +136,7 @@ test.describe.serial('AFFiNE block editing verification', () => {
     }
   });
 
-  test('render the updated, checked, and moved block', async ({ browser }) => {
+  test('render edited blocks and a left-aligned page image', async ({ browser }) => {
     const context = await browser.newContext({ storageState: AUTH_STATE_PATH });
     const page = await context.newPage();
     try {
@@ -194,6 +195,22 @@ test.describe.serial('AFFiNE block editing verification', () => {
 
       const inlineCode = tableBlock.locator('code').filter({ hasText: 'team.AI' }).first();
       await expect(inlineCode).toBeVisible();
+
+      const imageBlock = page.locator(`[data-block-id="${state.alignedImageId}"]`).first();
+      await imageBlock.scrollIntoViewIfNeeded();
+      const pageImage = imageBlock.locator('affine-page-image');
+      await expect(pageImage).toBeVisible();
+      // Chromium may serialize flex-start as flow-start. Check the rendered left edge below too.
+      await expect(pageImage).toHaveCSS('align-items', /^(flex|flow)-start$/);
+      const rendered = pageImage.locator('img.drag-target');
+      await rendered.scrollIntoViewIfNeeded();
+      await expect.poll(() => rendered.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+      await expect.poll(() => pageImage.evaluate(container => {
+        const image = container.querySelector('img.drag-target')?.getBoundingClientRect();
+        if (!image) return false;
+        const bounds = container.getBoundingClientRect();
+        return image.width > 0 && image.width < bounds.width && Math.abs(image.left - bounds.left) <= 1;
+      })).toBe(true);
     } finally {
       await context.close();
     }

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Set and read native alignment on images, paragraphs, headings, quotes, lists and tables. Single and batch edits preserve the block ID and existing content.
 - Allow operators to opt into `read_doc` content-only results when the workspace root has pending Yjs updates. Complete pages remain readable with a warning, no tags and a null revision.
 
 ### Fixed

@@ -1382,7 +1382,7 @@ async function testFilePathContract() {
 
     const disabled = await rejected(
       { filePath: path.join(root, "sub", "frame.png") },
-      /filePath uploads are disabled/,
+      /filePath uploads are disabled.*AFFINE_BLOB_UPLOAD_FILE_ROOTS on the MCP server/,
       "file roots unset",
       register([]),
     );

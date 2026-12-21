@@ -1,7 +1,7 @@
 import {
   WRITE_RESPONSE_TOOLS, writeResponse, validateReadSelection, selectReadBlocks, readBlockView,
   selectMarkdown, displayCell, hasReferences, matchesDatabaseFilter, compareValue,
-  type ReadOptions, type MarkdownReadOptions, type DatabaseWhere, type DatabaseSort,
+  TEXT_ALIGN_VALUES, type TextAlign, type ReadOptions, type MarkdownReadOptions, type DatabaseWhere, type DatabaseSort,
 } from "../util/responseViews.js";
 import { applyReadableDocumentUpdate, DocumentSnapshotError, captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { isDeepStrictEqual } from "node:util";
@@ -605,6 +605,20 @@ type AppendBlockLegacyType = keyof typeof APPEND_BLOCK_LEGACY_ALIAS_MAP;
 const APPEND_BLOCK_LIST_STYLE_VALUES = ["bulleted", "numbered", "todo"] as const;
 type AppendBlockListStyle = typeof APPEND_BLOCK_LIST_STYLE_VALUES[number];
 const AppendBlockListStyle = z.enum(APPEND_BLOCK_LIST_STYLE_VALUES);
+const TextAlignInput = z.enum(TEXT_ALIGN_VALUES).optional().describe(
+  "Page alignment for images, paragraphs, headings, quotes, lists and native tables. Omit to preserve the stored value or use AFFiNE's default on creation. Does not move canvas objects."
+);
+const ALIGNABLE_TYPES = new Set<AppendBlockCanonicalType>(["paragraph", "heading", "quote", "list", "image", "table"]);
+
+// BlockSuite stores alignment on the block, independently of text deltas and canvas geometry.
+// https://github.com/toeverything/AFFiNE/pull/11790
+function readBlockAlignment(block: Y.Map<any>, flavour: unknown): { textAlign?: TextAlign } {
+  if (flavour !== "affine:paragraph" && flavour !== "affine:list" &&
+      flavour !== "affine:image" && flavour !== "affine:table") return {};
+  const textAlign = block.get("prop:textAlign");
+  return TEXT_ALIGN_VALUES.includes(textAlign) ? { textAlign } : {};
+}
+
 const CALLOUT_COLOR_VALUES = ["grey", "blue", "green", "magenta", "orange", "purple", "red", "teal", "yellow"] as const;
 type CalloutColor = typeof CALLOUT_COLOR_VALUES[number];
 const CALLOUT_EMOJI = new RegExp("^(?:\\p{RGI_Emoji}|\\p{Extended_Pictographic})$", "v");
@@ -625,6 +639,7 @@ const BlockEditSchema = {
   level: z.number().int().min(1).max(6).optional().describe("Heading level. Only valid when the resulting type is heading."),
   language: z.string().optional().describe("Code language. Only valid for code blocks. Omit to preserve the current language."),
   preview: z.boolean().optional().describe("Code block preview state (for example, show an html code block in Preview). Only valid for code blocks. Omit to preserve the current state."),
+  textAlign: TextAlignInput,
   ...CalloutAppearanceSchema,
 };
 type BlockEditInput = z.infer<z.ZodObject<typeof BlockEditSchema>>;
@@ -752,6 +767,7 @@ type AppendBlockInput = {
   checked?: boolean;
   language?: string;
   preview?: boolean;
+  textAlign?: TextAlign;
   calloutIcon?: string;
   calloutColor?: CalloutColor;
   caption?: string;
@@ -890,6 +906,7 @@ type NormalizedAppendBlockInput = {
   checked: boolean;
   language: string;
   preview?: boolean;
+  textAlign?: TextAlign;
   calloutIcon?: string;
   calloutColor?: CalloutColor;
   caption?: string;
@@ -2377,6 +2394,10 @@ export function registerDocTools(
       throw new Error("Code language is too long (max 64 chars).");
     }
 
+    if (normalized.strict && normalized.textAlign !== undefined && !ALIGNABLE_TYPES.has(normalized.type)) {
+      throw new Error(`The 'textAlign' field is not supported for '${normalized.type}' blocks.`);
+    }
+
     if (normalized.type !== "callout" && normalized.strict &&
       (raw.calloutIcon !== undefined || raw.calloutColor !== undefined)) {
       throw new Error("The 'calloutIcon' and 'calloutColor' fields can only be used with type='callout'.");
@@ -2615,6 +2636,7 @@ export function registerDocTools(
       checked: Boolean(parsed.checked),
       language,
       preview: parsed.preview,
+      textAlign: parsed.textAlign,
       calloutIcon: parsed.calloutIcon,
       calloutColor: parsed.calloutColor,
       caption: parsed.caption,
@@ -2876,9 +2898,16 @@ export function registerDocTools(
       checked: typeof rawChecked === "boolean" ? rawChecked : null,
       language: typeof rawLanguage === "string" ? rawLanguage : null,
       preview: typeof rawPreview === "boolean" ? rawPreview : null,
+      ...readBlockAlignment(block, rawFlavour),
       ...(rawFlavour === "affine:callout" ? readCalloutAppearance(block) : {}),
       childIds: childIdsFrom(block.get("sys:children")),
     };
+  }
+
+  function alignmentOnlyBlockType(flavour: unknown) {
+    if (flavour === "affine:image") return "image";
+    if (flavour === "affine:table") return "table";
+    return null;
   }
 
   function editableBlockType(block: Y.Map<any>): Exclude<BlockEditType, "callout"> | null {
@@ -3156,6 +3185,9 @@ export function registerDocTools(
     const nextIndex = () => normalized.type === "note" || parentFlavour === "affine:surface"
       ? nextCanvasBlockIndex(blocks, normalized.type === "frame")
       : "a0";
+    if (normalized.textAlign !== undefined && ALIGNABLE_TYPES.has(normalized.type)) {
+      block.set("prop:textAlign", normalized.textAlign);
+    }
     // Keep parity with AFFiNE UI-created docs: sys:parent stays null and hierarchy is represented by sys:children.
 
     switch (normalized.type) {
@@ -3282,7 +3314,7 @@ export function registerDocTools(
         }
 
         block.set("prop:comments", undefined);
-        block.set("prop:textAlign", undefined);
+        if (normalized.textAlign === undefined) block.set("prop:textAlign", undefined);
         return { blockId, block, flavour: "affine:table" };
       }
       case "bookmark": {
@@ -6859,6 +6891,7 @@ export function registerDocTools(
           checked: typeof checked === "boolean" ? checked : null,
           language: typeof language === "string" ? language : null,
           preview: typeof preview === "boolean" ? preview : null,
+          ...readBlockAlignment(raw, flavour),
           ...(flavour === "affine:callout" ? readCalloutAppearance(raw) : {}),
           childIds,
           ...(flavour === "affine:image"
@@ -6919,7 +6952,7 @@ export function registerDocTools(
           .refine(ids => new Set(ids).size === ids.length, "blockIds must not contain duplicates.")
           .optional()
           .describe("Optional block IDs to return (1-200). Results keep document order; missing IDs are listed explicitly. Targeted responses include only selected blocks and selected plain text, without rendered Markdown."),
-        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked, sourceId/blobUri for images and attachments (plus attachment name), and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. All views include the emoji icon and background color for callouts. Use a full read before editing rich text."),
+        view: z.enum(["full", "compact", "outline"]).optional().describe("Default full. compact returns id/flavour/type/parentId/text/checked, sourceId/blobUri for images and attachments (plus attachment name), and complete deltas only when attributed; outline keeps headings and previews other text (80 Unicode characters), without deltas. All views include explicit textAlign on supported blocks and the emoji icon and background color for callouts. Use a full read before editing rich text."),
         includePlainText: z.boolean().optional().describe("Include aggregated selected plainText. Defaults to true for full and false for compact/outline."),
         section: z.string().min(1).optional().describe("Heading block ID through the next heading of the same or higher level (exclusive). Mutually exclusive with other selectors."),
         tail: z.number().int().min(1).max(10000).optional().describe("Last N top-level content blocks (children of notes or orphan roots), including descendants. Excludes page/note/surface wrappers."),
@@ -6967,7 +7000,7 @@ export function registerDocTools(
         const type = asStringOrNull(block.get("prop:type"));
         const propText = block.get("prop:text");
         const blockText = asBlockText(propText);
-        const blockType = editableBlockType(block);
+        const blockType = alignmentOnlyBlockType(flavour) ?? editableBlockType(block);
         if (heading) {
           if (blockType === "heading") {
             const level = Number(type?.slice(1));
@@ -6993,6 +7026,7 @@ export function registerDocTools(
         if (query && !match) continue;
         matches.push({
           id, flavour, type, parentId: parentFor(id, block),
+          ...readBlockAlignment(block, flavour),
           snippet: blockSnippet(blockText, match?.index ?? Math.max(0, linkedPageOffset), match?.length ?? 0),
         });
         if (matches.length >= (parsed.limit ?? 20)) break;
@@ -7008,12 +7042,12 @@ export function registerDocTools(
     "find_blocks",
     {
       title: "Find Blocks",
-      description: "Find blocks in document order with short snippets and a document revision. Combine filters for plain text, block type or flavour, a heading section, or a linked page.",
+      description: "Find blocks in document order with short snippets, explicit textAlign where supported and a document revision. Combine filters for plain text, block type or flavour, a heading section, or a linked page.",
       inputSchema: {
         workspaceId: WorkspaceId.optional(),
         docId: DocId,
         query: z.string().min(1).max(1000).optional().describe("Case-insensitive substring of block text after Unicode NFKC normalization. Snippets keep the original text."),
-        type: z.string().min(1).optional().describe("Stored block type (e.g. h2 or bulleted) or editable block kind (e.g. heading or list)."),
+        type: z.string().min(1).optional().describe("Stored block type (e.g. h2 or bulleted) or block kind (e.g. heading, list, image or table)."),
         flavour: z.string().min(1).optional().describe("Exact AFFiNE flavour, e.g. affine:list."),
         headingText: z.string().min(1).optional().describe("Exact heading text, ignoring case. Includes the heading and subsequent blocks up to the next heading of the same or higher level."),
         linkedPageId: z.string().min(1).optional().describe("Target page ID of an inline LinkedPage reference or a linked/synced document block."),
@@ -7633,6 +7667,7 @@ export function registerDocTools(
     checked?: boolean;
     language?: string;
     preview?: boolean;
+    textAlign?: TextAlign;
     calloutIcon?: string;
     calloutColor?: CalloutColor;
     caption?: string;
@@ -7726,6 +7761,7 @@ export function registerDocTools(
         checked: z.boolean().optional().describe("Todo state when type is todo"),
         language: z.string().optional().describe("Code language when type is code"),
         preview: z.boolean().optional().describe("Initial preview state when type is code (for example, open an html code block in Preview). Omit to keep AFFiNE's default."),
+        textAlign: TextAlignInput,
         ...CalloutAppearanceSchema,
         caption: z.string().optional().describe("Code caption when type is code"),
         strict: z.boolean().optional().describe("Strict validation mode (default true)"),
@@ -12479,10 +12515,11 @@ export function registerDocTools(
       params.level === undefined &&
       params.language === undefined &&
       params.preview === undefined &&
+      params.textAlign === undefined &&
       params.calloutIcon === undefined &&
       params.calloutColor === undefined
     ) {
-      throw new Error("update_block requires at least one of text, checked, type, style, level, language, preview, calloutIcon, or calloutColor.");
+      throw new Error("update_block requires at least one of text, checked, type, style, level, language, preview, textAlign, calloutIcon, or calloutColor.");
     }
     const language = params.language === undefined
       ? undefined
@@ -12500,14 +12537,22 @@ export function registerDocTools(
       throw new Error(`Block '${params.blockId}' not found.`);
     }
 
-    const currentType = block.get("sys:flavour") === "affine:callout" ? "callout" : editableBlockType(block);
+    const flavour = block.get("sys:flavour");
+    const alignmentOnly = alignmentOnlyBlockType(flavour);
+    const currentType = alignmentOnly ?? (flavour === "affine:callout" ? "callout" : editableBlockType(block));
     if (!currentType) {
       throw new Error(
-        `Block '${params.blockId}' has flavour '${String(block.get("sys:flavour"))}' — update_block supports paragraph, heading, quote, list, code, and callout blocks.`
+        `Block '${params.blockId}' has flavour '${String(block.get("sys:flavour"))}' — update_block supports paragraph, heading, quote, list, code, and callout blocks, plus alignment for images and native tables.`
       );
     }
     const requestedType = params.type ?? currentType;
-    const paragraphTypes = new Set<BlockEditType>(["paragraph", "heading", "quote"]);
+    if (alignmentOnly && params.text !== undefined) {
+      throw new Error(`Only 'textAlign' can be edited on a ${alignmentOnly} block with update_block.`);
+    }
+    if (params.textAlign !== undefined && !ALIGNABLE_TYPES.has(requestedType)) {
+      throw new Error(`The 'textAlign' field is not supported for '${requestedType}' blocks.`);
+    }
+    const paragraphTypes = new Set<AppendBlockCanonicalType>(["paragraph", "heading", "quote"]);
     const sameFlavour =
       (paragraphTypes.has(currentType) && paragraphTypes.has(requestedType)) ||
       currentType === requestedType;
@@ -12598,6 +12643,11 @@ export function registerDocTools(
         block.set("prop:backgroundColorName", params.calloutColor);
         markChanged("calloutColor");
       }
+    }
+
+    if (params.textAlign !== undefined && block.get("prop:textAlign") !== params.textAlign) {
+      block.set("prop:textAlign", params.textAlign);
+      markChanged("textAlign");
     }
 
     if (params.text !== undefined) {
@@ -13698,7 +13748,7 @@ export function registerDocTools(
     {
       title: "Update Block",
       description:
-        "Partially update one paragraph, heading, quote, list, code, or callout block while preserving its block id. Omitted fields remain unchanged. Callout text edits target the first child paragraph. Paragraph/heading/quote conversions preserve ids; cross-flavour conversions are rejected. Returns the resulting document revision for the next expectedRevision check. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
+        "Partially update one paragraph, heading, quote, list, code, or callout block while preserving its block id. Images and native tables accept textAlign only. Omitted fields remain unchanged. Callout text edits target the first child paragraph. Paragraph/heading/quote conversions preserve ids; cross-flavour conversions are rejected. Returns the resulting document revision for the next expectedRevision check. Set return to after or minimal to reduce response detail; omitted return keeps the full response.",
       inputSchema: {
         return: ReturnMode,
         workspaceId: WorkspaceId.optional(),
@@ -13713,7 +13763,7 @@ export function registerDocTools(
     "update_blocks",
     {
       title: "Update Blocks",
-      description: "Edit one or more paragraph, heading, quote, list, code, or callout blocks in one document. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. Invalid edits reject the whole batch. Returns per-block results in input order and the resulting revision.",
+      description: "Edit one or more paragraph, heading, quote, list, code, or callout blocks in one document. Images and native tables accept textAlign only. Each block id must be unique. A callout and its first child paragraph cannot both receive text edits in the same batch. Invalid edits reject the whole batch. Returns per-block results in input order and the resulting revision.",
       inputSchema: {
         return: ReturnMode.describe("full (default), after omits previous block snapshots, minimal returns ok, blockIds, and revision."),
         workspaceId: WorkspaceId.optional(),
