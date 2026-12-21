@@ -20,21 +20,27 @@ function requireCompleteSnapshot(doc: Y.Doc): void {
   }
 }
 
-// Keep the public error contract stable while distinguishing missing dependencies from invalid bytes.
+type SnapshotSource = "workspace root" | "page";
+
 export class DocumentSnapshotError extends ToolFailure {
-  constructor(readonly reason: "malformed" | "incomplete") {
-    super("AFFiNE returned a malformed or incomplete Yjs snapshot.", "document_snapshot_unavailable",
-      "Wait for synchronization, then read the document again before acting on its contents.");
+  constructor(readonly reason: "malformed" | "incomplete", source?: SnapshotSource) {
+    super(
+      source ? `The ${source} Yjs snapshot is ${reason}.` : "AFFiNE returned a malformed or incomplete Yjs snapshot.",
+      "document_snapshot_unavailable",
+      source
+        ? `Wait for synchronization and read the page again before editing. If this persists, ask the workspace administrator to check ${source} synchronization.`
+        : "Wait for synchronization, then read the document again before acting on its contents.",
+    );
   }
 }
 
-export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string): void {
+export function applyReadableDocumentUpdate(doc: Y.Doc, snapshot: string, source?: SnapshotSource): void {
   try {
     Y.applyUpdate(doc, Buffer.from(snapshot, "base64"));
   } catch {
-    throw new DocumentSnapshotError("malformed");
+    throw new DocumentSnapshotError("malformed", source);
   }
-  if (hasPendingUpdates(doc)) throw new DocumentSnapshotError("incomplete");
+  if (hasPendingUpdates(doc)) throw new DocumentSnapshotError("incomplete", source);
 }
 
 /**
