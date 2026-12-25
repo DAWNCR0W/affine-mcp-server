@@ -26,10 +26,12 @@ try {
     type: 'callout', text: 'Custom body', calloutIcon: ' 👩🏽‍💻 ', calloutColor: 'magenta',
   });
   const native = blocks.get(custom.blockId);
-  assert.equal(native.get('prop:icon.type'), 'emoji');
-  assert.equal(native.get('prop:icon.unicode'), '👩🏽‍💻');
+  // AFFiNE's callout model is not flat data, so the editor reads one prop:icon value.
+  assert(native.get('prop:icon') instanceof Y.Map);
+  assert.deepEqual(native.get('prop:icon').toJSON(), { type: 'emoji', unicode: '👩🏽‍💻' });
+  assert.equal(native.has('prop:icon.type'), false);
+  assert.equal(native.has('prop:icon.unicode'), false);
   assert.equal(native.get('prop:backgroundColorName'), 'magenta');
-  assert.equal(native.has('prop:icon'), false);
   for (const view of ['full', 'compact', 'outline']) {
     const row = await read(custom.blockId, view);
     assert.equal(row.calloutIcon, '👩🏽‍💻');
@@ -72,17 +74,24 @@ try {
   assert.equal(noop.revision, edited.revision);
   assert.equal(fixture.pushes, wrote);
 
+  // Earlier releases stored the emoji under dot keys, which the editor does not read.
   const legacy = blocks.get(defaults.blockId);
-  legacy.delete('prop:icon.type');
-  legacy.delete('prop:icon.unicode');
-  legacy.set('prop:icon', { type: 'emoji', unicode: '🎈' });
+  legacy.delete('prop:icon');
+  legacy.set('prop:icon.type', 'emoji');
+  legacy.set('prop:icon.unicode', '🎈');
   assert.equal((await read(defaults.blockId)).calloutIcon, '🎈');
-  legacy.set('prop:icon.type', 'affine-icon');
-  legacy.set('prop:icon.name', 'FlagPanel');
-  legacy.set('prop:icon.color', 'var(--affine-v2-block-callout-icon-red)');
-  assert.equal((await read(defaults.blockId)).calloutIcon, null, 'editor icon overrides the legacy object');
+  const repaired = await call('update_block', { blockId: defaults.blockId, calloutIcon: '🎈' });
+  assert.deepEqual(repaired.changed, ['calloutIcon'], 'setting the same emoji rewrites the old keys');
+  assert.deepEqual(legacy.get('prop:icon').toJSON(), { type: 'emoji', unicode: '🎈' });
+  assert.equal(legacy.has('prop:icon.type'), false);
+  assert.equal(legacy.has('prop:icon.unicode'), false);
+
+  legacy.set('prop:icon.type', 'emoji');
+  legacy.set('prop:icon.unicode', '🕰️');
+  legacy.set('prop:icon', { type: 'affine-icon', name: 'FlagPanel', color: 'var(--affine-v2-block-callout-icon-red)' });
+  assert.equal((await read(defaults.blockId)).calloutIcon, null, 'editor icon overrides leftover dot keys');
   await call('update_block', { blockId: defaults.blockId, calloutColor: 'yellow' });
-  assert.equal(legacy.get('prop:icon.name'), 'FlagPanel');
+  assert.equal(legacy.get('prop:icon').name, 'FlagPanel');
 
   const beforeBatch = fixture.pushes;
   const batch = await call('update_blocks', {
@@ -98,9 +107,9 @@ try {
   assert.equal((await read(custom.blockId)).calloutIcon, '🧪');
   assert.equal((await read(defaults.blockId)).calloutIcon, '🚦');
   assert.equal((await read(defaults.blockId)).calloutColor, 'orange');
-  assert.equal(legacy.has('prop:icon'), false);
-  assert.equal(legacy.has('prop:icon.name'), false);
-  assert.equal(legacy.has('prop:icon.color'), false);
+  assert.deepEqual(legacy.get('prop:icon').toJSON(), { type: 'emoji', unicode: '🚦' });
+  assert.equal(legacy.has('prop:icon.type'), false);
+  assert.equal(legacy.has('prop:icon.unicode'), false);
 
   const listOnly = await call('append_block', { type: 'callout' });
   const list = await call('append_block', {
@@ -170,7 +179,7 @@ try {
   }, /both replace the same callout paragraph text/);
   assert.deepEqual((await read(primaryId)).deltas, richText);
   assert.equal((await read(custom.blockId)).calloutColor, 'teal');
-  console.log('PASS: native callout create, update, batch, readback, legacy storage, and write safety');
+  console.log('PASS: native callout create, update, batch, readback, old dot keys, and write safety');
 } finally {
   await fixture.close();
 }
