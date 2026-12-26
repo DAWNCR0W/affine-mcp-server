@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.
+
 ## [3.21.0] - 2026-12-21
 
 ### Added

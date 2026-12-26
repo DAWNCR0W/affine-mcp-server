@@ -107,6 +107,33 @@ test('translates an indented mindmap with repeated plain text into a single-root
   });
 });
 
+test('handles inline comments and rejects directives on plain mindmap labels while preserving valid content', () => {
+  const graph = parseMermaid([
+    'mindmap',
+    '  root %% root comment',
+    '    Child%%tight comment',
+    '    Visit https://example.test/a%20b (50%) %% <b>ignored</b>',
+    '    Task %% note:::ignored',
+    '    "Quoted %% literal" %% trailing',
+    '    Named[Shaped %% literal] %% trailing',
+    '    Comment %% mentions %%{init: {}}%%',
+  ].join('\n'));
+  assert.deepEqual(graph.nodes.map(node => node.label), [
+    'root',
+    'Child',
+    'Visit https://example.test/a%20b (50%)',
+    'Task',
+    'Quoted %% literal',
+    'Shaped %% literal',
+    'Comment',
+  ]);
+  rejects('mindmap\n  root\n    Child %%{init: {}}%%', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    Child%%{init: {}}%%', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    Task:::urgent %% trailing', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    "Quoted" %%{init: {}}%%', 'UNSUPPORTED_SYNTAX', 3);
+  rejects('mindmap\n  root\n    Named[Shaped] %%{init: {}}%%', 'UNSUPPORTED_SYNTAX', 3);
+});
+
 test('returns line-specific errors before accepting render directives or unsupported grammar', () => {
   rejects(null, 'INVALID_SYNTAX');
   rejects('sequenceDiagram\n A->>B: hello', 'UNSUPPORTED_DIAGRAM', 1);
