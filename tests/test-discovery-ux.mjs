@@ -1590,6 +1590,49 @@ async function testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites() {
   } finally { await fixture.close(); }
 }
 
+async function testListDocPropertiesFillsGapFromUnscopedDocument() {
+  const workspaceId = "workspace-ux";
+  const docId = "doc-1";
+  const scopedId = `db$${workspaceId}$docProperties`;
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot([{ id: docId, title: "Task" }]) });
+  const unscoped = new Y.Doc();
+  const scoped = new Y.Doc();
+  try {
+    unscoped.getMap(docId).set("id", docId);
+    const unscopedUpdate = Y.encodeStateAsUpdate(unscoped);
+    Y.applyUpdate(scoped, unscopedUpdate);
+    const base = Y.encodeStateVector(scoped);
+    scoped.getMap(docId).set("id", docId);
+    const gapped = Buffer.from(Y.encodeStateAsUpdate(scoped, base)).toString("base64");
+    const probe = new Y.Doc();
+    try {
+      Y.applyUpdate(probe, Buffer.from(gapped, "base64"));
+      assert.ok(probe.store.pendingStructs);
+    } finally { probe.destroy(); }
+
+    const list = () => fixture.registry.tools.get("list_doc_properties").handler({ docId });
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+
+    fixture.setDocumentSnapshot("db$docProperties", Buffer.from(unscopedUpdate).toString("base64"));
+    assert.equal(parseResult(await list()).docId, docId);
+    assert.equal(fixture.pushCount, 0);
+
+    await assert.rejects(
+      fixture.registry.tools.get("clear_doc_property").handler({ docId, property: "status" }),
+      { code: "doc_property_snapshot_unconfirmed" },
+    );
+    assert.equal(fixture.pushCount, 0);
+
+    fixture.setDocumentSnapshot("db$docProperties", gapped);
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+  } finally {
+    unscoped.destroy();
+    scoped.destroy();
+    await fixture.close();
+  }
+}
+
 async function testWorkspaceMetadataReadbackAndIncompleteHierarchy() {
   const workspaceId = "workspace-ux";
   const docId = "doc-1";
@@ -2116,6 +2159,7 @@ await testCollectionRulesOnlyReadRequiredLegacyTitles();
 await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();
 await testWorkspaceMetadataReadbackAndIncompleteHierarchy();
 await testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites();
+await testListDocPropertiesFillsGapFromUnscopedDocument();
 testMultipartHeaderFramingIsCaseInsensitive();
 await testDiscoveryWithMalformedWorkspaceTimestamps();
 await testUnicodeTitleDiscovery();

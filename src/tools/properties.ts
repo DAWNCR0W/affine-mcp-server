@@ -257,29 +257,43 @@ export function registerPropertyTools(
     return id;
   }
 
-  function applyCompletePropertySnapshot(doc: Y.Doc, base64: string): void {
+  function applyPropertySnapshot(doc: Y.Doc, base64: string): void {
     try {
       Y.applyUpdate(doc, Buffer.from(base64, "base64"));
     } catch {
       throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
     }
+  }
+
+  function assertCompletePropertySnapshot(doc: Y.Doc): void {
     if (doc.store.pendingStructs || doc.store.pendingDs) {
       throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
     }
+  }
+
+  function applyCompletePropertySnapshot(doc: Y.Doc, base64: string): void {
+    applyPropertySnapshot(doc, base64);
+    assertCompletePropertySnapshot(doc);
   }
 
   /** Load a WorkspaceDB sub-doc by guid and return it with its local-transaction capture. */
   async function loadSubdoc(
     socket: any,
     workspaceId: string,
-    guid: string
+    guid: string,
+    options: { fillFromUnscoped?: string } = {}
   ): Promise<{ doc: Y.Doc; pendingUpdate: DocUpdateCapture; existed: boolean }> {
     const snapshot = await loadDoc(socket, workspaceId, guid);
     const doc = new Y.Doc();
     try {
       let existed = false;
       if (snapshot.missing) {
-        applyCompletePropertySnapshot(doc, snapshot.missing);
+        applyPropertySnapshot(doc, snapshot.missing);
+        if (options.fillFromUnscoped && (doc.store.pendingStructs || doc.store.pendingDs)) {
+          const unscoped = await loadDoc(socket, workspaceId, options.fillFromUnscoped).catch(() => undefined);
+          if (unscoped?.missing) applyPropertySnapshot(doc, unscoped.missing);
+        }
+        assertCompletePropertySnapshot(doc);
         existed = true;
       }
       return { doc, pendingUpdate: captureDocUpdate(doc), existed };
@@ -440,7 +454,9 @@ export function registerPropertyTools(
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       ({ doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId)));
-      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId)));
+      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), {
+        fillFromUnscoped: "db$docProperties",
+      }));
       const native = propertyListing(infoDoc, propsDoc, parsed.docId);
       if (parsed.includeLegacy) {
         try {
