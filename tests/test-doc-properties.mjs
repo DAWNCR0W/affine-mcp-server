@@ -328,6 +328,8 @@ async function main() {
           Y.applyUpdate(editor, oldUpdate);
           const vector = Y.encodeStateVector(editor);
           editor.getMap(docId).set("id", docId);
+          editor.getMap(docId).set("custom:pending", "First edit");
+          editor.getMap(docId).set("id", docId);
           editor.getMap(docId).set("custom:pending", "Native edit");
           const edit = Y.encodeStateAsUpdate(editor, vector);
           await pushDocUpdate(socket, workspaceId, `db$${workspaceId}$docProperties`, Buffer.from(edit).toString("base64"));

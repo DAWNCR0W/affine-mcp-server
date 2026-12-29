@@ -578,6 +578,8 @@ Use this CLI command only for a workspace with property edits from 2.2.0 through
 affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID
 ```
 
+Both `list_doc_properties` and the preview can recover repeated edits to the same field in memory. Neither writes to the workspace. If a required edit is still missing, both return `doc_property_snapshot_unconfirmed`. Check workspace sync and permissions before trying again.
+
 The preview reads both tables if needed. It returns JSON with `needsRepair`, the proposed `changes` and a `revision` when a repair is possible. Treat the output as private. It may contain document IDs, property values and account IDs. Review each change, including built-in fields such as `updatedBy`. Resolving concurrent edits can change a visible value, and the winning value may be older. If the preview is correct, replace both placeholders below.
 
 ```bash

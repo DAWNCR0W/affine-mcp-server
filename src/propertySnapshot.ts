@@ -51,7 +51,14 @@ export function recoverPropertyDependencies(doc: Y.Doc, guid: string, legacyBase
     const tombstones = Y.createDeleteSet();
     const required: Y.ID[] = [];
     for (const [client, ranges] of deleted.clients) {
-      for (const { clock, len } of ranges) required.push(Y.createID(client, clock + len - 1));
+      // Repeated edits delete earlier native writes that are still pending.
+      // Restore only the prefix before those writes. The final snapshot
+      // check still rejects any gaps when Yjs replays the native history.
+      const nativeStart = pending?.get(client) ?? Infinity;
+      for (const { clock, len } of ranges) {
+        const end = Math.min(clock + len, nativeStart);
+        if (clock < end) required.push(Y.createID(client, end - 1));
+      }
     }
 
     while (required.length) {
