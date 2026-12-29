@@ -33,12 +33,17 @@ Start with `mindmap` and a single root. Indent children with spaces and use one
 node per line. Plain-text labels can repeat. Explicit IDs on shaped nodes must be
 unique. The outline is imported with left-to-right placement and editable lines.
 
+On a plain label, `%%` starts a comment even without a preceding space. Wrap
+the label in double quotes to keep a literal `%%`. For example, the two
+children under `Set up operations` below display as `Add routes` and
+`Check %% placeholders`.
+
 ```mermaid
 mindmap
   root(("Service launch"))
     Set up operations
-      Add routes
-      Check schedules
+      Add routes %% Start with the busiest line
+      "Check %% placeholders"
     User testing
       Test a booking
 ```

@@ -794,7 +794,7 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
 | `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
 | `export_database_csv` | Export selected database columns | Use `offset: 0` and an optional `limit` for [pages of up to 200 rows](database-sync.md#read-or-export-in-pages). Each page includes the column ID header. |
-| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
+| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview before applying. In a [mindmap](mermaid.md#mindmaps), quote a plain label to keep a literal `%%`. |
 | `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
 | `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Preview and apply both require the current revision and readable bytes for attachments the snapshot reintroduces. Apply also requires `dryRun: false` and `confirmDocId` matching `docId`. |
