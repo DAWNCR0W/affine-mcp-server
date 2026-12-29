@@ -327,6 +327,7 @@ workspace root or page snapshot fails validation.
 | --- | --- |
 | `affine-mcp status --json` | Read the effective connection status in JSON |
 | `affine-mcp doctor` | Diagnose setup and connectivity problems |
+| `affine-mcp repair-doc-properties --workspace-id ID` | [Preview a repair](docs/tool-reference.md#repair-incomplete-document-properties) for incomplete pre-3.8.4 property history |
 | `affine-mcp workspaces [--json]` | See accessible workspaces and the saved default |
 | `affine-mcp show-config` | Inspect effective settings with secrets redacted |
 | `affine-mcp config-path` | Locate the saved config |

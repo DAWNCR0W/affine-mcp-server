@@ -5,7 +5,9 @@ export function incompleteSnapshot(guid: string) {
   return new ToolFailure(
     `AFFiNE did not return a complete snapshot for ${guid}.`,
     "doc_property_snapshot_unconfirmed",
-    "Check workspace sync and permissions. Do not write to an incomplete table.",
+    guid.endsWith("$docProperties") && guid !== "db$docProperties"
+      ? "Check sync and permissions. For pre-3.8.4 writes, preview with affine-mcp repair-doc-properties --workspace-id <id>. Review changes before applying."
+      : "Check workspace sync and permissions. Do not write to an incomplete table.",
   );
 }
 

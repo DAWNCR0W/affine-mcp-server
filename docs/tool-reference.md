@@ -566,6 +566,24 @@ If `docProperties` depends on a missing update from versions 2.2.0 through 3.8.3
 
 Custom properties use AFFiNE's workspace-scoped tables. To recover values written by versions before 3.8.4, call `list_doc_properties` with `includeLegacy: true`. Its separate `legacy` object contains the old definitions, decoded properties, and orphan values. If AFFiNE denies reads of the unscoped tables, the response includes the native results and `legacyUnavailable: true`. This read never imports or modifies data, so cleared native values, deleted definitions, and creator metadata stay intact. To restore an old value in AFFiNE, use `create_custom_property` for its definition and `set_doc_property` with the returned new property ID and the recovered value. Existing native properties are not automatically overwritten.
 
+#### Repair incomplete document properties
+
+Use this CLI command only for a workspace with property edits from 2.2.0 through 3.8.3. The account needs access to the whole properties table. Back up the workspace and pause editing before applying a repair.
+
+```bash
+affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID
+```
+
+The preview reads both tables if needed. It returns JSON with `needsRepair`, the proposed `changes` and a `revision` when a repair is possible. Treat the output as private. It may contain document IDs, property values and account IDs. Review each change, including built-in fields such as `updatedBy`. Resolving concurrent edits can change a visible value, and the winning value may be older. If the preview is correct, replace both placeholders below.
+
+```bash
+affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID --apply --expected-revision REVISION
+```
+
+The command sends only the missing deletion history and verifies the result against a fresh native read. It leaves the legacy table intact. The preview expires when either input changes. The server cannot lock out concurrent edits. If verification fails, inspect the workspace and preview again before retrying. Repeating the command on a complete table makes no changes.
+
+This command cannot repair a missing workspace root, missing property definitions, or gaps that require importing live legacy data. If the preview fails, check permissions and sync status before considering a restore from backup. Use `includeLegacy` to inspect old values separately when the native table is readable. The CLI respects the configured workspace, document and tool restrictions. Applying requires both `set_doc_property` and `clear_doc_property` in addition to `list_doc_properties`.
+
 ### Markdown export
 
 | Tool | Purpose | Notes |

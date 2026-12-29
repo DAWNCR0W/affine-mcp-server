@@ -1995,6 +1995,65 @@ async function snippet(args: string[]) {
   console.log(target === "codex" ? codex : JSON.stringify({ claude: client, cursor: client, codex }, null, 2));
 }
 
+async function repairProperties(args: string[]) {
+  const remaining = [...args];
+  const workspaceId = consumeOption(remaining, "--workspace-id");
+  const expectedRevision = consumeOption(remaining, "--expected-revision");
+  const apply = consumeFlags(remaining, "--apply");
+  consumeFlags(remaining, "--json");
+  const options = args.filter(arg => arg.startsWith("--"));
+  if (remaining.length || new Set(options).size !== options.length) {
+    throw new CliError("Invalid or duplicate options. See 'affine-mcp repair-doc-properties --help'.");
+  }
+  if (!workspaceId || workspaceId.length > 256 || workspaceId === "." || workspaceId === ".."
+    || /^-|[\s\u0000-\u001f\u007f/\\,%?#]/u.test(workspaceId)) {
+    throw new CliError("Provide an explicit workspace ID with --workspace-id.");
+  }
+  if (apply !== (expectedRevision !== undefined) || (expectedRevision && !/^[a-f0-9]{64}$/.test(expectedRevision))) {
+    throw new CliError("Use --apply and --expected-revision together with the revision from a preview.");
+  }
+
+  try {
+    const config = loadConfig();
+    const { createEffectiveToolFilter } = await import("./toolSurface.js");
+    const filter = createEffectiveToolFilter(config);
+    // A repair spans the whole properties table, including deletions.
+    const required = ["list_doc_properties"];
+    if (apply) required.push("set_doc_property", "clear_doc_property");
+    for (const name of required) {
+      if (!filter.isEnabled(name)) {
+        throw new CliError("The current mode or access policy does not permit this workspace operation.");
+      }
+      filter.accessPolicy.assertAllowed(name, { workspaceId });
+    }
+    if (apply) {
+      assertOAuthServiceWritePolicy({
+        authMode: config.authMode,
+        allowServiceWrites: config.oauthAllowServiceWrites,
+        enabledWriteTools: filter.enabledWriteTools,
+      });
+    }
+    const { auth } = await resolveCliAuth(config);
+    const { repairDocProperties } = await import("./propertyRepair.js");
+    const result = await repairDocProperties({
+      workspaceId,
+      endpoint: config.graphqlEndpoint,
+      cookie: auth.cookie,
+      bearer: auth.token,
+      ...(apply && { expectedRevision }),
+    });
+    console.log(JSON.stringify(result, null, 2));
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    if (error instanceof ToolFailure) {
+      throw new CliError([error.message, error.recoveryGuidance].filter(Boolean).join(" "));
+    }
+    throw new CliError(apply
+      ? "Could not confirm the property repair. Check the workspace and run a fresh preview before retrying."
+      : "Could not preview the property repair. Check the configuration and realtime access with 'affine-mcp doctor'.");
+  }
+}
+
 function help(args: string[]) {
   if (args.length > 1) {
     throw new CliError("Usage: affine-mcp help [command]");
@@ -2052,6 +2111,11 @@ const COMMANDS: Record<string, CliCommandDefinition> = {
     summary: "Run local config and connectivity diagnostics",
     usage: "affine-mcp doctor [--json]",
     handler: doctor,
+  },
+  "repair-doc-properties": {
+    summary: "Preview a workspace property repair as JSON. Apply only with the preview revision.",
+    usage: "affine-mcp repair-doc-properties --workspace-id <id> [--apply --expected-revision <revision>] [--json]",
+    handler: repairProperties,
   },
   snippet: {
     summary: "Print ready-to-paste Claude/Cursor/Codex snippets",

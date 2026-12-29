@@ -131,6 +131,33 @@ const switchHelp = run("help workspace", [DIST_ENTRY, "help", "workspace"]);
 expectSuccess(switchHelp);
 expect(switchHelp.stdout.includes("affine-mcp workspace [workspace-id]"), "help workspace should print command usage");
 
+const repair = "repair-doc-properties";
+const repairHelp = run("repair help", [DIST_ENTRY, repair, "--help"]);
+expectSuccess(repairHelp);
+expect(repairHelp.stdout.includes("--workspace-id <id> [--apply --expected-revision <revision>]"),
+  "repair help should explain the explicit target and revision required for applying changes");
+const target = ["--workspace-id", "workspace-123"];
+const apply = [...target, "--apply", "--expected-revision", "a".repeat(64)];
+for (const args of [
+  [], ["--workspace-id", " "], [...target, "--apply"], [...target, "--expected-revision", "revision"],
+  [...target, ...target], [...apply, "--apply"], [...apply, "--expected-revision", "other"],
+  [...target, "--unknown"],
+]) {
+  const result = run("repair argument validation", [DIST_ENTRY, repair, ...args], { AFFINE_BASE_URL: "invalid-url" });
+  expectFailure(result);
+  expect(result.stderr.includes("--") && !result.stdout, "invalid repair arguments must fail before reading config");
+}
+for (const [args, env] of [
+  [target, { AFFINE_ALLOWED_WORKSPACES: "other-workspace" }],
+  [target, { AFFINE_ALLOWED_DOCUMENTS: "workspace-123/page" }],
+  [apply, { AFFINE_TOOL_PROFILE: "read_only" }],
+  [apply, { AFFINE_ALLOWED_TOOLS: "list_doc_properties,set_doc_property" }],
+]) {
+  const result = run("repair access policy", [DIST_ENTRY, repair, ...args, "--json"], env);
+  expectFailure(result);
+  expect(result.stderr.includes("access policy") && !result.stdout, "repair must respect workspace and tool restrictions");
+}
+
 expect(claudeSnippet.stderr.includes("copies credentials"), "--env snippet should warn about copied secrets");
 const defaultSnippet = run("snippet claude", [DIST_ENTRY, "snippet", "claude"]);
 expectSuccess(defaultSnippet);
@@ -150,6 +177,7 @@ for (const [args, reference] of [
   [["--help"], helpDist], [["config-path"], configPath], [["show-config", "--json"], showConfig],
   [["--help", "doctor"], commandHelp], [["-h", "doctor"], commandHelp], [["doctor", "--help"], commandHelp],
   [["help", "doctor"], commandHelp], [["snippet", "claude"], defaultSnippet], [["wat"], unknown],
+  [[repair, "--help"], repairHelp],
 ]) {
   const result = run("standalone " + args.join(" "), [offline, ...args]);
   expect(result.status === reference.status, result.label + " exit status changed: " + result.stderr);
@@ -192,6 +220,7 @@ console.log(JSON.stringify({
     "command-specific help flags",
     "help workspaces",
     "help workspace",
+    "property repair argument validation and access policy",
     "snippet snapshot warning",
     "standalone CLI without the server or dependency tree",
   ],
