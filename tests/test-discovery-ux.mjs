@@ -1590,6 +1590,87 @@ async function testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites() {
   } finally { await fixture.close(); }
 }
 
+async function testListDocPropertiesFillsGapFromUnscopedDocument() {
+  const workspaceId = "workspace-ux";
+  const docId = "doc-1";
+  const scopedId = `db$${workspaceId}$docProperties`;
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot([{ id: docId, title: "Task" }, { id: "doc-2", title: "Other" }]) });
+  const unscoped = new Y.Doc();
+  const scoped = new Y.Doc();
+  try {
+    const defs = encodePropertyRecords({ status: { id: "status", type: "text", name: "Status" } });
+    fixture.setDocumentSnapshot(`db$${workspaceId}$docCustomPropertyInfo`, defs);
+    fixture.setDocumentSnapshot("db$docCustomPropertyInfo", defs);
+    unscoped.getMap("doc-2").set("id", "doc-2");
+    unscoped.getMap("doc-2").set("custom:archived", "Old");
+    unscoped.getMap(docId).set("custom:status", "Draft");
+    unscoped.getMap(docId).set("custom:old", "Retired");
+    const unscopedUpdate = Y.encodeStateAsUpdate(unscoped);
+    Y.applyUpdate(scoped, unscopedUpdate);
+    const base = Y.encodeStateVector(scoped);
+    scoped.getMap("doc-2").set("id", "doc-2");
+    scoped.getMap("doc-2").set("custom:status", "Approved");
+    const gapped = Buffer.from(Y.encodeStateAsUpdate(scoped, base)).toString("base64");
+    const probe = new Y.Doc();
+    try {
+      Y.applyUpdate(probe, Buffer.from(gapped, "base64"));
+      assert.ok(probe.store.pendingStructs);
+    } finally { probe.destroy(); }
+
+    const list = () => fixture.registry.tools.get("list_doc_properties").handler({ docId });
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+
+    fixture.setDocumentSnapshot("db$docProperties", Buffer.from(unscopedUpdate).toString("base64"));
+    fixture.setDocumentLoadError("db$docProperties", { name: "DOC_ACTION_DENIED", message: "Access denied" });
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+    fixture.setDocumentLoadError("db$docProperties", undefined);
+    const native = parseResult(await list());
+    assert.equal(native.properties[0].set, false);
+    assert.deepEqual(native.orphanValues, []);
+    const inspect = args => fixture.registry.tools.get("list_doc_properties").handler(args).then(parseResult);
+    const both = await inspect({ docId, includeLegacy: true });
+    assert.equal(both.properties[0].value, null);
+    assert.equal(both.legacy.properties[0].value, "Draft");
+    assert.deepEqual(both.legacy.orphanValues, [{ propertyId: "old", value: "Retired" }]);
+    const recovered = await inspect({ docId: "doc-2" });
+    assert.equal(recovered.properties[0].value, "Approved");
+    assert.deepEqual(recovered.orphanValues, []);
+    assert.equal(fixture.documentSnapshot(scopedId), gapped);
+    assert.equal(fixture.pushCount, 0);
+
+    await assert.rejects(
+      fixture.registry.tools.get("clear_doc_property").handler({ docId, property: "status" }),
+      { code: "doc_property_snapshot_unconfirmed" },
+    );
+    assert.equal(fixture.pushCount, 0);
+
+    // A delete-only delta also needs the retired id, but not the adjacent value.
+    const deleting = new Y.Doc();
+    try {
+      Y.applyUpdate(deleting, unscopedUpdate);
+      deleting.getMap("doc-2").delete("id");
+      fixture.setDocumentSnapshot(scopedId, Buffer.from(Y.encodeStateAsUpdate(deleting, base)).toString("base64"));
+      assert.deepEqual((await inspect({ docId: "doc-2" })).orphanValues, []);
+    } finally { deleting.destroy(); }
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    for (const malformed of ["AAA=!", "AAAA", "AQ=="]) {
+      fixture.setDocumentSnapshot(scopedId, malformed);
+      await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+    }
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    fixture.requireExplicitMissing("db$docProperties", { conflictWithContent: true });
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+    fixture.requireExplicitMissing("db$docProperties");
+    fixture.setDocumentSnapshot("db$docProperties", gapped);
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+  } finally {
+    unscoped.destroy();
+    scoped.destroy();
+    await fixture.close();
+  }
+}
+
 async function testWorkspaceMetadataReadbackAndIncompleteHierarchy() {
   const workspaceId = "workspace-ux";
   const docId = "doc-1";
@@ -2116,6 +2197,7 @@ await testCollectionRulesOnlyReadRequiredLegacyTitles();
 await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();
 await testWorkspaceMetadataReadbackAndIncompleteHierarchy();
 await testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites();
+await testListDocPropertiesFillsGapFromUnscopedDocument();
 testMultipartHeaderFramingIsCaseInsensitive();
 await testDiscoveryWithMalformedWorkspaceTimestamps();
 await testUnicodeTitleDiscovery();

@@ -566,6 +566,8 @@ Use `set_doc_journal` with `workspaceId`, `docId`, and `date` to mark an existin
 
 The result includes `workspaceId`, `docId`, the resulting `date` (or `null`), and `updated`. To clear the assignment, call the same tool with `"date": null`. A custom date property cannot substitute for this native Journal field.
 
+If `docProperties` depends on a missing update from versions 2.2.0 through 3.8.3, `list_doc_properties` tries to reconstruct the deleted predecessors in memory. This can make pending native edits visible. It never copies live legacy values into the native result. If the old table is inaccessible or dependencies remain missing, the read fails with `doc_property_snapshot_unconfirmed`. Writes still require a complete native snapshot.
+
 Custom properties use AFFiNE's workspace-scoped tables. To recover values written by versions before 3.8.4, call `list_doc_properties` with `includeLegacy: true`. Its separate `legacy` object contains the old definitions, decoded properties, and orphan values. If AFFiNE denies reads of the unscoped tables, the response includes the native results and `legacyUnavailable: true`. This read never imports or modifies data, so cleared native values, deleted definitions, and creator metadata stay intact. To restore an old value in AFFiNE, use `create_custom_property` for its definition and `set_doc_property` with the returned new property ID and the recovered value. Existing native properties are not automatically overwritten.
 
 ### Markdown export
