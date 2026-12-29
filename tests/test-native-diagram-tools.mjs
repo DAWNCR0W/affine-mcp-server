@@ -30,6 +30,20 @@ try {
     assert.equal(sizes.nodes[i].height, sizes.nodes[i + 1].height);
   }
   const beforeRevision = (await fixture.call("get_doc_revision")).revision;
+  const mindmap = await fixture.call("mermaid_to_canvas", {
+    source: 'mindmap\n  Root\n    Child %% note\n    "Keep %% literal"',
+    origin,
+  });
+  assert.deepEqual(mindmap.nodes.map(node => node.label), ["Root", "Child", "Keep %% literal"]);
+  const directive = await fixture.raw("mermaid_to_canvas", {
+    source: "mindmap\n  Root\n    Child %%{init: {}}%%",
+    mode: "apply",
+    expectedRevision: beforeRevision,
+  });
+  assert.equal(directive.structuredContent.code, "UNSUPPORTED_SYNTAX");
+  assert.equal(directive.structuredContent.details.line, 3);
+  assert.equal(fixture.pushes, 0);
+
   const preview = await fixture.call("mermaid_to_canvas", input);
   assert.equal(preview.mode, "preview");
   assert.equal(preview.revision, beforeRevision);
