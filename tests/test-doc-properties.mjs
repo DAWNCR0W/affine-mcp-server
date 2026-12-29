@@ -15,6 +15,7 @@ import { testResourceName, testTempPath } from './require-destructive-test-safet
  */
 import assert from "node:assert/strict";
 import * as Y from "yjs";
+import { repairDocProperties } from "../dist/propertyRepair.js";
 import { acquireCredentials } from "./acquire-credentials.mjs";
 import { connectWorkspaceSocket, joinWorkspace, loadDoc, pushDocUpdate, wsUrlFromGraphQLEndpoint } from "../dist/ws.js";
 import path from "node:path";
@@ -313,6 +314,38 @@ async function main() {
         const restored = await call("create_custom_property", { workspaceId, name: "Recovered legacy only", type: "text" });
         await setWithRetry({ workspaceId, docId, property: restored.propertyId, value: legacy.properties.find(p => p.propertyId === legacyOnlyId).value });
         await readProperty(workspaceId, docId, restored.propertyId, p => p?.value === "Recover me", "explicit legacy recovery");
+
+        // Reproduce the split history in this test's disposable workspace only.
+        // Older writers sent id and value together. AFFiNE then sent its own
+        // overwrite without the predecessor to the workspace-scoped table.
+        const oldWriter = new Y.Doc();
+        const editor = new Y.Doc();
+        try {
+          oldWriter.getMap(docId).set("id", docId);
+          oldWriter.getMap(docId).set("custom:retired", "Legacy only");
+          const oldUpdate = Y.encodeStateAsUpdate(oldWriter);
+          await pushDocUpdate(socket, workspaceId, "db$docProperties", Buffer.from(oldUpdate).toString("base64"));
+          Y.applyUpdate(editor, oldUpdate);
+          const vector = Y.encodeStateVector(editor);
+          editor.getMap(docId).set("id", docId);
+          editor.getMap(docId).set("custom:pending", "Native edit");
+          const edit = Y.encodeStateAsUpdate(editor, vector);
+          await pushDocUpdate(socket, workspaceId, `db$${workspaceId}$docProperties`, Buffer.from(edit).toString("base64"));
+          const options = { workspaceId, cookie, endpoint: `${BASE_URL}/graphql` };
+          const plan = await repairDocProperties(options);
+          assert.equal(plan.needsRepair, true);
+          assert.ok(plan.changes.some(c => c.key === "custom:pending" && c.after === "Native edit"));
+          const visible = await call("list_doc_properties", { workspaceId, docId });
+          assert.deepEqual(visible.orphanValues, [{ propertyId: "pending", value: "Native edit" }]);
+          const applied = await repairDocProperties({ ...options, expectedRevision: plan.revision });
+          assert.equal(applied.applied, true);
+          assert.equal((await repairDocProperties(options)).needsRepair, false);
+          assert.deepEqual(await call("list_doc_properties", { workspaceId, docId }), visible);
+          console.log("    Verified missing predecessor recovery and native readback");
+        } finally {
+          oldWriter.destroy();
+          editor.destroy();
+        }
       } finally { socket.disconnect(); }
     }
 

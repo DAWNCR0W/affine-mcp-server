@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Preview and verify repairs for missing pre-3.8.4 property history with `affine-mcp repair-doc-properties`. Applying requires an explicit workspace and the preview revision.
+
 ### Fixed
 - Show the requested callout icon in AFFiNE. The icon is now stored in `prop:icon` instead of `prop:icon.type` and `prop:icon.unicode`, which the editor ignored. Callouts written by earlier releases still read back, and setting `calloutIcon` on one repairs it.
 - Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.

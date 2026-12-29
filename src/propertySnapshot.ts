@@ -5,7 +5,9 @@ export function incompleteSnapshot(guid: string) {
   return new ToolFailure(
     `AFFiNE did not return a complete snapshot for ${guid}.`,
     "doc_property_snapshot_unconfirmed",
-    "Check workspace sync and permissions. Do not write to an incomplete table.",
+    guid.endsWith("$docProperties") && guid !== "db$docProperties"
+      ? "Check sync and permissions. For pre-3.8.4 writes, preview with affine-mcp repair-doc-properties --workspace-id <id>. Review changes before applying."
+      : "Check workspace sync and permissions. Do not write to an incomplete table.",
   );
 }
 
@@ -44,6 +46,7 @@ export function recoverPropertyDependencies(doc: Y.Doc, guid: string, legacyBase
     applySnapshot(legacy, "db$docProperties", legacyBase64);
     checkSnapshot(legacy, "db$docProperties");
     const deleted = Y.decodeUpdateV2(doc.store.pendingDs).ds;
+    const pending = doc.store.pendingStructs && Y.parseUpdateMetaV2(doc.store.pendingStructs.update).from;
     const prefixes = new Map<number, number>();
     const tombstones = Y.createDeleteSet();
     const required: Y.ID[] = [];
@@ -56,13 +59,20 @@ export function recoverPropertyDependencies(doc: Y.Doc, guid: string, legacyBase
       const from = prefixes.get(client) ?? 0;
       if (clock < from) continue;
       // Never replace native history or generate a deletion for a live key.
-      if (doc.store.clients.has(client) || clock >= Y.getState(legacy.store, client)) throw incompleteSnapshot(guid);
+      if (clock >= (pending?.get(client) ?? Infinity) || clock >= Y.getState(legacy.store, client)) {
+        throw incompleteSnapshot(guid);
+      }
+      const integrated = Y.getState(doc.store, client);
       for (let index = from; index <= clock; index++) {
         const id = Y.createID(client, index);
         const item = Y.getItem(legacy.store, id);
+        // A later native edit can depend on the second clock of a writer
+        // whose first (id) clock was restored by an earlier repair.
+        const alreadyDeleted = index < integrated && Y.getItem(doc.store, id).deleted;
+        if (index < integrated && !alreadyDeleted) throw incompleteSnapshot(guid);
         if (!(item instanceof Y.Item) || item.length !== 1 || !(item.parent instanceof Y.AbstractType)
           || item.parent.parent !== null || !(item.parentSub === "id" || item.parentSub?.startsWith("custom:"))
-          || !(item.deleted || Y.isDeleted(deleted, id))) throw incompleteSnapshot(guid);
+          || !(alreadyDeleted || item.deleted || Y.isDeleted(deleted, id))) throw incompleteSnapshot(guid);
         if (item.origin) required.push(item.origin);
         if (item.rightOrigin) required.push(item.rightOrigin);
       }

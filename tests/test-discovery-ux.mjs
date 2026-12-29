@@ -2,6 +2,8 @@
 import { testTempPath } from "./require-destructive-test-safety.mjs";
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
@@ -245,6 +247,7 @@ async function createRealtimeFixture({ workspaceId = "workspace-ux", rootSnapsho
 
   return {
     registry,
+    endpoint,
     documentLoads,
     get rootSnapshot() { return currentRootSnapshot; },
     setRootSnapshot(snapshot) {
@@ -1590,6 +1593,98 @@ async function testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites() {
   } finally { await fixture.close(); }
 }
 
+async function testPropertyRepairCommand() {
+  const workspaceId = "workspace-ux";
+  const scopedId = `db$${workspaceId}$docProperties`;
+  const docId = "doc-1";
+  const fixture = await createRealtimeFixture({ rootSnapshot: encodeWorkspaceRoot([{ id: docId }]) });
+  const old = new Y.Doc();
+  const native = new Y.Doc();
+  const { repairDocProperties } = await import("../dist/propertyRepair.js");
+  const options = { workspaceId, endpoint: fixture.endpoint };
+  const run = async (...args) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      "dist/index.js", "repair-doc-properties", "--workspace-id", workspaceId, ...args,
+    ], {
+      timeout: 15000,
+      env: {
+        PATH: process.env.PATH, XDG_CONFIG_HOME: testTempPath("repair-cli"),
+        AFFINE_BASE_URL: new URL(fixture.endpoint).origin, AFFINE_API_TOKEN: "ut_fixture_token",
+        AFFINE_GRAPHQL_PATH: new URL(fixture.endpoint).pathname,
+        AFFINE_WS_JOIN_MODE: "legacy",
+      },
+    });
+    return JSON.parse(stdout);
+  };
+  try {
+    old.getMap(docId).set("id", docId);
+    old.getMap(docId).set("custom:obsolete", "Legacy only");
+    const savedLegacy = Buffer.from(Y.encodeStateAsUpdate(old)).toString("base64");
+    fixture.setDocumentSnapshot("db$docProperties", savedLegacy);
+    Y.applyUpdate(native, Y.encodeStateAsUpdate(old));
+    const base = Y.encodeStateVector(native);
+    native.getMap(docId).set("id", docId);
+    native.getMap(docId).set("custom:status", "Ready");
+    const gapped = Buffer.from(Y.encodeStateAsUpdate(native, base)).toString("base64");
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    const preview = await run();
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.needsRepair, true);
+    assert.match(preview.revision, /^[a-f0-9]{64}$/);
+    assert.deepEqual(preview.changes.find(c => c.key === "custom:status"),
+      { docId, key: "custom:status", wasSet: false, isSet: true, after: "Ready" });
+    assert.equal(preview.changes.some(c => c.key === "custom:obsolete"), false);
+    const apply = () => repairDocProperties({ ...options, expectedRevision: preview.revision });
+    native.getMap(docId).set("custom:status", "Updated");
+    fixture.setDocumentSnapshot(scopedId, Buffer.from(Y.encodeStateAsUpdate(native, base)).toString("base64"));
+    await assert.rejects(apply(), { code: "property_repair_stale" });
+    assert.equal(fixture.pushCount, 0);
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    fixture.setPushSnapshotOverride(encodePropertyRecords({ [docId]: { id: docId, "custom:status": "Ready" } }));
+    await assert.rejects(apply(), { code: "property_repair_unconfirmed" });
+    assert.equal(fixture.pushCount, 1, "do not retry an unconfirmed push");
+    fixture.setPushSnapshotOverride();
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    const applied = await run("--apply", "--expected-revision", preview.revision);
+    assert.equal(applied.applied, true);
+    assert.deepEqual(applied.changes, preview.changes);
+    assert.deepEqual(readPropertyRecords(fixture.documentSnapshot(scopedId)), {
+      [docId]: { id: docId, "custom:status": "Ready" },
+    });
+    assert.equal(fixture.documentSnapshot("db$docProperties"), savedLegacy);
+    fixture.setDocumentLoadError("db$docProperties", { name: "DOC_ACTION_DENIED" });
+    assert.equal((await apply()).needsRepair, false);
+    assert.equal(fixture.pushCount, 2, "repeat repair is a no-op");
+    const clear = fixture.registry.tools.get("clear_doc_property").handler;
+    await clear({ docId, property: "status" });
+    assert.equal(fixture.pushCount, 3, "native writes resume after repair");
+
+    // A client still holding the pre-3.8.4 record can open a second gap by
+    // overwriting the old value after the earlier id repair.
+    fixture.setDocumentLoadError("db$docProperties", undefined);
+    const editor = new Y.Doc();
+    try {
+      const repaired = Buffer.from(fixture.documentSnapshot(scopedId), "base64");
+      Y.applyUpdate(editor, Buffer.from(savedLegacy, "base64"));
+      Y.applyUpdate(editor, repaired);
+      const start = Y.encodeStateVector(editor);
+      editor.getMap(docId).set("custom:obsolete", "Current");
+      const delta = Y.encodeStateAsUpdate(editor, start);
+      fixture.setDocumentSnapshot(scopedId, Buffer.from(Y.mergeUpdates([repaired, delta])).toString("base64"));
+      const next = await repairDocProperties(options);
+      assert.equal(next.needsRepair, true);
+      assert.equal((await repairDocProperties({ ...options, expectedRevision: next.revision })).applied, true);
+      assert.deepEqual(readPropertyRecords(fixture.documentSnapshot(scopedId)), {
+        [docId]: { id: docId, "custom:obsolete": "Current" },
+      });
+    } finally { editor.destroy(); }
+  } finally {
+    old.destroy();
+    native.destroy();
+    await fixture.close();
+  }
+}
+
 async function testListDocPropertiesFillsGapFromUnscopedDocument() {
   const workspaceId = "workspace-ux";
   const docId = "doc-1";
@@ -2198,6 +2293,7 @@ await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();
 await testWorkspaceMetadataReadbackAndIncompleteHierarchy();
 await testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites();
 await testListDocPropertiesFillsGapFromUnscopedDocument();
+await testPropertyRepairCommand();
 testMultipartHeaderFramingIsCaseInsensitive();
 await testDiscoveryWithMalformedWorkspaceTimestamps();
 await testUnicodeTitleDiscovery();
