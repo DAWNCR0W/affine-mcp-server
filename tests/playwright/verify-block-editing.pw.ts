@@ -86,7 +86,7 @@ test.beforeAll(() => {
     throw new Error('State file is missing the authenticated creator identity');
   }
   if (!state.calloutBlockId || !state.calloutIcon) {
-    throw new Error('State file is missing the callout block ID or expected emoji');
+    throw new Error('State file is missing the callout block ID or expected emoji. Run "npm run test:block-editing" again.');
   }
   if (!Number.isFinite(state.updatedDate) || state.updatedDate <= 0) {
     throw new Error('State file is missing a valid root meta.pages[].updatedDate');
