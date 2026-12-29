@@ -1,5 +1,30 @@
 # Release Notes
 
+## Version 3.22.0 (2026-12-29)
+
+### Read and repair incomplete document properties
+
+If a workspace used `set_doc_property` in versions 2.2.0 through 3.8.3, later edits can depend on records missing from the workspace properties table. This can make `list_doc_properties` fail for every page. The tool now tries to reconstruct those deleted records in memory. It keeps unrelated legacy values out of the native result. Use `includeLegacy: true` to inspect them separately.
+
+Property writes still need a complete native table. To preview a permanent repair, run `affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID`. The JSON output may contain private values. Back up the workspace and review the proposed changes. Resolving pending edits can change visible values. Follow the [repair instructions](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.22.0/docs/tool-reference.md#repair-incomplete-document-properties) to apply the reviewed revision and verify the result.
+
+Thanks to [@0x-Yang](https://github.com/0x-Yang) for tracing [#602](https://github.com/DAWNCR0W/affine-mcp-server/issues/602) and [@anubhavlal07](https://github.com/anubhavlal07) for [#603](https://github.com/DAWNCR0W/affine-mcp-server/pull/603).
+
+### Show the requested callout icon in AFFiNE
+
+New and edited callouts now store the emoji where the editor reads it. For an older callout that still shows a light bulb, set `calloutIcon` to the desired emoji again with `update_block` or `update_blocks`. Thanks to [@zombie241088](https://github.com/zombie241088) for [#600](https://github.com/DAWNCR0W/affine-mcp-server/issues/600) and [@therajchhetri](https://github.com/therajchhetri) for [#601](https://github.com/DAWNCR0W/affine-mcp-server/pull/601).
+
+### Keep comments out of mindmap labels
+
+In a Mermaid mindmap, `Child %% note` now displays as `Child`. Quote the label to keep a literal `%%`. Unsupported `%%{` directives are rejected before any canvas changes. Thanks to [@hunar2006](https://github.com/hunar2006) for [#604](https://github.com/DAWNCR0W/affine-mcp-server/pull/604).
+
+### Upgrade from 3.21.0
+
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.22.0`, restart the MCP server and check `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.22.0`. Stop the old container and rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.22.0/README.md#docker-and-http) with the same environment, port mappings and mounted volumes.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.22.0`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
+- All 146 tool names and the default protocol remain unchanged. The project lockfile now uses MCP SDK 1.32.3.
+
 ## Version 3.21.0 (2026-12-21)
 
 ### Align images and other blocks
