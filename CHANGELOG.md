@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Recover document properties after repeated edits to the same field when earlier history is split between tables. `list_doc_properties` and the repair preview no longer reject these edits as `doc_property_snapshot_unconfirmed` ([#602](https://github.com/DAWNCR0W/affine-mcp-server/issues/602)).
+
 ## [3.22.0] - 2026-12-29
 
 ### Added
