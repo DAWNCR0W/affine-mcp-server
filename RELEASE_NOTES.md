@@ -1,5 +1,22 @@
 # Release Notes
 
+## Version 3.22.1 (2026-12-29)
+
+### Read document properties after repeated edits
+
+In workspaces with property history split across the old and current tables, editing the same field twice could cause `list_doc_properties` and the repair preview to fail for every document. Version 3.22.0 looked for earlier edits in the old table even when they were already waiting in the current table. Version 3.22.1 recovers the missing predecessors and lets Yjs replay those edits. A genuinely incomplete history still returns `doc_property_snapshot_unconfirmed`.
+
+After upgrading, retry `list_doc_properties` and preview with `affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID`. Both operations are read-only. You can verify the fix without applying a repair. Keep preview output private. If you need to restore writes, back up the workspace, pause editing and review the [repair instructions](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.22.1/docs/tool-reference.md#repair-incomplete-document-properties) first.
+
+Thanks to [@0x-Yang](https://github.com/0x-Yang) for retesting [#602](https://github.com/DAWNCR0W/affine-mcp-server/issues/602) on self-hosted AFFiNE 0.27.4 and isolating the two-write case fixed in [#608](https://github.com/DAWNCR0W/affine-mcp-server/pull/608).
+
+### Upgrade from 3.22.0
+
+- **npm** — Use Node.js 20.18.1 or later. Run `npm install -g affine-mcp-server@3.22.1`, restart the MCP server and check `affine-mcp --version` and `affine-mcp doctor`.
+- **Docker** — Run `docker pull ghcr.io/dawncr0w/affine-mcp-server:3.22.1`. Stop the old container and rename it if you want to reuse its name. [Create a new container](https://github.com/DAWNCR0W/affine-mcp-server/blob/v3.22.1/README.md#docker-and-http) with the same environment, port mappings and mounted volumes.
+- **Docker checks** — Replace `CONTAINER` with the new container name or ID. Run `docker exec CONTAINER node /app/bin/affine-mcp --version` and expect `3.22.1`. For HTTP deployments, check `/healthz` and `/readyz` from your private network.
+- All 146 tool names, schemas and annotations remain unchanged.
+
 ## Version 3.22.0 (2026-12-29)
 
 ### Read and repair incomplete document properties
