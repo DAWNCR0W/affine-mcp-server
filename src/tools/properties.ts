@@ -1,3 +1,4 @@
+import { applySnapshot, checkSnapshot, recoverPropertyDependencies } from "../propertySnapshot.js";
 import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -257,25 +258,6 @@ export function registerPropertyTools(
     return id;
   }
 
-  function applyPropertySnapshot(doc: Y.Doc, base64: string): void {
-    try {
-      Y.applyUpdate(doc, Buffer.from(base64, "base64"));
-    } catch {
-      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
-    }
-  }
-
-  function assertCompletePropertySnapshot(doc: Y.Doc): void {
-    if (doc.store.pendingStructs || doc.store.pendingDs) {
-      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
-    }
-  }
-
-  function applyCompletePropertySnapshot(doc: Y.Doc, base64: string): void {
-    applyPropertySnapshot(doc, base64);
-    assertCompletePropertySnapshot(doc);
-  }
-
   /** Load a WorkspaceDB sub-doc by guid and return it with its local-transaction capture. */
   async function loadSubdoc(
     socket: any,
@@ -288,12 +270,12 @@ export function registerPropertyTools(
     try {
       let existed = false;
       if (snapshot.missing) {
-        applyPropertySnapshot(doc, snapshot.missing);
+        applySnapshot(doc, guid, snapshot.missing);
         if (options.fillFromUnscoped && (doc.store.pendingStructs || doc.store.pendingDs)) {
           const unscoped = await loadDoc(socket, workspaceId, options.fillFromUnscoped).catch(() => undefined);
-          if (unscoped?.missing) applyPropertySnapshot(doc, unscoped.missing);
+          if (unscoped?.missing) recoverPropertyDependencies(doc, guid, unscoped.missing);
         }
-        assertCompletePropertySnapshot(doc);
+        checkSnapshot(doc, guid);
         existed = true;
       }
       return { doc, pendingUpdate: captureDocUpdate(doc), existed };
@@ -347,7 +329,8 @@ export function registerPropertyTools(
     }
     const wsDoc = new Y.Doc();
     try {
-      applyCompletePropertySnapshot(wsDoc, snapshot.missing);
+      applySnapshot(wsDoc, "workspace root", snapshot.missing);
+      checkSnapshot(wsDoc, "workspace root");
       const pages = wsDoc.getMap("meta").get("pages");
       const page = pages instanceof Y.Array
         ? pages.toArray().find((p: unknown) => p instanceof Y.Map && p.get("id") === docId)
