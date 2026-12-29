@@ -1658,6 +1658,26 @@ async function testPropertyRepairCommand() {
     const clear = fixture.registry.tools.get("clear_doc_property").handler;
     await clear({ docId, property: "status" });
     assert.equal(fixture.pushCount, 3, "native writes resume after repair");
+
+    // A client still holding the pre-3.8.4 record can open a second gap by
+    // overwriting the old value after the earlier id repair.
+    fixture.setDocumentLoadError("db$docProperties", undefined);
+    const editor = new Y.Doc();
+    try {
+      const repaired = Buffer.from(fixture.documentSnapshot(scopedId), "base64");
+      Y.applyUpdate(editor, Buffer.from(savedLegacy, "base64"));
+      Y.applyUpdate(editor, repaired);
+      const start = Y.encodeStateVector(editor);
+      editor.getMap(docId).set("custom:obsolete", "Current");
+      const delta = Y.encodeStateAsUpdate(editor, start);
+      fixture.setDocumentSnapshot(scopedId, Buffer.from(Y.mergeUpdates([repaired, delta])).toString("base64"));
+      const next = await repairDocProperties(options);
+      assert.equal(next.needsRepair, true);
+      assert.equal((await repairDocProperties({ ...options, expectedRevision: next.revision })).applied, true);
+      assert.deepEqual(readPropertyRecords(fixture.documentSnapshot(scopedId)), {
+        [docId]: { id: docId, "custom:obsolete": "Current" },
+      });
+    } finally { editor.destroy(); }
   } finally {
     old.destroy();
     native.destroy();
