@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-12-29
+
 ### Added
 - Preview and verify repairs for missing pre-3.8.4 property history with `affine-mcp repair-doc-properties`. Applying requires an explicit workspace and the preview revision.
 
@@ -14,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Show the requested callout icon in AFFiNE. The icon is now stored in `prop:icon` instead of `prop:icon.type` and `prop:icon.unicode`, which the editor ignored. Callouts written by earlier releases still read back, and setting `calloutIcon` on one repairs it.
 - Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.
 - Let `list_doc_properties` fill gaps in the workspace `docProperties` snapshot from the unscoped `db$docProperties` document. The read is still rejected if the snapshot stays incomplete, and writes are unchanged.
+
+### Changed
+- Update the project lockfile to MCP SDK 1.32.3, Playwright 1.66.1 and TypeScript 7.1.2.
 
 ## [3.21.0] - 2026-12-21
 
@@ -1294,4 +1299,5 @@ Document create/edit/delete is now supported. These are synchronized to real AFF
 [3.19.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.19.0
 [3.20.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.20.0
 [3.21.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.21.0
-[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.21.0...HEAD
+[3.22.0]: https://github.com/dawncr0w/affine-mcp-server/releases/tag/v3.22.0
+[Unreleased]: https://github.com/dawncr0w/affine-mcp-server/compare/v3.22.0...HEAD
