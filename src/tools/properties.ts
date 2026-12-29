@@ -1,4 +1,4 @@
-import { applySnapshot, checkSnapshot, recoverPropertyDependencies } from "../propertySnapshot.js";
+import { applySnapshot, checkSnapshot, incompleteSnapshot, recoverPropertyDependencies } from "../propertySnapshot.js";
 import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -269,11 +269,12 @@ export function registerPropertyTools(
     const doc = new Y.Doc();
     try {
       let existed = false;
+      if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot(guid);
       if (snapshot.missing) {
         applySnapshot(doc, guid, snapshot.missing);
         if (options.fillFromUnscoped && (doc.store.pendingStructs || doc.store.pendingDs)) {
           const unscoped = await loadDoc(socket, workspaceId, options.fillFromUnscoped).catch(() => undefined);
-          if (unscoped?.missing) recoverPropertyDependencies(doc, guid, unscoped.missing);
+          if (unscoped?.missing && !unscoped.notFound) recoverPropertyDependencies(doc, guid, unscoped.missing);
         }
         checkSnapshot(doc, guid);
         existed = true;
@@ -324,6 +325,7 @@ export function registerPropertyTools(
   /** Throw if the workspace root or the docId is not found in workspace metadata. */
   async function assertDocExists(socket: any, workspaceId: string, docId: string, requireActive = false) {
     const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot("workspace root");
     if (!snapshot.missing) {
       throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
     }

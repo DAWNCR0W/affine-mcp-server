@@ -15,7 +15,13 @@ export function checkSnapshot(doc: Y.Doc, guid: string) {
 
 export function applySnapshot(doc: Y.Doc, guid: string, base64: string) {
   try {
-    Y.applyUpdate(doc, Buffer.from(base64, "base64"));
+    const arr = Buffer.from(base64, "base64");
+    if (arr.toString("base64") !== base64) throw incompleteSnapshot(guid);
+    // readUpdate exposes the decoder position, so an empty update followed by
+    // trailing or truncated data cannot pass as a complete property table.
+    const decoder = { arr, pos: 0 };
+    Y.readUpdate(decoder, doc);
+    if (decoder.pos !== arr.length) throw incompleteSnapshot(guid);
   } catch {
     throw incompleteSnapshot(guid);
   }

@@ -1654,6 +1654,14 @@ async function testListDocPropertiesFillsGapFromUnscopedDocument() {
       assert.deepEqual((await inspect({ docId: "doc-2" })).orphanValues, []);
     } finally { deleting.destroy(); }
     fixture.setDocumentSnapshot(scopedId, gapped);
+    for (const malformed of ["AAA=!", "AAAA", "AQ=="]) {
+      fixture.setDocumentSnapshot(scopedId, malformed);
+      await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+    }
+    fixture.setDocumentSnapshot(scopedId, gapped);
+    fixture.requireExplicitMissing("db$docProperties", { conflictWithContent: true });
+    await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
+    fixture.requireExplicitMissing("db$docProperties");
     fixture.setDocumentSnapshot("db$docProperties", gapped);
     await assert.rejects(list(), { code: "doc_property_snapshot_unconfirmed" });
   } finally {
