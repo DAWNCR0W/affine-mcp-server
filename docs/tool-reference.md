@@ -507,6 +507,10 @@ child paragraph, the edit adds one. Pass a plain string or rich-text deltas.
 Use a single target ID for the paragraph's text in a batch, either the
 callout or its child paragraph.
 
+If an older callout shows 💡 in AFFiNE while `read_doc` returns a different
+emoji, set `calloutIcon` to that emoji again with `update_block` or
+`update_blocks`. This saves the icon in the format the editor reads.
+
 All `read_doc` views and editing snapshots include `calloutIcon` and
 `calloutColor` for callouts. `calloutIcon` is `null` for an absent icon or
 a named AFFiNE icon. `calloutColor` is `null` when unset. In `read_doc`, the
@@ -562,7 +566,27 @@ Use `set_doc_journal` with `workspaceId`, `docId`, and `date` to mark an existin
 
 The result includes `workspaceId`, `docId`, the resulting `date` (or `null`), and `updated`. To clear the assignment, call the same tool with `"date": null`. A custom date property cannot substitute for this native Journal field.
 
+If `docProperties` depends on a missing update from versions 2.2.0 through 3.8.3, `list_doc_properties` tries to reconstruct the deleted predecessors in memory. This can make pending native edits visible. It never copies live legacy values into the native result. If the old table is inaccessible or dependencies remain missing, the read fails with `doc_property_snapshot_unconfirmed`. Writes still require a complete native snapshot.
+
 Custom properties use AFFiNE's workspace-scoped tables. To recover values written by versions before 3.8.4, call `list_doc_properties` with `includeLegacy: true`. Its separate `legacy` object contains the old definitions, decoded properties, and orphan values. If AFFiNE denies reads of the unscoped tables, the response includes the native results and `legacyUnavailable: true`. This read never imports or modifies data, so cleared native values, deleted definitions, and creator metadata stay intact. To restore an old value in AFFiNE, use `create_custom_property` for its definition and `set_doc_property` with the returned new property ID and the recovered value. Existing native properties are not automatically overwritten.
+
+#### Repair incomplete document properties
+
+Use this CLI command only for a workspace with property edits from 2.2.0 through 3.8.3. The account needs access to the whole properties table. Back up the workspace and pause editing before applying a repair.
+
+```bash
+affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID
+```
+
+The preview reads both tables if needed. It returns JSON with `needsRepair`, the proposed `changes` and a `revision` when a repair is possible. Treat the output as private. It may contain document IDs, property values and account IDs. Review each change, including built-in fields such as `updatedBy`. Resolving concurrent edits can change a visible value, and the winning value may be older. If the preview is correct, replace both placeholders below.
+
+```bash
+affine-mcp repair-doc-properties --workspace-id WORKSPACE_ID --apply --expected-revision REVISION
+```
+
+The command sends only the missing deletion history and verifies the result against a fresh native read. It leaves the legacy table intact. The preview expires when either input changes. The server cannot lock out concurrent edits. If verification fails, inspect the workspace and preview again before retrying. Repeating the command on a complete table makes no changes.
+
+This command cannot repair a missing workspace root, missing property definitions, or gaps that require importing live legacy data. If the preview fails, check permissions and sync status before considering a restore from backup. Use `includeLegacy` to inspect old values separately when the native table is readable. The CLI respects the configured workspace, document and tool restrictions. Applying requires both `set_doc_property` and `clear_doc_property` in addition to `list_doc_properties`.
 
 ### Markdown export
 
@@ -790,7 +814,7 @@ See the [partial edits](markdown-patch.md), [database sync](database-sync.md), [
 | `upsert_database_rows` | Sync rows by an external key | Previews insertions and updates by default. Apply with `dryRun: false` and the current `expectedRevision`. |
 | `import_database_csv` | Sync CSV rows by a key column | Preview is the default. Apply with `dryRun: false` and the current `expectedRevision`. Blank cells leave existing values in place. |
 | `export_database_csv` | Export selected database columns | Use `offset: 0` and an optional `limit` for [pages of up to 200 rows](database-sync.md#read-or-export-in-pages). Each page includes the column ID header. |
-| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview the diagram before applying |
+| `mermaid_to_canvas` | Create editable shapes and connectors from Mermaid | Preview before applying. In a [mindmap](mermaid.md#mindmaps), quote a plain label to keep a literal `%%`. |
 | `auto_layout_canvas` | Arrange existing diagram elements | Preserves fixed nodes and avoids obstacles |
 | `create_doc_snapshot` | Capture a temporary native document snapshot | The server holds the snapshot in memory |
 | `revert_doc_snapshot` | Restore a document snapshot | Preview by default. Preview and apply both require the current revision and readable bytes for attachments the snapshot reintroduces. Apply also requires `dryRun: false` and `confirmDocId` matching `docId`. |

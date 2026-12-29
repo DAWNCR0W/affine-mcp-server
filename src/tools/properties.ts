@@ -1,3 +1,4 @@
+import { applySnapshot, checkSnapshot, incompleteSnapshot, recoverPropertyDependencies } from "../propertySnapshot.js";
 import { captureDocUpdate, type DocUpdateCapture } from "../util/docUpdate.js";
 import { z } from "zod/v3";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -257,29 +258,25 @@ export function registerPropertyTools(
     return id;
   }
 
-  function applyCompletePropertySnapshot(doc: Y.Doc, base64: string): void {
-    try {
-      Y.applyUpdate(doc, Buffer.from(base64, "base64"));
-    } catch {
-      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
-    }
-    if (doc.store.pendingStructs || doc.store.pendingDs) {
-      throw new ToolFailure("AFFiNE did not return a complete property snapshot.", "doc_property_snapshot_unconfirmed");
-    }
-  }
-
   /** Load a WorkspaceDB sub-doc by guid and return it with its local-transaction capture. */
   async function loadSubdoc(
     socket: any,
     workspaceId: string,
-    guid: string
+    guid: string,
+    options: { fillFromUnscoped?: string } = {}
   ): Promise<{ doc: Y.Doc; pendingUpdate: DocUpdateCapture; existed: boolean }> {
     const snapshot = await loadDoc(socket, workspaceId, guid);
     const doc = new Y.Doc();
     try {
       let existed = false;
+      if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot(guid);
       if (snapshot.missing) {
-        applyCompletePropertySnapshot(doc, snapshot.missing);
+        applySnapshot(doc, guid, snapshot.missing);
+        if (options.fillFromUnscoped && (doc.store.pendingStructs || doc.store.pendingDs)) {
+          const unscoped = await loadDoc(socket, workspaceId, options.fillFromUnscoped).catch(() => undefined);
+          if (unscoped?.missing && !unscoped.notFound) recoverPropertyDependencies(doc, guid, unscoped.missing);
+        }
+        checkSnapshot(doc, guid);
         existed = true;
       }
       return { doc, pendingUpdate: captureDocUpdate(doc), existed };
@@ -328,12 +325,14 @@ export function registerPropertyTools(
   /** Throw if the workspace root or the docId is not found in workspace metadata. */
   async function assertDocExists(socket: any, workspaceId: string, docId: string, requireActive = false) {
     const snapshot = await loadDoc(socket, workspaceId, workspaceId);
+    if (snapshot.notFound && snapshot.missing) throw incompleteSnapshot("workspace root");
     if (!snapshot.missing) {
       throw new Error(`Workspace root document not found for workspace ${workspaceId}`);
     }
     const wsDoc = new Y.Doc();
     try {
-      applyCompletePropertySnapshot(wsDoc, snapshot.missing);
+      applySnapshot(wsDoc, "workspace root", snapshot.missing);
+      checkSnapshot(wsDoc, "workspace root");
       const pages = wsDoc.getMap("meta").get("pages");
       const page = pages instanceof Y.Array
         ? pages.toArray().find((p: unknown) => p instanceof Y.Map && p.get("id") === docId)
@@ -440,7 +439,9 @@ export function registerPropertyTools(
       await assertDocExists(socket, workspaceId, parsed.docId);
 
       ({ doc: infoDoc } = await loadSubdoc(socket, workspaceId, customPropertyInfoDocId(workspaceId)));
-      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId)));
+      ({ doc: propsDoc } = await loadSubdoc(socket, workspaceId, docPropertiesDocId(workspaceId), {
+        fillFromUnscoped: "db$docProperties",
+      }));
       const native = propertyListing(infoDoc, propsDoc, parsed.docId);
       if (parsed.includeLegacy) {
         try {
