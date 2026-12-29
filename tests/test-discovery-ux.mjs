@@ -1593,6 +1593,46 @@ async function testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites() {
   } finally { await fixture.close(); }
 }
 
+async function testPropertyDeleteRangeAcrossNativeHistory() {
+  const { applySnapshot, recoverPropertyDependencies } = await import("../dist/propertySnapshot.js");
+  const guid = "db$workspace-ux$docProperties";
+  const writer = new Y.Doc();
+  const recovered = new Y.Doc();
+  const incomplete = new Y.Doc();
+  const base64 = bytes => Buffer.from(bytes).toString("base64");
+  try {
+    // One writer crosses tables. A single delete range now covers the
+    // missing legacy id and an overwrite already present in native history.
+    const row = writer.getMap("page");
+    row.set("id", "page");
+    const legacy = base64(Y.encodeStateAsUpdate(writer));
+    const base = Y.encodeStateVector(writer);
+    row.set("id", "page");
+    const first = Y.encodeStateAsUpdate(writer, base);
+    row.set("updatedBy", "u0");
+    const middle = Y.encodeStateVector(writer);
+    row.set("id", "page");
+    row.set("updatedBy", "u1");
+    applySnapshot(recovered, guid, base64(Y.encodeStateAsUpdate(writer, base)));
+    const patch = recoverPropertyDependencies(recovered, guid, legacy);
+    assert.deepEqual(recovered.getMap("page").toJSON(), { id: "page", updatedBy: "u1" });
+    const { structs } = Y.decodeUpdate(patch);
+    assert.equal(structs.length, 1);
+    assert.ok(structs[0].content instanceof Y.ContentDeleted);
+    assert.equal(structs[0].length, 1);
+
+    // Omit the first updatedBy write from the middle of the native range.
+    const sparse = Y.mergeUpdates([first, Y.encodeStateAsUpdate(writer, middle)]);
+    applySnapshot(incomplete, guid, base64(sparse));
+    assert.throws(() => recoverPropertyDependencies(incomplete, guid, legacy),
+      { code: "doc_property_snapshot_unconfirmed" });
+  } finally {
+    writer.destroy();
+    recovered.destroy();
+    incomplete.destroy();
+  }
+}
+
 async function testPropertyRepairCommand() {
   const workspaceId = "workspace-ux";
   const scopedId = `db$${workspaceId}$docProperties`;
@@ -1624,11 +1664,14 @@ async function testPropertyRepairCommand() {
     Y.applyUpdate(native, Y.encodeStateAsUpdate(old));
     const base = Y.encodeStateVector(native);
     native.getMap(docId).set("id", docId);
+    native.getMap(docId).set("custom:status", "Draft");
+    native.getMap(docId).set("id", docId);
     native.getMap(docId).set("custom:status", "Ready");
     const gapped = Buffer.from(Y.encodeStateAsUpdate(native, base)).toString("base64");
     fixture.setDocumentSnapshot(scopedId, gapped);
     const preview = await run();
     assert.equal(preview.dryRun, true);
+    assert.equal(fixture.pushCount, 0, "preview must not write");
     assert.equal(preview.needsRepair, true);
     assert.match(preview.revision, /^[a-f0-9]{64}$/);
     assert.deepEqual(preview.changes.find(c => c.key === "custom:status"),
@@ -1704,6 +1747,9 @@ async function testListDocPropertiesFillsGapFromUnscopedDocument() {
     Y.applyUpdate(scoped, unscopedUpdate);
     const base = Y.encodeStateVector(scoped);
     scoped.getMap("doc-2").set("id", "doc-2");
+    scoped.getMap("doc-2").set("updatedBy", "u0");
+    scoped.getMap("doc-2").set("id", "doc-2");
+    scoped.getMap("doc-2").set("updatedBy", "u1");
     scoped.getMap("doc-2").set("custom:status", "Approved");
     const gapped = Buffer.from(Y.encodeStateAsUpdate(scoped, base)).toString("base64");
     const probe = new Y.Doc();
@@ -2293,6 +2339,7 @@ await testOrganizerDoesNotCreateDanglingOrUnconfirmedRecords();
 await testWorkspaceMetadataReadbackAndIncompleteHierarchy();
 await testPropertiesRejectIncompleteSnapshotsBeforeAndAfterWrites();
 await testListDocPropertiesFillsGapFromUnscopedDocument();
+await testPropertyDeleteRangeAcrossNativeHistory();
 await testPropertyRepairCommand();
 testMultipartHeaderFramingIsCaseInsensitive();
 await testDiscoveryWithMalformedWorkspaceTimestamps();
