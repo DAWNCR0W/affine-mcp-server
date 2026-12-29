@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Show the requested callout icon in AFFiNE. The icon is now stored in `prop:icon` instead of `prop:icon.type` and `prop:icon.unicode`, which the editor ignored. Callouts written by earlier releases still read back, and setting `calloutIcon` on one repairs it.
 - Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.
 
 ## [3.21.0] - 2026-12-21

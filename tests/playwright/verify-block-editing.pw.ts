@@ -20,6 +20,8 @@ interface TestState {
   creatorName: string;
   taskBlockId: string;
   tableBlockId: string;
+  calloutBlockId: string;
+  calloutIcon: string;
   taskText: string;
   oldTaskText: string;
   inboxHeadingText: string;
@@ -82,6 +84,9 @@ test.beforeAll(() => {
   }
   if (!state.creatorId || !state.creatorName) {
     throw new Error('State file is missing the authenticated creator identity');
+  }
+  if (!state.calloutBlockId || !state.calloutIcon) {
+    throw new Error('State file is missing the callout block ID or expected emoji. Run "npm run test:block-editing" again.');
   }
   if (!Number.isFinite(state.updatedDate) || state.updatedDate <= 0) {
     throw new Error('State file is missing a valid root meta.pages[].updatedDate');
@@ -195,6 +200,13 @@ test.describe.serial('AFFiNE block editing verification', () => {
 
       const inlineCode = tableBlock.locator('code').filter({ hasText: 'team.AI' }).first();
       await expect(inlineCode).toBeVisible();
+
+      // The server could read the old dot keys even when the editor showed 💡.
+      const callout = page.locator(`[data-block-id="${state.calloutBlockId}"]`);
+      await callout.scrollIntoViewIfNeeded();
+      const emoji = callout.getByTestId('callout-emoji');
+      await expect(emoji).toBeVisible();
+      await expect(emoji).toHaveText(state.calloutIcon);
 
       const imageBlock = page.locator(`[data-block-id="${state.alignedImageId}"]`).first();
       await imageBlock.scrollIntoViewIfNeeded();

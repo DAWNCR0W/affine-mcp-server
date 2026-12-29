@@ -2854,15 +2854,14 @@ export function registerDocTools(
     return { blockId, block };
   }
 
-  // AFFiNE v0.27.3 callout-model.ts defines IconData and backgroundColorName.
-  // BlockSuite's flat-native-y/y-map-updater.ts stores icon members as dot keys.
-  // Older MCP-created callouts can instead store the icon in one object.
+  // AFFiNE's callout model is not flat data, so BlockSuite reads the icon from a
+  // single prop:icon map. Earlier releases wrote prop:icon.type and
+  // prop:icon.unicode, which the editor ignores; read them only as a fallback.
   function readCalloutAppearance(block: Y.Map<any>): { calloutIcon: string | null; calloutColor: string | null } {
     const storedIcon: unknown = block.get("prop:icon");
-    const legacy = storedIcon instanceof Y.Map ? storedIcon.toJSON() : storedIcon;
-    const icon = block.has("prop:icon.type") || block.has("prop:icon.unicode")
-      ? { type: block.get("prop:icon.type"), unicode: block.get("prop:icon.unicode") }
-      : legacy;
+    const icon = block.has("prop:icon")
+      ? storedIcon instanceof Y.Map ? storedIcon.toJSON() : storedIcon
+      : { type: block.get("prop:icon.type"), unicode: block.get("prop:icon.unicode") };
     return {
       calloutIcon: isPlainObjectRecord(icon) && icon.type === "emoji" ? asStringOrNull(icon.unicode) : null,
       calloutColor: asStringOrNull(block.get("prop:backgroundColorName")),
@@ -2870,8 +2869,10 @@ export function registerDocTools(
   }
 
   function writeCalloutIcon(block: Y.Map<any>, unicode: string): void {
-    block.set("prop:icon.type", "emoji");
-    block.set("prop:icon.unicode", unicode);
+    const icon = new Y.Map<any>();
+    icon.set("type", "emoji");
+    icon.set("unicode", unicode);
+    block.set("prop:icon", icon);
   }
 
   function blockSnapshot(blocks: Y.Map<any>, blockId: string, includeCalloutBody = false): Record<string, unknown> | null {
@@ -12632,7 +12633,8 @@ export function registerDocTools(
       }
     } else if (requestedType === "callout") {
       const { calloutIcon, calloutColor } = readCalloutAppearance(block);
-      if (params.calloutIcon !== undefined && params.calloutIcon !== calloutIcon) {
+      // A callout without prop:icon is rewritten even when the emoji matches.
+      if (params.calloutIcon !== undefined && (params.calloutIcon !== calloutIcon || !block.has("prop:icon"))) {
         for (const key of block.keys()) {
           if (key === "prop:icon" || key.startsWith("prop:icon.")) block.delete(key);
         }
