@@ -224,8 +224,15 @@ function parseMindmap(lines: SourceLine[], nodes: Map<string, MermaidNode>, edge
         reader.spaces();
         if (reader.rest && !reader.comment()) reader.unsupported("Mindmap nodes support only one plain or shaped label per line.");
       } else {
-        if (reader.rest.includes(":::")) reader.unsupported("Mindmap class directives are unsupported.");
-        label = reader.rest;
+        const comment = reader.rest.indexOf("%%");
+        if (comment >= 0) {
+          label = reader.rest.slice(0, comment);
+          reader.offset += comment;
+          reader.comment();
+        } else {
+          label = reader.rest;
+        }
+        if (label.includes(":::")) reader.unsupported("Mindmap class directives are unsupported.");
       }
       node = { id: `mindmap-node:${number}`, label: reader.plainLabel(label), shape: "rectangle" };
     }

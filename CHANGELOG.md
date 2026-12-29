@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Strip inline `%%` comments and reject `%%{` directives on unquoted mindmap labels, matching shaped nodes, quoted labels, and flowcharts.
 - Let `list_doc_properties` fill gaps in the workspace `docProperties` snapshot from the unscoped `db$docProperties` document. The read is still rejected if the snapshot stays incomplete, and writes are unchanged.
 
 ## [3.21.0] - 2026-12-21
