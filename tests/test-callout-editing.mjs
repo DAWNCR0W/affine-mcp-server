@@ -88,6 +88,8 @@ try {
 
   legacy.set('prop:icon.type', 'emoji');
   legacy.set('prop:icon.unicode', '🕰️');
+  legacy.set('prop:icon', { type: 'emoji', unicode: '📝' });
+  assert.equal((await read(defaults.blockId)).calloutIcon, '📝', 'the editor emoji overrides leftover dot keys');
   legacy.set('prop:icon', { type: 'affine-icon', name: 'FlagPanel', color: 'var(--affine-v2-block-callout-icon-red)' });
   assert.equal((await read(defaults.blockId)).calloutIcon, null, 'editor icon overrides leftover dot keys');
   await call('update_block', { blockId: defaults.blockId, calloutColor: 'yellow' });

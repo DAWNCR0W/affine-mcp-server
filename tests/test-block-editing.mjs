@@ -125,6 +125,8 @@ async function main() {
     codeBlockId: null,
     htmlCodeBlockId: null,
     tableBlockId: null,
+    calloutBlockId: null,
+    calloutIcon: '🧪',
     referenceBlockId: null,
     referenceTableBlockId: null,
     referenceTargetTitle: 'Linked Page Reference Target',
@@ -1066,10 +1068,11 @@ async function main() {
 
     const page = { workspaceId: state.workspaceId, docId: state.docId };
     const callout = await call('append_block', {
-      ...page, type: 'callout', text: 'Original callout body', calloutIcon: '🧪', calloutColor: 'blue',
+      ...page, type: 'callout', text: 'Original callout body', calloutIcon: state.calloutIcon, calloutColor: 'blue',
     });
+    state.calloutBlockId = callout.blockId;
     const calloutBefore = await call('read_doc', { ...page, blockIds: [callout.blockId] });
-    expectEqual(calloutBefore.blocks[0]?.calloutIcon, '🧪', 'callout initial emoji');
+    expectEqual(calloutBefore.blocks[0]?.calloutIcon, state.calloutIcon, 'callout initial emoji');
     expectEqual(calloutBefore.blocks[0]?.calloutColor, 'blue', 'callout initial background');
     const calloutBodyId = calloutBefore.blocks[0]?.childIds[0];
     expectTruthy(calloutBodyId, 'callout child paragraph id');
@@ -1083,7 +1086,7 @@ async function main() {
       ...page, blockIds: [callout.blockId, calloutBodyId], view: 'compact',
     });
     expectEqual(calloutAfter.revision, updatedCallout.revision, 'callout persisted revision');
-    expectEqual(calloutAfter.blocks[0]?.calloutIcon, '🧪', 'callout preserves omitted emoji');
+    expectEqual(calloutAfter.blocks[0]?.calloutIcon, state.calloutIcon, 'callout preserves omitted emoji');
     expectEqual(calloutAfter.blocks[0]?.calloutColor, 'teal', 'callout persisted background');
     expectEqual(calloutAfter.blocks[1]?.text, 'Updated callout body', 'callout persisted child text');
 

@@ -507,6 +507,10 @@ child paragraph, the edit adds one. Pass a plain string or rich-text deltas.
 Use a single target ID for the paragraph's text in a batch, either the
 callout or its child paragraph.
 
+If an older callout shows 💡 in AFFiNE while `read_doc` returns a different
+emoji, set `calloutIcon` to that emoji again with `update_block` or
+`update_blocks`. This saves the icon in the format the editor reads.
+
 All `read_doc` views and editing snapshots include `calloutIcon` and
 `calloutColor` for callouts. `calloutIcon` is `null` for an absent icon or
 a named AFFiNE icon. `calloutColor` is `null` when unset. In `read_doc`, the
