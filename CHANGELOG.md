@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Keep empty task items as tasks, keep the first character of task text that ends in a non-breaking space, and leave escaped or formatted `[ ]` markers as list text during Markdown import.
+
 ## [3.22.1] - 2026-12-29
 
 ### Fixed

@@ -183,6 +183,44 @@ function testMixedNestedListParserPreservesOrderAndTaskStates() {
   assert.equal(emptyParent.lossy, false);
 }
 
+function testEmptyTaskItemsStayTasks() {
+  for (const checked of [false, true]) {
+    const { markdown } = renderSingleBlock(markdownBlock({ flavour: 'affine:list', type: 'todo', checked, text: '' }));
+    assert.equal(markdown, checked ? '- [x]' : '- [ ]');
+    // An encoded space keeps an empty task valid GFM.
+    for (const source of [markdown, `${markdown} `, `${markdown} &#x20;`, `${markdown}\n  - child`]) {
+      const [task] = parseMarkdownToOperations(source).operations;
+      assert.deepEqual([task.style, task.checked, task.text, task.deltas], ['todo', checked, '', []], source);
+    }
+  }
+}
+
+function testTaskTextSurvivesTrailingWhitespace() {
+  for (const markdown of ['- [ ] foo&nbsp;', '- [x] foo\u00a0\u00a0', '- [ ] foo\n\n  #']) {
+    const [task] = parseMarkdownToOperations(markdown).operations;
+    assert.equal(task.style, 'todo', markdown);
+    assert.equal(task.text, 'foo', markdown);
+    assert.equal(task.deltas.map(delta => delta.insert).join('').trim(), 'foo', markdown);
+  }
+}
+
+function testEscapedOrFormattedTaskMarkersStayText() {
+  for (const text of ['[ ] literal', '[x] literal']) {
+    const { markdown } = renderSingleBlock(markdownBlock({ flavour: 'affine:list', type: 'bulleted', text }));
+    const marker = text.slice(0, 3);
+    for (const source of [markdown, `- \`${marker}\` literal`, `- **${marker}** literal`]) {
+      const [item] = parseMarkdownToOperations(source).operations;
+      assert.deepEqual([item.style, item.text], ['bulleted', text], source);
+    }
+  }
+
+  // The marker must open the item's first paragraph, with or without an inline embed after it.
+  for (const [source, text] of [['- # [ ] heading', '[ ] heading'], ['- \\[ \\] [ref](LinkedPage:abc)', '[ ]  ']]) {
+    const [item] = parseMarkdownToOperations(source).operations;
+    assert.deepEqual([item.style, item.text], ['bulleted', text], source);
+  }
+}
+
 function testUnsupportedListContentRetainsTruthfulWarnings() {
   const trailing = parseMarkdownToOperations('- Parent\n  - Child\n\n  Tail **after**\n- Next');
   assert.equal(trailing.operations[0].text, 'Parent\nTail after');
@@ -560,6 +598,9 @@ testOnlyUnformattedAdmonitionMarkersCreateCallouts();
 testParserRetainsInlineDeltas();
 testNestedListParserPreservesHierarchyAndRichText();
 testMixedNestedListParserPreservesOrderAndTaskStates();
+testEmptyTaskItemsStayTasks();
+testTaskTextSurvivesTrailingWhitespace();
+testEscapedOrFormattedTaskMarkersStayText();
 testUnsupportedListContentRetainsTruthfulWarnings();
 testMarkdownNestingLimitReportsPossibleLoss();
 testPlainTextExportCompatibility();
