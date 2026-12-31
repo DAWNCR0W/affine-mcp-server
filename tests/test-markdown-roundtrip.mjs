@@ -195,6 +195,14 @@ function testEmptyTaskItemsStayTasks() {
   }
 }
 
+function testUnderlinedTaskTextStaysTask() {
+  // Markdown reads an empty bullet or "===" under task text as a heading underline.
+  for (const underline of ['-', '===']) {
+    const [task] = parseMarkdownToOperations(`- [x] Notes\n  ${underline}`).operations;
+    assert.deepEqual([task.style, task.checked, task.text], ['todo', true, 'Notes'], underline);
+  }
+}
+
 function testTaskTextSurvivesTrailingWhitespace() {
   for (const markdown of ['- [ ] foo&nbsp;', '- [x] foo\u00a0\u00a0', '- [ ] foo\n\n  #']) {
     const [task] = parseMarkdownToOperations(markdown).operations;
@@ -599,6 +607,7 @@ testParserRetainsInlineDeltas();
 testNestedListParserPreservesHierarchyAndRichText();
 testMixedNestedListParserPreservesOrderAndTaskStates();
 testEmptyTaskItemsStayTasks();
+testUnderlinedTaskTextStaysTask();
 testTaskTextSurvivesTrailingWhitespace();
 testEscapedOrFormattedTaskMarkersStayText();
 testUnsupportedListContentRetainsTruthfulWarnings();

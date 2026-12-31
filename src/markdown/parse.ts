@@ -11,6 +11,7 @@ import { isSafeUrlInput, normalizeBlockUrl } from "../urlSafety.js";
 type TokenLike = {
   type: string;
   tag?: string;
+  markup?: string;
   attrs?: Array<[string, string]>;
   level: number;
   content: string;
@@ -541,8 +542,12 @@ function hasCalloutAdmonition(tokens: TokenLike[], start: number): boolean {
 }
 
 function hasTaskMarker(tokens: TokenLike[], start: number): boolean {
+  const first = tokens[start];
   const inline = tokens[start + 1];
-  if (tokens[start]?.type !== "paragraph_open" || inline?.type !== "inline") {
+  // An empty bullet under the text underlines it as a heading; "#" would precede the marker.
+  const startsWithText = first?.type === "paragraph_open" ||
+    (first?.type === "heading_open" && (first.markup === "-" || first.markup === "="));
+  if (!startsWithText || inline?.type !== "inline") {
     return false;
   }
   // Read the source before inline formatting or escapes turn it into a marker.
