@@ -11,6 +11,7 @@ import { isSafeUrlInput, normalizeBlockUrl } from "../urlSafety.js";
 type TokenLike = {
   type: string;
   tag?: string;
+  markup?: string;
   attrs?: Array<[string, string]>;
   level: number;
   content: string;
@@ -172,7 +173,7 @@ function hasInlineEmbed(deltas: TextDelta[]): boolean {
   return deltas.some(isInlineEmbedDelta);
 }
 
-function getInlineEmbedTaskPrefix(
+function getTaskPrefix(
   deltas: TextDelta[],
 ): { checked: boolean; prefixLength: number } | null {
   let leadingText = "";
@@ -183,7 +184,7 @@ function getInlineEmbedTaskPrefix(
     leadingText += delta.insert;
   }
 
-  const match = leadingText.match(/^\[(\s|x|X)\]\s+/);
+  const match = leadingText.match(/^\[(\s|x|X)\]\s*/);
   if (!match) {
     return null;
   }
@@ -540,6 +541,19 @@ function hasCalloutAdmonition(tokens: TokenLike[], start: number): boolean {
   return /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(marker);
 }
 
+function hasTaskMarker(tokens: TokenLike[], start: number): boolean {
+  const first = tokens[start];
+  const inline = tokens[start + 1];
+  // An empty bullet under the text underlines it as a heading; "#" would precede the marker.
+  const startsWithText = first?.type === "paragraph_open" ||
+    (first?.type === "heading_open" && (first.markup === "-" || first.markup === "="));
+  if (!startsWithText || inline?.type !== "inline") {
+    return false;
+  }
+  // Read the source before inline formatting or escapes turn it into a marker.
+  return /^\[[\sxX]\](?:\s|$)/.test(inline.content);
+}
+
 function parseList(
   tokens: TokenLike[],
   start: number,
@@ -629,23 +643,12 @@ function parseList(
       const containsInlineEmbed = hasInlineEmbed(itemDeltas);
       const itemRawText = deltaToString(itemDeltas);
       let itemText = containsInlineEmbed ? itemRawText : itemRawText.trim();
-      const embedTask = containsInlineEmbed
-        ? getInlineEmbedTaskPrefix(itemDeltas)
-        : null;
-      const taskMatch = containsInlineEmbed
-        ? null
-        : itemText.match(/^\[(\s|x|X)\]\s+([\s\S]*)$/);
-      const task = embedTask ?? (taskMatch
-        ? {
-            checked: taskMatch[1].toLowerCase() === "x",
-            prefixLength: itemRawText.length - taskMatch[2].length,
-            text: taskMatch[2],
-          }
-        : null);
+      const task = hasTaskMarker(tokens, i + 1) ? getTaskPrefix(itemDeltas) : null;
       if (task) {
         style = "todo";
         checked = task.checked;
-        itemText = "text" in task ? task.text : itemText.slice(task.prefixLength);
+        const taskText = itemRawText.slice(task.prefixLength);
+        itemText = containsInlineEmbed ? taskText : taskText.trim();
         let remaining = task.prefixLength;
         const trimmedDeltas: TextDelta[] = [];
         for (const delta of itemDeltas) {
