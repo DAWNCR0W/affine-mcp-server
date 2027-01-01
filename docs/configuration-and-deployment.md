@@ -140,8 +140,10 @@ active until the complete response body is consumed and limit responses to
 limit above.
 
 `get_blob` limits downloaded content to 10 MiB by default; its `maxBytes` argument
-can lower that limit or raise it to at most 25 MiB, or
-`AFFINE_BLOB_DOWNLOAD_MAX_BYTES`. Authentication and download share a 30-second
+can lower that limit or raise it to at most 25 MiB. `AFFINE_BLOB_DOWNLOAD_MAX_BYTES`
+replaces that maximum. Inline calls then default to 10 MiB or the configured
+maximum, whichever is smaller, and calls with `outputPath` or `metadataOnly` to
+the configured maximum. Authentication and download share a 30-second
 deadline, or `AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS`. It accepts blob keys, not arbitrary download URLs,
 and follows at most one storage redirect issued by the configured AFFiNE
 server. Trust that server and its configured object storage destinations.
