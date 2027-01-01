@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `AFFINE_BLOB_DOWNLOAD_MAX_BYTES` and `AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS` configure the limits of `get_blob`, as their `AFFINE_BLOB_UPLOAD_*` counterparts do for `upload_blob`. Files over 25 MiB could be uploaded with those settings but not downloaded. The defaults stay 25 MiB and 30 seconds.
+
 ## [3.22.1] - 2026-12-29
 
 ### Fixed

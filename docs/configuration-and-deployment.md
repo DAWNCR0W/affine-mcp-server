@@ -104,6 +104,8 @@ These controls are environment-only and are not read from the saved config file.
 | `AFFINE_BLOB_UPLOAD_TIMEOUT_MS` | No | `30000` | Maximum time allowed for upload authentication and the multipart request |
 | `AFFINE_BLOB_UPLOAD_RESPONSE_MAX_BYTES` | No | `1048576` (1 MiB) | Maximum AFFiNE response body size read after an upload |
 | `AFFINE_BLOB_UPLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter (`:` on Linux/macOS, `;` on Windows), from which `upload_blob` may read files passed as `filePath`. Each entry must be an existing directory at startup |
+| `AFFINE_BLOB_DOWNLOAD_MAX_BYTES` | No | `26214400` (25 MiB) | Largest `maxBytes` accepted by `get_blob`. When set, it is also the default of calls with `outputPath` or `metadataOnly`, which do not return the content |
+| `AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS` | No | `30000` | Maximum time allowed for download authentication and the complete response |
 | `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS` | No | unset (disabled) | Absolute directories, separated by the platform path delimiter, into which `get_blob` may save blobs passed an `outputPath`. Each entry must be an existing directory at startup |
 
 `upload_blob` treats content as UTF-8 by default and preserves it exactly, including leading and trailing whitespace. Binary callers must pass `encoding: "base64"`; Base64 input is validated for canonical padding before it is decoded. ASCII whitespace inside explicit Base64 input is ignored.
@@ -138,8 +140,9 @@ active until the complete response body is consumed and limit responses to
 limit above.
 
 `get_blob` limits downloaded content to 10 MiB by default; its `maxBytes` argument
-can lower that limit or raise it to at most 25 MiB. Authentication and download
-share a 30-second deadline. It accepts blob keys, not arbitrary download URLs,
+can lower that limit or raise it to at most 25 MiB, or
+`AFFINE_BLOB_DOWNLOAD_MAX_BYTES`. Authentication and download share a 30-second
+deadline, or `AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS`. It accepts blob keys, not arbitrary download URLs,
 and follows at most one storage redirect issued by the configured AFFiNE
 server. Trust that server and its configured object storage destinations.
 Credentials and custom AFFiNE headers are never forwarded across origins.

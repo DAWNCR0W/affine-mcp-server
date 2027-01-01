@@ -882,6 +882,9 @@ async function testGetBlobOutputPathContract() {
     } else if (req.url === `${blobs}declared-big.bin`) {
       res.writeHead(200, { "content-length": "64" });
       res.end(Buffer.alloc(64));
+    } else if (req.url === `${blobs}stalled.bin`) {
+      res.writeHead(200);
+      res.write("x");
     } else if (req.url === `${blobs}chunked-big.bin`) {
       res.writeHead(200);
       res.write(Buffer.alloc(8, 1));
@@ -1092,6 +1095,41 @@ async function testGetBlobOutputPathContract() {
     assert.equal(await readFile(path.join(limitDirectory, "keep.bin"), "utf8"), "keep", "a failed download must keep the existing file");
     assert.deepEqual(await entries(limitDirectory), ["keep.bin"]);
     assert.equal(parseToolResult(await getBlob({ workspaceId: "workspace-1", key: "chunked-big.bin", outputPath: path.join(limitDirectory, "c.bin"), maxBytes: 16 })).size, 16);
+
+    // AFFINE_BLOB_DOWNLOAD_MAX_BYTES bounds maxBytes in both directions and is the default for streamed calls.
+    const limited = (bytes, extra = {}) =>
+      register(loadBlobDownloadConfig({ ...downloadEnv, AFFINE_BLOB_DOWNLOAD_MAX_BYTES: String(bytes), ...extra }));
+    const large = 100 * 1024 * 1024;
+    const getLarge = limited(large);
+    const { maxBytes: maxBytesSchema } = register.definition.inputSchema;
+    assert.equal(maxBytesSchema.safeParse(large).success, true);
+    assert.equal(maxBytesSchema.safeParse(large + 1).success, false);
+    assert.match(maxBytesSchema.description, /Defaults to 10485760, or 104857600 with outputPath or metadataOnly/);
+    assert.equal(parseToolResult(await getLarge({ workspaceId: "workspace-1", key: "card.png", maxBytes: large })).size, png.length);
+    failed(await getLarge({ workspaceId: "workspace-1", key: "card.png", maxBytes: large + 1 }), /no greater than 104857600/, "above the configured limit");
+    const getSmall = limited(12);
+    for (const [label, args] of [
+      ["inline", {}],
+      ["metadataOnly", { metadataOnly: true }],
+      ["outputPath", { outputPath: path.join(limitDirectory, "d.bin") }],
+    ]) {
+      failed(await getSmall({ workspaceId: "workspace-1", key: "chunked-big.bin", ...args }), /configured limit of 12 bytes/, `configured default, ${label}`);
+    }
+    for (const [name, value, error] of [
+      ["AFFINE_BLOB_DOWNLOAD_MAX_BYTES", "0", /must be a positive integer/],
+      ["AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS", "1.5", /must be a positive integer/],
+      ["AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS", "2147483648", /must not exceed 2147483647/],
+    ]) {
+      assert.throws(() => loadBlobDownloadConfig({ [name]: value }), error);
+    }
+    failed(
+      await limited(large, { AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS: "50" })({ workspaceId: "workspace-1", key: "stalled.bin", metadataOnly: true }),
+      /timed out after 50ms/, "configured deadline");
+    // The limits hold where file output is refused, too.
+    assert.deepEqual(
+      loadBlobDownloadConfig({ AFFINE_BLOB_DOWNLOAD_MAX_BYTES: "128", AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS: "250" }, { profile: "read_only" }),
+      { maxBytes: 128, timeoutMs: 250, fileRoots: [] },
+    );
 
     // Even a stream that reports a clean end must agree with a declared wire length.
     for (const overwrite of [false, true]) {
