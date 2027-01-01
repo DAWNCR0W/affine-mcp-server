@@ -30,6 +30,10 @@ export type BlobDownloadConfig = {
   fileRoots: string[];
   /** Why outputPath is disabled although download roots are configured. */
   disabledReason?: string;
+  /** Largest maxBytes get_blob accepts, when configured. */
+  maxBytes?: number;
+  /** Deadline of authentication and download, when configured. */
+  timeoutMs?: number;
 };
 
 const DEFAULT_MAX_DECODED_BYTES = 25 * 1024 * 1024;
@@ -86,7 +90,7 @@ function blobCancelled(operation: BlobOperation, mayHaveApplied = false) {
 
 const DEFAULT_GET_BLOB_MAX_BYTES = 10 * 1024 * 1024;
 const MAX_GET_BLOB_MAX_BYTES = 25 * 1024 * 1024;
-const GET_BLOB_TIMEOUT_MS = 30_000;
+const DEFAULT_GET_BLOB_TIMEOUT_MS = 30_000;
 const BLOB_PROTOCOL_PROBE_TIMEOUT_MS = 2_000;
 const MAX_BLOB_PROTOCOL_ERROR_BYTES = 4096;
 const AFFINE_BLOB_PREFIX = "affine://blob/";
@@ -211,19 +215,35 @@ export function loadBlobDownloadConfig(
     oauthServiceWritesAllowed = true,
   }: { profile?: ToolProfile; disabledGroups?: ReadonlySet<string>; oauthServiceWritesAllowed?: boolean } = {},
 ): BlobDownloadConfig {
+  const limits: Pick<BlobDownloadConfig, "maxBytes" | "timeoutMs"> = {};
+  if (env.AFFINE_BLOB_DOWNLOAD_MAX_BYTES?.trim()) {
+    limits.maxBytes = parsePositiveInteger(
+      "AFFINE_BLOB_DOWNLOAD_MAX_BYTES",
+      env.AFFINE_BLOB_DOWNLOAD_MAX_BYTES,
+      MAX_GET_BLOB_MAX_BYTES,
+    );
+  }
+  if (env.AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS?.trim()) {
+    limits.timeoutMs = parsePositiveInteger(
+      "AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS",
+      env.AFFINE_BLOB_DOWNLOAD_TIMEOUT_MS,
+      DEFAULT_GET_BLOB_TIMEOUT_MS,
+      MAX_TIMER_DELAY_MS,
+    );
+  }
   const roots = env.AFFINE_BLOB_DOWNLOAD_FILE_ROOTS;
-  if (!roots?.trim()) return { fileRoots: [] };
+  if (!roots?.trim()) return { ...limits, fileRoots: [] };
   if (profile !== "full" && profile !== "compact") {
-    return { fileRoots: [], disabledReason: `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the ${profile} tool profile.` };
+    return { ...limits, fileRoots: [], disabledReason: `AFFINE_BLOB_DOWNLOAD_FILE_ROOTS is ignored by the ${profile} tool profile.` };
   }
   const disabledWriteGroup = ["write", "destructive", "blobs.write"].find((group) => disabledGroups?.has(group));
   if (disabledWriteGroup) {
-    return { fileRoots: [], disabledReason: `The ${disabledWriteGroup} tool group is disabled.` };
+    return { ...limits, fileRoots: [], disabledReason: `The ${disabledWriteGroup} tool group is disabled.` };
   }
   if (!oauthServiceWritesAllowed) {
-    return { fileRoots: [], disabledReason: "File output in OAuth mode requires AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true." };
+    return { ...limits, fileRoots: [], disabledReason: "File output in OAuth mode requires AFFINE_OAUTH_ALLOW_SERVICE_WRITES=true." };
   }
-  return { fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", roots) };
+  return { ...limits, fileRoots: parseFileRoots("AFFINE_BLOB_DOWNLOAD_FILE_ROOTS", roots) };
 }
 
 function assertWithinDecodedLimit(size: number, maxDecodedBytes: number): void {
@@ -961,13 +981,18 @@ export function registerBlobTools(
   downloadConfig: BlobDownloadConfig = loadBlobDownloadConfig(),
 ) {
   // GET BLOB
+  const maxDownloadBytes = downloadConfig.maxBytes ?? MAX_GET_BLOB_MAX_BYTES;
+  const defaultInlineBytes = Math.min(DEFAULT_GET_BLOB_MAX_BYTES, maxDownloadBytes);
+  const downloadTimeoutMs = downloadConfig.timeoutMs ?? DEFAULT_GET_BLOB_TIMEOUT_MS;
+  // A configured limit is also the default where the blob does not go into the result.
+  const defaultStreamedBytes = downloadConfig.maxBytes ?? DEFAULT_GET_BLOB_MAX_BYTES;
   const getBlobHandler = async ({
     workspaceId: requestedWorkspaceId,
     key: rawKey,
     docId,
-    maxBytes = DEFAULT_GET_BLOB_MAX_BYTES,
     metadataOnly = false,
     outputPath,
+    maxBytes = metadataOnly || outputPath !== undefined ? defaultStreamedBytes : defaultInlineBytes,
     overwrite = false,
   }: {
     workspaceId?: string;
@@ -987,8 +1012,8 @@ export function registerBlobTools(
         throw new Error("workspaceId must be a valid AFFiNE workspace id.");
       }
       const key = normalizeBlobKey(rawKey);
-      if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_GET_BLOB_MAX_BYTES) {
-        throw new Error(`maxBytes must be a positive integer no greater than ${MAX_GET_BLOB_MAX_BYTES}.`);
+      if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > maxDownloadBytes) {
+        throw new Error(`maxBytes must be a positive integer no greater than ${maxDownloadBytes}.`);
       }
       if (overwrite && outputPath === undefined) {
         throw new Error("overwrite requires outputPath.");
@@ -1001,7 +1026,7 @@ export function registerBlobTools(
         ? undefined
         : await resolveBlobOutputTarget(outputPath, key, downloadConfig.fileRoots, downloadConfig.disabledReason);
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), GET_BLOB_TIMEOUT_MS);
+      const timeout = setTimeout(() => controller.abort(), downloadTimeoutMs);
       const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
       let response: Response | undefined;
       try {
@@ -1064,7 +1089,7 @@ export function registerBlobTools(
         return { ...result, content: [...result.content, blobContent] };
       } catch (error) {
         if (controller.signal.aborted) {
-          throw new Error(`Blob download timed out after ${GET_BLOB_TIMEOUT_MS}ms.`);
+          throw new Error(`Blob download timed out after ${downloadTimeoutMs}ms.`);
         }
         // node-fetch errors can include a signed storage URL. Never expose it.
         if (error instanceof Error && error.name === "FetchError") {
@@ -1104,8 +1129,9 @@ export function registerBlobTools(
         workspaceId: z.string().optional().describe("AFFiNE workspace id that owns the blob. Omit only when AFFINE_WORKSPACE_ID is configured."),
         key: z.string().min(1).describe("Blob key, or an affine://blob/<key> reference from an image or attachment block."),
         docId: z.string().min(1).optional().describe("Document containing the actual blob reference. Required by source-scoped AFFiNE downloads."),
-        maxBytes: z.number().int().positive().max(MAX_GET_BLOB_MAX_BYTES).optional()
-          .describe(`Refuse blobs larger than this many bytes. Defaults to ${DEFAULT_GET_BLOB_MAX_BYTES}.`),
+        maxBytes: z.number().int().positive().max(maxDownloadBytes).optional()
+          .describe(`Refuse blobs larger than this many bytes. Defaults to ${defaultInlineBytes}${
+            defaultStreamedBytes === defaultInlineBytes ? "" : `, or ${defaultStreamedBytes} with outputPath or metadataOnly`}.`),
         metadataOnly: z.boolean().optional().describe("Return only type, size, and checksum. Streams the blob without returning binary content. Cannot be combined with outputPath."),
         outputPath: z.string().min(1).optional().describe("Absolute path on the MCP server host to save the blob to instead of returning it inline. An existing directory (or a path ending in a separator) receives a file named after the blob key. Requires file output to be allowed by the server and a location inside AFFINE_BLOB_DOWNLOAD_FILE_ROOTS; missing parent directories are created there."),
         overwrite: z.boolean().optional().describe("Replace an existing file at outputPath. Defaults to false, which refuses to overwrite."),
